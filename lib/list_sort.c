@@ -109,7 +109,8 @@ void list_sort(void *priv, struct list_head *head,
 	int max_lev = 0;
 	struct list_head *list;
 
-	if (list_empty(head))
+	/* The head points to the same entry on empty and singleton lists. */
+	if (head->next == head->prev)
 		return;
 
 	memset(part, 0, sizeof(part));
