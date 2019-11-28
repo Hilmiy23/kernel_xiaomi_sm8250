@@ -1667,51 +1667,35 @@ static int plug_ctx_cmp(void *priv, struct list_head *a, struct list_head *b)
 
 void blk_mq_flush_plug_list(struct blk_plug *plug, bool from_schedule)
 {
-	struct blk_mq_ctx *this_ctx;
-	struct request_queue *this_q;
-	struct request *rq;
 	LIST_HEAD(list);
-	LIST_HEAD(ctx_list);
-	unsigned int depth;
+
+	if (list_empty(&plug->mq_list))
+		return;
 
 	list_splice_init(&plug->mq_list, &list);
-
 	list_sort(NULL, &list, plug_ctx_cmp);
 
-	this_q = NULL;
-	this_ctx = NULL;
-	depth = 0;
+	do {
+		struct list_head ctx_list;
+		struct request *head_rq = list_entry_rq(list.next);
+		struct blk_mq_ctx *ctx = head_rq->mq_ctx;
+		struct list_head *pos = &head_rq->queuelist;
+		unsigned int depth = 0;
 
-	while (!list_empty(&list)) {
-		rq = list_entry_rq(list.next);
-		list_del_init(&rq->queuelist);
-		BUG_ON(!rq->q);
-		if (rq->mq_ctx != this_ctx) {
-			if (this_ctx) {
-				trace_block_unplug(this_q, depth, !from_schedule);
-				blk_mq_sched_insert_requests(this_q, this_ctx,
-								&ctx_list,
-								from_schedule);
-			}
+		for (; pos != &list; pos = pos->next) {
+			struct request *rq = list_entry_rq(pos);
 
-			this_ctx = rq->mq_ctx;
-			this_q = rq->q;
-			depth = 0;
+			BUG_ON(!rq->q);
+			if (rq->mq_ctx != ctx)
+				break;
+			depth++;
 		}
 
-		depth++;
-		list_add_tail(&rq->queuelist, &ctx_list);
-	}
-
-	/*
-	 * If 'this_ctx' is set, we know we have entries to complete
-	 * on 'ctx_list'. Do those.
-	 */
-	if (this_ctx) {
-		trace_block_unplug(this_q, depth, !from_schedule);
-		blk_mq_sched_insert_requests(this_q, this_ctx, &ctx_list,
-						from_schedule);
-	}
+		list_cut_before(&ctx_list, &list, pos);
+		trace_block_unplug(head_rq->q, depth, !from_schedule);
+		blk_mq_sched_insert_requests(head_rq->q, ctx, &ctx_list,
+					     from_schedule);
+	} while (!list_empty(&list));
 }
 
 static void blk_mq_bio_to_request(struct request *rq, struct bio *bio)
