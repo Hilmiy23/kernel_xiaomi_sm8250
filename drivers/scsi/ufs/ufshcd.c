@@ -44,6 +44,8 @@
 #include <linux/of.h>
 #include <linux/bitfield.h>
 #include <linux/blkdev.h>
+#include <linux/blk-mq.h>
+#include <linux/blk-pm.h>
 #include <linux/suspend.h>
 #include "ufshcd.h"
 #include "ufs_quirks.h"
@@ -3914,21 +3916,18 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 
 	hba->req_abort_count = 0;
 
-	if (!oops_in_progress) {
-		/* acquire the tag to make sure device cmds don't use it */
-		if (test_and_set_bit_lock(tag, &hba->lrb_in_use)) {
-			/*
-			 * Dev manage command in progress, requeue the command.
-			 * Requeuing the command helps in cases where the request *may*
-			 * find different tag instead of waiting for dev manage command
-			 * completion.
-			 */
-			err = SCSI_MLQUEUE_HOST_BUSY;
-		        hba->ufs_stats.scsi_blk_reqs.ts = ktime_get();
-		        hba->ufs_stats.scsi_blk_reqs.busy_ctx = LRB_IN_USE;
-			goto out;
-		}
-	}
+	/*
+	 * The block layer is now the only allocator of UTRD slots for this
+	 * host (device management commands take their tag from hba->cmd_queue,
+	 * which shares the SCSI host tag set), so this slot cannot already be
+	 * taken. lrb_in_use is kept purely as in-flight bookkeeping for clock
+	 * gating and hibern8-on-idle, which need the slot released slightly
+	 * before the block layer tag is.
+	 */
+	if (!oops_in_progress)
+		WARN_ON_ONCE(test_and_set_bit_lock(tag, &hba->lrb_in_use));
+	else
+		set_bit(tag, &hba->lrb_in_use);
 
 	hba->ufs_stats.clk_hold.ctx = QUEUE_CMD;
 	err = ufshcd_hold(hba, (oops_in_progress ? false : true));
@@ -4175,55 +4174,20 @@ static int ufshcd_wait_for_dev_cmd(struct ufs_hba *hba,
 }
 
 /**
- * ufshcd_get_dev_cmd_tag - Get device management command tag
- * @hba: per-adapter instance
- * @tag_out: pointer to variable with available slot value
- *
- * Get a free slot and lock it until device management command
- * completes.
- *
- * Returns false if free slot is unavailable for locking, else
- * return true with tag value in @tag.
- */
-static bool ufshcd_get_dev_cmd_tag(struct ufs_hba *hba, int *tag_out)
-{
-	int tag;
-	bool ret = false;
-	unsigned long tmp;
-
-	if (!tag_out)
-		goto out;
-
-	do {
-		tmp = ~hba->lrb_in_use;
-		tag = find_last_bit(&tmp, hba->nutrs);
-		if (tag >= hba->nutrs)
-			goto out;
-	} while (test_and_set_bit_lock(tag, &hba->lrb_in_use));
-
-	*tag_out = tag;
-	ret = true;
-out:
-	return ret;
-}
-
-static inline void ufshcd_put_dev_cmd_tag(struct ufs_hba *hba, int tag)
-{
-	clear_bit_unlock(tag, &hba->lrb_in_use);
-}
-
-/**
  * ufshcd_exec_dev_cmd - API for sending device management requests
  * @hba: UFS hba
  * @cmd_type: specifies the type (NOP, Query...)
  * @timeout: time in seconds
  *
- * NOTE: Since there is only one available tag for device management commands,
- * it is expected you hold the hba->dev_cmd.lock mutex.
+ * NOTE: There is only one hba->dev_cmd context (query buffer and completion),
+ * so it is expected you hold the hba->dev_cmd.lock mutex. The UTRD slot itself
+ * comes from hba->cmd_queue.
  */
 static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 		enum dev_cmd_type cmd_type, int timeout)
 {
+	struct request_queue *q = hba->cmd_queue;
+	struct request *req;
 	struct ufshcd_lrb *lrbp;
 	int err;
 	int tag;
@@ -4243,11 +4207,19 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	}
 
 	/*
-	 * Get free slot, sleep if slots are unavailable.
-	 * Even though we use wait_event() which sleeps indefinitely,
-	 * the maximum wait time is bounded by SCSI request timeout.
+	 * Get a free UTRD slot from the block layer, which is the only tag
+	 * allocator for this host. Sleeping here is bounded by the SCSI
+	 * request timeout of the commands currently holding the other tags.
 	 */
-	wait_event(hba->dev_cmd.tag_wq, ufshcd_get_dev_cmd_tag(hba, &tag));
+	req = blk_get_request(q, REQ_OP_DRV_OUT, 0);
+	if (IS_ERR(req)) {
+		err = PTR_ERR(req);
+		goto out_unlock;
+	}
+	tag = req->tag;
+	WARN_ON_ONCE(!ufshcd_valid_tag(hba, tag));
+	/* in-flight bookkeeping for clock gating / hibern8-on-idle */
+	set_bit(tag, &hba->lrb_in_use);
 
 	init_completion(&wait);
 	lrbp = &hba->lrb[tag];
@@ -4276,8 +4248,9 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 			err ? "query_complete_err" : "query_complete");
 
 out_put_tag:
-	ufshcd_put_dev_cmd_tag(hba, tag);
-	wake_up(&hba->dev_cmd.tag_wq);
+	clear_bit_unlock(tag, &hba->lrb_in_use);
+	blk_put_request(req);
+out_unlock:
 	if (has_read_lock)
 		up_read(&hba->lock);
 	return err;
@@ -6745,9 +6718,6 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 	hba->outstanding_reqs ^= completed_reqs;
 
 	ufshcd_clk_scaling_update_busy(hba);
-
-	/* we might have free'd some tags above */
-	wake_up(&hba->dev_cmd.tag_wq);
 }
 
 /**
@@ -8281,7 +8251,6 @@ cleanup:
 	ufs_spin_unlock_irqrestore(host->host_lock, flags);
 
 	clear_bit_unlock(tag, &hba->lrb_in_use);
-	wake_up(&hba->dev_cmd.tag_wq);
 
 out:
 	if (!err) {
@@ -9769,6 +9738,13 @@ static struct scsi_host_template ufshcd_driver_template = {
 	.can_queue		= UFSHCD_CAN_QUEUE,
 	.max_host_blocked	= 1,
 	.track_queue_depth	= 1,
+	/*
+	 * hba->cmd_queue takes its UTRD slots from the host tag set, which
+	 * only exists on the blk-mq path. The driver relies on the block
+	 * layer being the single tag allocator, so do not let
+	 * scsi_mod.use_blk_mq=0 fall back to the legacy path.
+	 */
+	.force_blk_mq		= true,
 	.sdev_groups		= ufshcd_driver_groups,
 };
 
@@ -11139,6 +11115,7 @@ void ufshcd_remove(struct ufs_hba *hba)
 {
 	ufs_sysfs_remove_nodes(hba->dev);
 	scsi_remove_host(hba->host);
+	blk_cleanup_queue(hba->cmd_queue);
 	/* disable interrupts */
 	ufshcd_disable_intr(hba, hba->intr_mask);
 	ufshcd_hba_stop(hba, true);
@@ -11211,12 +11188,6 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
 		err = -ENOMEM;
 		goto out_error;
 	}
-
-	/*
-	 * Do not use blk-mq at this time because blk-mq does not support
-	 * runtime pm.
-	 */
-	host->use_blk_mq = false;
 
 	hba = shost_priv(host);
 	hba->host = host;
@@ -11346,9 +11317,6 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	init_rwsem(&hba->lock);
 
-	/* Initialize device management tag acquire wait queue */
-	init_waitqueue_head(&hba->dev_cmd.tag_wq);
-
 	ufshcd_init_clk_gating(hba);
 	ufshcd_init_hibern8(hba);
 
@@ -11390,6 +11358,13 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	if (err) {
 		dev_err(hba->dev, "scsi_add_host failed\n");
 		goto exit_gating;
+	}
+
+	hba->cmd_queue = blk_mq_init_queue(&hba->host->tag_set);
+	if (IS_ERR(hba->cmd_queue)) {
+		err = PTR_ERR(hba->cmd_queue);
+		hba->cmd_queue = NULL;
+		goto out_remove_scsi_host;
 	}
 
 	/* Reset controller to power on reset (POR) state */
@@ -11459,6 +11434,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	return 0;
 
 out_remove_scsi_host:
+	if (hba->cmd_queue)
+		blk_cleanup_queue(hba->cmd_queue);
 	scsi_remove_host(hba->host);
 exit_gating:
 	pm_qos_remove_request(&hba->pm_qos.req);

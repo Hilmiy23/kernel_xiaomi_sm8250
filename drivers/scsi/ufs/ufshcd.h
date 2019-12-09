@@ -276,13 +276,11 @@ struct ufs_query {
  * @type: device management command type - Query, NOP OUT
  * @lock: lock to allow one command at a time
  * @complete: internal commands completion
- * @tag_wq: wait queue until free command slot is available
  */
 struct ufs_dev_cmd {
 	enum dev_cmd_type type;
 	struct mutex lock;
 	struct completion *complete;
-	wait_queue_head_t tag_wq;
 	struct ufs_query query;
 };
 
@@ -773,6 +771,9 @@ struct ufshcd_cmd_log {
  * @utrdl_dma_addr: UTRDL DMA address
  * @utmrdl_dma_addr: UTMRDL DMA address
  * @host: Scsi_Host instance of the driver
+ * @cmd_queue: request queue used to allocate UTRD slots for device management
+ *	commands; shares the SCSI host tag set so that the block layer is the
+ *	single tag allocator for this host
  * @dev: device handle
  * @lrb: local reference block
  * @lrb_in_use: lrb in use
@@ -842,6 +843,7 @@ struct ufs_hba {
 	dma_addr_t utmrdl_dma_addr;
 
 	struct Scsi_Host *host;
+	struct request_queue *cmd_queue;
 	struct device *dev;
 	/*
 	 * This field is to keep a reference to "scsi_device" corresponding to
