@@ -17,9 +17,8 @@
 #include <linux/list.h>
 
 /*
- * Keep this list arranged in rough order of priority. Anything listed after
- * KMSG_DUMP_OOPS will not be logged by default unless printk.always_kmsg_dump
- * is passed to the kernel.
+ * Keep this list arranged in rough order of priority. Dumpers without an
+ * explicit limit stop at OOPS unless printk.always_kmsg_dump is set.
  */
 enum kmsg_dump_reason {
 	KMSG_DUMP_UNDEF,
@@ -30,6 +29,7 @@ enum kmsg_dump_reason {
 	KMSG_DUMP_RESTART,
 	KMSG_DUMP_HALT,
 	KMSG_DUMP_POWEROFF,
+	KMSG_DUMP_MAX,
 };
 
 /**
