@@ -82,6 +82,11 @@ module_param(dump_oops, int, 0600);
 MODULE_PARM_DESC(dump_oops,
 		"set to 1 to dump oopses, 0 to only dump panics (default 1)");
 
+static int ramoops_max_reason = -1;
+module_param_named(max_reason, ramoops_max_reason, int, 0400);
+MODULE_PARM_DESC(max_reason,
+		 "maximum dump reason (0=printk policy, 1=panic, 2=oops, 3=emergency, 4=shutdown)");
+
 static int ramoops_ecc;
 module_param_named(ecc, ramoops_ecc, int, 0600);
 MODULE_PARM_DESC(ramoops_ecc,
@@ -101,7 +106,6 @@ struct ramoops_context {
 	size_t console_size;
 	size_t ftrace_size;
 	size_t pmsg_size;
-	int dump_oops;
 	u32 flags;
 	struct persistent_ram_ecc_info ecc_info;
 	unsigned int max_dump_cnt;
@@ -441,19 +445,6 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 		return -EINVAL;
 
 	/*
-	 * Out of the various dmesg dump types, ramoops is currently designed
-	 * to only store crash logs, rather than storing general kernel logs.
-	 */
-	if (record->reason != KMSG_DUMP_OOPS &&
-	    record->reason != KMSG_DUMP_PANIC &&
-	    record->reason != KMSG_DUMP_LONG_PRESS)
-		return -EINVAL;
-
-	/* Skip Oopes when configured to do so. */
-	if (record->reason == KMSG_DUMP_OOPS && !cxt->dump_oops)
-		return -EINVAL;
-
-	/*
 	 * Explicitly only take the first part of any new crash.
 	 * If our buffer is larger than kmsg_bytes, this can never happen,
 	 * and if our buffer is smaller than kmsg_bytes, we don't want the
@@ -752,6 +743,31 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	return 0;
 }
 
+static int ramoops_get_max_reason(struct device *dev, bool dump_oops)
+{
+	/* The vendor enum adds long press and splits shutdown into three. */
+	static const enum kmsg_dump_reason reasons[] = {
+		KMSG_DUMP_UNDEF, KMSG_DUMP_PANIC, KMSG_DUMP_OOPS,
+		KMSG_DUMP_EMERG, KMSG_DUMP_POWEROFF,
+	};
+	u32 value = ramoops_max_reason;
+	int ret;
+
+	if (ramoops_max_reason == -1) {
+		if (!of_find_property(dev->of_node, "max-reason", NULL))
+			return dump_oops ? KMSG_DUMP_OOPS :
+					   KMSG_DUMP_LONG_PRESS;
+
+		ret = of_property_read_u32(dev->of_node, "max-reason", &value);
+		if (ret)
+			return ret;
+	}
+
+	if (value >= ARRAY_SIZE(reasons))
+		return -EINVAL;
+	return reasons[value];
+}
+
 static int ramoops_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -819,7 +835,12 @@ static int ramoops_probe(struct platform_device *pdev)
 	cxt->console_size = pdata->console_size;
 	cxt->ftrace_size = pdata->ftrace_size;
 	cxt->pmsg_size = pdata->pmsg_size;
-	cxt->dump_oops = pdata->dump_oops;
+	err = ramoops_get_max_reason(dev, pdata->dump_oops);
+	if (err < 0) {
+		dev_err(dev, "invalid max-reason: %d\n", err);
+		goto fail_out;
+	}
+	cxt->pstore.max_reason = err;
 	cxt->flags = pdata->flags;
 	cxt->ecc_info = pdata->ecc_info;
 
