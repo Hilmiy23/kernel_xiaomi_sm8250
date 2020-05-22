@@ -257,6 +257,9 @@ static void ufshcd_update_uic_error_cnt(struct ufs_hba *hba, u32 reg, int type)
 /* default value of auto suspend is 3 seconds */
 #define UFSHCD_AUTO_SUSPEND_DELAY_MS 3000 /* millisecs */
 
+/* Recheck idle WriteBooster flush and BKOPS after five seconds. */
+#define RPM_DEV_FLUSH_RECHECK_DELAY_MS 5000
+
 /* default value of ref clock gating wait time is 100 micro seconds */
 #define UFSHCD_REF_CLK_GATING_WAIT_US 100 /* microsecs */
 
@@ -7321,6 +7324,58 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 	return false;
 }
 
+static bool ufshcd_rpm_dev_flush_needed(struct ufs_hba *hba)
+{
+	return ufshcd_is_ufs_dev_active(hba) &&
+		(hba->auto_bkops_enabled || hba->wb_buf_flush_enabled);
+}
+
+static void ufshcd_rpm_dev_flush_recheck(struct ufs_hba *hba)
+{
+	unsigned long delay = msecs_to_jiffies(RPM_DEV_FLUSH_RECHECK_DELAY_MS);
+	unsigned long flags;
+
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	if (!hba->rpm_dev_flush_recheck_disabled &&
+	    hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
+	    ufshcd_rpm_dev_flush_needed(hba))
+		schedule_delayed_work(&hba->rpm_dev_flush_recheck_work, delay);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+}
+
+static void ufshcd_rpm_dev_flush_recheck_work(struct work_struct *work)
+{
+	struct ufs_hba *hba = container_of(to_delayed_work(work),
+					 struct ufs_hba,
+					 rpm_dev_flush_recheck_work);
+	int ret;
+
+	if (READ_ONCE(hba->rpm_dev_flush_recheck_disabled) ||
+	    !READ_ONCE(hba->is_powered) ||
+	    READ_ONCE(hba->ufshcd_state) != UFSHCD_STATE_OPERATIONAL ||
+	    !pm_runtime_suspended(hba->dev))
+		return;
+
+	/* The next runtime suspend queries whether background work remains. */
+	ret = pm_runtime_get_sync(hba->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(hba->dev);
+		return;
+	}
+	pm_runtime_put_sync(hba->dev);
+}
+
+static void ufshcd_rpm_dev_flush_recheck_stop(struct ufs_hba *hba)
+{
+	unsigned long flags;
+
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	WRITE_ONCE(hba->rpm_dev_flush_recheck_disabled, true);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+	/* Call outside runtime PM and recovery callbacks used by the worker. */
+	cancel_delayed_work_sync(&hba->rpm_dev_flush_recheck_work);
+}
+
 /**
  * ufshcd_exception_event_handler - handle exceptions raised by device
  * @work: pointer to work data
@@ -7478,6 +7533,9 @@ static void ufshcd_err_handler(struct work_struct *work)
 	bool clks_enabled = false;
 
 	hba = container_of(work, struct ufs_hba, eh_work);
+
+	/* A recheck may itself be waiting for this recovery to finish. */
+	cancel_delayed_work(&hba->rpm_dev_flush_recheck_work);
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	ufsdbg_set_err_state(hba);
@@ -10623,11 +10681,13 @@ static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba)
 static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	int ret = 0;
+	bool dev_flush_needed = false;
 	enum ufs_pm_level pm_lvl;
 	enum ufs_dev_pwr_mode req_dev_pwr_mode;
 	enum uic_link_state req_link_state;
 
 	hba->pm_op_in_progress = 1;
+	hba->dev_info.keep_vcc_on = false;
 	if (!ufshcd_is_shutdown_pm(pm_op)) {
 		pm_lvl = ufshcd_is_runtime_pm(pm_op) ?
 			 hba->rpm_lvl : hba->spm_lvl;
@@ -10686,6 +10746,7 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 			ufshcd_disable_auto_bkops(hba);
 		}
 		ufshcd_wb_toggle_flush(hba);
+		dev_flush_needed = ufshcd_rpm_dev_flush_needed(hba);
 	} else if (!ufshcd_is_runtime_pm(pm_op)) {
 		ufshcd_wb_buf_flush_disable(hba);
 		hba->dev_info.keep_vcc_on = false;
@@ -10786,6 +10847,8 @@ out:
 
 	if (ret)
 		ufshcd_update_error_stats(hba, UFS_ERR_SUSPEND);
+	else if (ufshcd_is_runtime_pm(pm_op) && dev_flush_needed)
+		ufshcd_rpm_dev_flush_recheck(hba);
 
 	return ret;
 }
@@ -10806,6 +10869,9 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	enum uic_link_state old_link_state;
 	enum ufs_dev_pwr_mode old_pwr_mode;
 
+	/* The recheck worker calls runtime resume: do not wait for it here. */
+	cancel_delayed_work(&hba->rpm_dev_flush_recheck_work);
+	hba->dev_info.keep_vcc_on = false;
 	hba->pm_op_in_progress = 1;
 	old_link_state = hba->uic_link_state;
 	old_pwr_mode = hba->curr_dev_pwr_mode;
@@ -11146,6 +11212,8 @@ int ufshcd_shutdown(struct ufs_hba *hba)
 {
 	int ret = 0;
 
+	ufshcd_rpm_dev_flush_recheck_stop(hba);
+
 	if (!hba->is_powered)
 		goto out;
 
@@ -11188,6 +11256,8 @@ EXPORT_SYMBOL(ufshcd_shutdown);
  */
 void ufshcd_remove(struct ufs_hba *hba)
 {
+	ufshcd_rpm_dev_flush_recheck_stop(hba);
+
 	ufs_sysfs_remove_nodes(hba->dev);
 	scsi_remove_host(hba->host);
 	/* disable interrupts */
@@ -11270,6 +11340,8 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
 	hba->sg_entry_size = sizeof(struct ufshcd_sg_entry);
 
 	INIT_LIST_HEAD(&hba->clk_list_head);
+	INIT_DELAYED_WORK(&hba->rpm_dev_flush_recheck_work,
+			  ufshcd_rpm_dev_flush_recheck_work);
 
 out_error:
 	return err;

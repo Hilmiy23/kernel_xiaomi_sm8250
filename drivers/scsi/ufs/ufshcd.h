@@ -1141,6 +1141,8 @@ struct ufs_hba {
 	/* Confirmed WB exhaustion survives device resets and reprobes. */
 	bool wb_lifetime_exhausted;
 	bool wb_lifetime_disable_pending;
+	struct delayed_work rpm_dev_flush_recheck_work;
+	bool rpm_dev_flush_recheck_disabled;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	/* crypto */
