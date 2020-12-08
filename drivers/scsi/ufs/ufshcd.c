@@ -588,7 +588,14 @@ static inline int ufshcd_assert_device_reset(struct ufs_hba *hba)
 
 static inline int ufshcd_deassert_device_reset(struct ufs_hba *hba)
 {
-	return ufshcd_device_reset_ctrl(hba, false);
+	int ret = ufshcd_device_reset_ctrl(hba, false);
+
+	/* WB flags return to their disabled defaults after a device reset. */
+	if (!ret && hba->pctrl) {
+		hba->wb_enabled = false;
+		hba->wb_buf_flush_enabled = false;
+	}
+	return ret;
 }
 
 static int ufshcd_reset_device(struct ufs_hba *hba)
