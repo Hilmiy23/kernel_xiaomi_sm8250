@@ -7376,6 +7376,15 @@ static void ufshcd_rpm_dev_flush_recheck_stop(struct ufs_hba *hba)
 	cancel_delayed_work_sync(&hba->rpm_dev_flush_recheck_work);
 }
 
+static void ufshcd_rpm_dev_flush_recheck_enable(struct ufs_hba *hba)
+{
+	unsigned long flags;
+
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	WRITE_ONCE(hba->rpm_dev_flush_recheck_disabled, false);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+}
+
 /**
  * ufshcd_exception_event_handler - handle exceptions raised by device
  * @work: pointer to work data
@@ -11022,6 +11031,8 @@ int ufshcd_system_suspend(struct ufs_hba *hba)
 	if (!hba || !hba->is_powered)
 		return 0;
 
+	ufshcd_rpm_dev_flush_recheck_stop(hba);
+
 	if ((ufs_get_pm_lvl_to_dev_pwr_mode(hba->spm_lvl) ==
 	     hba->curr_dev_pwr_mode) &&
 	    (ufs_get_pm_lvl_to_link_pwr_state(hba->spm_lvl) ==
@@ -11047,8 +11058,13 @@ out:
 	trace_ufshcd_system_suspend(dev_name(hba->dev), ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
-	if (!ret)
+	if (!ret) {
 		hba->is_sys_suspended = true;
+	} else {
+		ufshcd_rpm_dev_flush_recheck_enable(hba);
+		if (pm_runtime_suspended(hba->dev))
+			ufshcd_rpm_dev_flush_recheck(hba);
+	}
 	return ret;
 }
 EXPORT_SYMBOL(ufshcd_system_suspend);
@@ -11078,6 +11094,7 @@ out:
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
 	if (!ret) {
 		hba->is_sys_suspended = false;
+		ufshcd_rpm_dev_flush_recheck_enable(hba);
 
 		if (pm_runtime_suspended(hba->dev)) {
 			pm_runtime_disable(hba->dev);
