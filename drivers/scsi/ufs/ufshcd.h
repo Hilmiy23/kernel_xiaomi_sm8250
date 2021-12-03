@@ -771,9 +771,6 @@ struct ufshcd_cmd_log {
  * @utrdl_dma_addr: UTRDL DMA address
  * @utmrdl_dma_addr: UTMRDL DMA address
  * @host: Scsi_Host instance of the driver
- * @cmd_queue: request queue used to allocate UTRD slots for device management
- *	commands; shares the SCSI host tag set so that the block layer is the
- *	single tag allocator for this host
  * @dev: device handle
  * @lrb: local reference block
  * @lrb_in_use: lrb in use
@@ -782,6 +779,7 @@ struct ufshcd_cmd_log {
  * @capabilities: UFS Controller Capabilities
  * @nutrs: Transfer Request Queue depth supported by controller
  * @nutmrs: Task Management Queue depth supported by controller
+ * @reserved_slot: Used to submit device commands. Protected by @dev_cmd.lock.
  * @ufs_version: UFS Version to which controller complies
  * @var: pointer to variant specific data
  * @priv: pointer to variant specific private data
@@ -843,7 +841,6 @@ struct ufs_hba {
 	dma_addr_t utmrdl_dma_addr;
 
 	struct Scsi_Host *host;
-	struct request_queue *cmd_queue;
 	struct device *dev;
 	/*
 	 * This field is to keep a reference to "scsi_device" corresponding to
@@ -873,6 +870,7 @@ struct ufs_hba {
 	u32 capabilities;
 	int nutrs;
 	int nutmrs;
+	u32 reserved_slot;
 	u32 ufs_version;
 	struct ufs_hba_variant *var;
 	void *priv;
