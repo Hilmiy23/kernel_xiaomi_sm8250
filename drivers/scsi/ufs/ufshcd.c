@@ -8340,16 +8340,11 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	}
 
 cleanup:
+	/* The completion interrupt may have released this command already. */
 	ufs_spin_lock_irqsave(host->host_lock, flags);
-	if (hba->lrb[tag].cmd == cmd &&
-	    test_bit(tag, &hba->outstanding_reqs)) {
-		scsi_dma_unmap(cmd);
-		ufshcd_outstanding_req_clear(hba, tag);
-		hba->lrb[tag].cmd = NULL;
-		ufshcd_pm_qos_put(hba);
-		clear_bit_unlock(tag, &hba->lrb_in_use);
-		__ufshcd_release(hba, false);
-		__ufshcd_hibern8_release(hba, false);
+	if (lrbp->cmd == cmd &&
+	    __test_and_clear_bit(tag, &hba->outstanding_reqs)) {
+		ufshcd_release_scsi_cmd(hba, lrbp);
 		if (ufshcd_is_clkscaling_supported(hba))
 			hba->clk_scaling.active_reqs--;
 		ufshcd_clk_scaling_update_busy(hba);
@@ -8365,7 +8360,7 @@ out:
 		err = FAILED;
 	}
 
-	/* Drop the temporary holds taken while handling the abort. */
+	/* Drop the abort handler's own hold, not the command's hold. */
 	ufshcd_release_all(hba);
 	return err;
 }
