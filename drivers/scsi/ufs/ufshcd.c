@@ -58,6 +58,7 @@ static int ufshcd_wb_buf_flush_enable(struct ufs_hba *hba);
 static int ufshcd_wb_buf_flush_disable(struct ufs_hba *hba);
 static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba);
 static int ufshcd_wb_toggle_flush_during_h8(struct ufs_hba *hba, bool set);
+static void ufshcd_wb_check_lifetime(struct ufs_hba *hba);
 
 #ifdef CONFIG_DEBUG_FS
 
@@ -389,6 +390,10 @@ static inline void ufshcd_wb_config(struct ufs_hba *hba)
 	if (!ufshcd_wb_sup(hba))
 		return;
 
+	ufshcd_wb_check_lifetime(hba);
+	if (hba->wb_lifetime_exhausted)
+		return;
+
 	ret = ufshcd_wb_ctrl(hba, true);
 	if (ret)
 		dev_err(hba->dev, "%s: Enable WB failed: %d\n", __func__, ret);
@@ -594,6 +599,7 @@ static inline int ufshcd_deassert_device_reset(struct ufs_hba *hba)
 	if (!ret && hba->pctrl) {
 		hba->wb_enabled = false;
 		hba->wb_buf_flush_enabled = false;
+		hba->wb_lifetime_disable_pending = false;
 	}
 	return ret;
 }
@@ -7118,7 +7124,7 @@ static int ufshcd_wb_ctrl(struct ufs_hba *hba, bool enable)
 	int ret;
 	enum query_opcode opcode;
 
-	if (!ufshcd_wb_sup(hba))
+	if (!ufshcd_wb_sup(hba) || (enable && hba->wb_lifetime_exhausted))
 		return 0;
 
 	if (enable)
@@ -7145,6 +7151,9 @@ static int ufshcd_wb_toggle_flush_during_h8(struct ufs_hba *hba, bool set)
 {
 	int val;
 
+	if (set && hba->wb_lifetime_exhausted)
+		return 0;
+
 	if (set)
 		val =  UPIU_QUERY_OPCODE_SET_FLAG;
 	else
@@ -7159,7 +7168,8 @@ static int ufshcd_wb_buf_flush_enable(struct ufs_hba *hba)
 {
 	int ret;
 
-	if (!ufshcd_wb_sup(hba) || hba->wb_buf_flush_enabled)
+	if (!ufshcd_wb_sup(hba) || hba->wb_lifetime_exhausted ||
+	    hba->wb_buf_flush_enabled)
 		return 0;
 
 	ret = ufshcd_query_flag_retry(hba, UPIU_QUERY_OPCODE_SET_FLAG,
@@ -7194,6 +7204,49 @@ static int ufshcd_wb_buf_flush_disable(struct ufs_hba *hba)
 	return ret;
 }
 
+static void ufshcd_wb_check_lifetime(struct ufs_hba *hba)
+{
+	u32 lifetime;
+	int ret;
+	bool pending = false;
+
+	if (!hba->wb_lifetime_exhausted) {
+		ret = ufshcd_query_attr_retry(hba,
+				UPIU_QUERY_OPCODE_READ_ATTR,
+				QUERY_ATTR_IDN_WB_BUFF_LIFE_TIME_EST,
+				0, 0, &lifetime);
+		if (ret) {
+			dev_warn(hba->dev, "%s: WB lifetime query failed %d\n",
+				 __func__, ret);
+			/* Keep WB policy; retry this query later. */
+			return;
+		}
+
+		if (lifetime != UFS_WB_MAX_USED)
+			return;
+
+		hba->wb_lifetime_exhausted = true;
+		hba->wb_lifetime_disable_pending = true;
+		dev_info(hba->dev, "Write Booster lifetime exhausted\n");
+	}
+
+	if (!hba->wb_lifetime_disable_pending)
+		return;
+
+	/* Stop new WB writes and retry flag clears until all succeed. */
+	if (ufshcd_wb_ctrl(hba, false))
+		pending = true;
+	if (ufshcd_wb_buf_flush_disable(hba))
+		pending = true;
+	ret = ufshcd_wb_toggle_flush_during_h8(hba, false);
+	if (ret) {
+		dev_warn(hba->dev, "%s: WB H8 flush disable failed %d\n",
+			 __func__, ret);
+		pending = true;
+	}
+	hba->wb_lifetime_disable_pending = pending;
+}
+
 static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 {
 	int ret;
@@ -7201,6 +7254,10 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 
 	hba->dev_info.keep_vcc_on = false;
 	if (!ufshcd_wb_sup(hba))
+		return false;
+
+	ufshcd_wb_check_lifetime(hba);
+	if (hba->wb_lifetime_exhausted)
 		return false;
 
 	ret = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,

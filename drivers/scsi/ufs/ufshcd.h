@@ -1138,6 +1138,9 @@ struct ufs_hba {
 	bool phy_init_g4;
 	bool force_g4;
 	bool wb_enabled;
+	/* Confirmed WB exhaustion survives device resets and reprobes. */
+	bool wb_lifetime_exhausted;
+	bool wb_lifetime_disable_pending;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	/* crypto */
