@@ -203,7 +203,7 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 			common_evs[STALL_IDX].last_delta =
 				common_evs[CYC_IDX].last_delta;
 
-		cpu_data->freq = common_evs[CYC_IDX].last_delta / delta;
+		cpu_data->freq = common_evs[CYC_IDX].last_delta / max(1UL, delta);
 		cpu_data->stall_pct = common_evs[CYC_IDX].last_delta ?
 			div64_u64(100ULL * common_evs[STALL_IDX].last_delta,
 				  common_evs[CYC_IDX].last_delta) : 0;
