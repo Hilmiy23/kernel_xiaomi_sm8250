@@ -573,10 +573,12 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 			growth = window_update(&t->win, now, total[t->state]);
 			trace_psi_update_trigger_growth(t, now, growth);
 
-			if (growth < t->threshold)
-				continue;
+			if (!t->pending_event) {
+				if (growth < t->threshold)
+					continue;
 
-			t->pending_event = true;
+				t->pending_event = true;
+			}
 		} else {
 			struct psi_window win = t->win;
 
