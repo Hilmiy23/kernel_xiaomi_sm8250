@@ -543,12 +543,18 @@ static void ramoops_free_przs(struct ramoops_context *cxt)
 {
 	int i;
 
+	persistent_ram_free(cxt->mprz);
+	cxt->mprz = NULL;
+	persistent_ram_free(cxt->cprz);
+	cxt->cprz = NULL;
+
 	/* Free dump PRZs */
 	if (cxt->dprzs) {
 		for (i = 0; i < cxt->max_dump_cnt; i++)
 			persistent_ram_free(cxt->dprzs[i]);
 
 		kfree(cxt->dprzs);
+		cxt->dprzs = NULL;
 		cxt->max_dump_cnt = 0;
 	}
 
@@ -557,6 +563,7 @@ static void ramoops_free_przs(struct ramoops_context *cxt)
 		for (i = 0; i < cxt->max_ftrace_cnt; i++)
 			persistent_ram_free(cxt->fprzs[i]);
 		kfree(cxt->fprzs);
+		cxt->fprzs = NULL;
 		cxt->max_ftrace_cnt = 0;
 	}
 }
@@ -668,6 +675,7 @@ static int ramoops_init_prz(const char *name,
 	if (IS_ERR(*prz)) {
 		int err = PTR_ERR(*prz);
 
+		*prz = NULL;
 		dev_err(dev, "failed to request %s mem region (0x%zx@0x%llx): %d\n",
 			name, sz, (unsigned long long)*paddr, err);
 		return err;
@@ -857,7 +865,7 @@ static int ramoops_probe(struct platform_device *pdev)
 	err = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,
 			       cxt->console_size, 0);
 	if (err)
-		goto fail_init_cprz;
+		goto fail_przs;
 
 	cxt->max_ftrace_cnt = (cxt->flags & RAMOOPS_FLAG_FTRACE_PER_CPU)
 				? nr_cpu_ids
@@ -868,12 +876,12 @@ static int ramoops_probe(struct platform_device *pdev)
 				(cxt->flags & RAMOOPS_FLAG_FTRACE_PER_CPU)
 					? PRZ_FLAG_NO_LOCK : 0);
 	if (err)
-		goto fail_init_fprz;
+		goto fail_przs;
 
 	err = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,
 				cxt->pmsg_size, 0);
 	if (err)
-		goto fail_init_mprz;
+		goto fail_przs;
 
 	cxt->pstore.data = cxt;
 	/*
@@ -903,7 +911,7 @@ static int ramoops_probe(struct platform_device *pdev)
 		if (!cxt->pstore.buf) {
 			pr_err("cannot allocate pstore crash dump buffer\n");
 			err = -ENOMEM;
-			goto fail_clear;
+			goto fail_buf;
 		}
 	}
 
@@ -935,13 +943,9 @@ static int ramoops_probe(struct platform_device *pdev)
 
 fail_buf:
 	kvfree(cxt->pstore.buf);
-fail_clear:
+	cxt->pstore.buf = NULL;
 	cxt->pstore.bufsize = 0;
-	persistent_ram_free(cxt->mprz);
-fail_init_mprz:
-fail_init_fprz:
-	persistent_ram_free(cxt->cprz);
-fail_init_cprz:
+fail_przs:
 	ramoops_free_przs(cxt);
 fail_out:
 	return err;
@@ -956,10 +960,9 @@ static int ramoops_remove(struct platform_device *pdev)
 	synchronize_rcu();
 
 	kvfree(cxt->pstore.buf);
+	cxt->pstore.buf = NULL;
 	cxt->pstore.bufsize = 0;
 
-	persistent_ram_free(cxt->mprz);
-	persistent_ram_free(cxt->cprz);
 	ramoops_free_przs(cxt);
 	cxt->registered = false;
 
