@@ -10744,8 +10744,21 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 			 * that performance might be impacted.
 			 */
 			ret = ufshcd_urgent_bkops(hba);
-			if (ret)
+			if (ret) {
+				/*
+				 * The query path owns recovery of a stuck slot.
+				 * Allow a later suspend unless the host failed.
+				 */
+				ufs_spin_lock_irqsave(hba->host->host_lock,
+						      flags);
+				if (hba->ufshcd_state == UFSHCD_STATE_ERROR)
+					ret = -EIO;
+				else
+					ret = -EBUSY;
+				ufs_spin_unlock_irqrestore(hba->host->host_lock,
+							   flags);
 				goto enable_gating;
+			}
 		} else {
 			/* make sure that auto bkops is disabled */
 			ufshcd_disable_auto_bkops(hba);
