@@ -4624,7 +4624,6 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 #ifdef CONFIG_CGROUP_WRITEBACK
 	INIT_LIST_HEAD(&memcg->cgwb_list);
 #endif
-	idr_replace(&mem_cgroup_idr, memcg, memcg->id.id);
 	lru_gen_init_memcg(memcg);
 	return memcg;
 fail:
@@ -4710,6 +4709,9 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	atomic_set(&memcg->id.ref, 1);
 	css_get(css);
 	lru_gen_online_memcg(memcg);
+
+	/* Publish the ID only after the memcg is ready for lookups. */
+	idr_replace(&mem_cgroup_idr, memcg, memcg->id.id);
 	return 0;
 }
 
