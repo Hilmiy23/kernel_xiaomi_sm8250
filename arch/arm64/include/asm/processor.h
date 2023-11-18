@@ -260,9 +260,11 @@ static inline void prefetchw(const void *ptr)
 #define ARCH_HAS_SPINLOCK_PREFETCH
 static inline void spin_lock_prefetch(const void *ptr)
 {
+#ifndef ARM64_LSE_ATOMICS_ALWAYS
 	asm volatile(ARM64_LSE_ATOMIC_INSN(
 		     "prfm pstl1strm, %a0",
 		     "nop") : : "p" (ptr));
+#endif
 }
 
 #define HAVE_ARCH_PICK_MMAP_LAYOUT

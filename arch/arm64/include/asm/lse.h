@@ -4,7 +4,12 @@
 
 #if defined(CONFIG_AS_LSE) && defined(CONFIG_ARM64_LSE_ATOMICS)
 
-#define __LSE_PREAMBLE	".arch_extension lse\n"
+#define __LSE_ASM(insn)	".arch_extension lse\n" insn
+
+/* The SM8250 CPUs in Munch all implement LSE. */
+#ifdef CONFIG_BOARD_MUNCH
+#define ARM64_LSE_ATOMICS_ALWAYS
+#endif
 
 #include <linux/compiler_types.h>
 #include <linux/export.h>
@@ -17,7 +22,11 @@
 .arch_extension	lse
 
 .macro alt_lse, llsc, lse
+#ifdef ARM64_LSE_ATOMICS_ALWAYS
+	\lse
+#else
 	alternative_insn "\llsc", "\lse", ARM64_HAS_LSE_ATOMICS
+#endif
 .endm
 
 #else	/* __ASSEMBLER__ */
@@ -29,11 +38,19 @@
 
 /* Macro for constructing calls to out-of-line ll/sc atomics */
 #define __LL_SC_CALL(op)	"bl\t" __stringify(__LL_SC_PREFIX(op)) "\n"
-#define __LL_SC_CLOBBERS	"x16", "x17", "x30"
 
-/* In-line patching at runtime */
-#define ARM64_LSE_ATOMIC_INSN(llsc, lse)				\
-	ALTERNATIVE(llsc, __LSE_PREAMBLE lse, ARM64_HAS_LSE_ATOMICS)
+#ifdef ARM64_LSE_ATOMICS_ALWAYS
+#define ARM64_LSE_ATOMIC_INSN(llsc, lse, ...)	__LSE_ASM(lse)
+#define __LSE_CLOBBERS(cl...)			cl
+/* LSE sequences that need a scratch register use x16. */
+#define __LSE_CLOBBERS_TMP(cl...)		"x16", ##cl
+#else
+/* The optional argument pads the LSE sequence for runtime patching. */
+#define ARM64_LSE_ATOMIC_INSN(llsc, lse, ...)				\
+	ALTERNATIVE(llsc, __LSE_ASM(lse __VA_ARGS__), ARM64_HAS_LSE_ATOMICS)
+#define __LSE_CLOBBERS(cl...)			"x16", "x17", "x30", ##cl
+#define __LSE_CLOBBERS_TMP(cl...)		__LSE_CLOBBERS(cl)
+#endif
 
 #endif	/* __ASSEMBLER__ */
 #else	/* CONFIG_AS_LSE && CONFIG_ARM64_LSE_ATOMICS */
@@ -50,7 +67,7 @@
 #define __LL_SC_PREFIX(x)	x
 #define __LL_SC_EXPORT(x)
 
-#define ARM64_LSE_ATOMIC_INSN(llsc, lse)	llsc
+#define ARM64_LSE_ATOMIC_INSN(llsc, lse, ...)	llsc
 
 #endif	/* __ASSEMBLER__ */
 #endif	/* CONFIG_AS_LSE && CONFIG_ARM64_LSE_ATOMICS */

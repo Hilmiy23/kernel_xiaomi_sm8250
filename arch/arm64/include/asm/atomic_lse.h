@@ -33,12 +33,11 @@ static inline void atomic_##op(int i, atomic_t *v)			\
 	register atomic_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(__LL_SC_ATOMIC(op),			\
 "	" #asm_op "	%w[i], %[v]\n")					\
 	: [i] "+r" (w0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS);						\
+	: __LSE_CLOBBERS());						\
 }
 
 ATOMIC_OP(andnot, stclr)
@@ -55,7 +54,6 @@ static inline int atomic_fetch_##op##name(int i, atomic_t *v)		\
 	register atomic_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC(fetch_##op##name),				\
@@ -63,7 +61,7 @@ static inline int atomic_fetch_##op##name(int i, atomic_t *v)		\
 "	" #asm_op #mb "	%w[i], %w[i], %[v]")				\
 	: [i] "+r" (w0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return w0;							\
 }
@@ -89,17 +87,16 @@ static inline int atomic_add_return##name(int i, atomic_t *v)		\
 	register atomic_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC(add_return##name)				\
 	__nops(1),							\
 	/* LSE atomics */						\
-	"	ldadd" #mb "	%w[i], w30, %[v]\n"			\
-	"	add	%w[i], %w[i], w30")				\
+	"	ldadd" #mb "	%w[i], w16, %[v]\n"			\
+	"	add	%w[i], %w[i], w16")				\
 	: [i] "+r" (w0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS_TMP(cl));					\
 									\
 	return w0;							\
 }
@@ -117,7 +114,6 @@ static inline void atomic_and(int i, atomic_t *v)
 	register atomic_t *x1 asm ("x1") = v;
 
 	asm volatile(
-	__LSE_PREAMBLE
 	ARM64_LSE_ATOMIC_INSN(
 	/* LL/SC */
 	__LL_SC_ATOMIC(and)
@@ -127,7 +123,7 @@ static inline void atomic_and(int i, atomic_t *v)
 	"	stclr	%w[i], %[v]")
 	: [i] "+&r" (w0), [v] "+Q" (v->counter)
 	: "r" (x1)
-	: __LL_SC_CLOBBERS);
+	: __LSE_CLOBBERS());
 }
 
 #define ATOMIC_FETCH_OP_AND(name, mb, cl...)				\
@@ -137,7 +133,6 @@ static inline int atomic_fetch_and##name(int i, atomic_t *v)		\
 	register atomic_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC(fetch_and##name)					\
@@ -147,7 +142,7 @@ static inline int atomic_fetch_and##name(int i, atomic_t *v)		\
 	"	ldclr" #mb "	%w[i], %w[i], %[v]")			\
 	: [i] "+&r" (w0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return w0;							\
 }
@@ -165,7 +160,6 @@ static inline void atomic_sub(int i, atomic_t *v)
 	register atomic_t *x1 asm ("x1") = v;
 
 	asm volatile(
-	__LSE_PREAMBLE
 	ARM64_LSE_ATOMIC_INSN(
 	/* LL/SC */
 	__LL_SC_ATOMIC(sub)
@@ -175,7 +169,7 @@ static inline void atomic_sub(int i, atomic_t *v)
 	"	stadd	%w[i], %[v]")
 	: [i] "+&r" (w0), [v] "+Q" (v->counter)
 	: "r" (x1)
-	: __LL_SC_CLOBBERS);
+	: __LSE_CLOBBERS());
 }
 
 #define ATOMIC_OP_SUB_RETURN(name, mb, cl...)				\
@@ -185,18 +179,17 @@ static inline int atomic_sub_return##name(int i, atomic_t *v)		\
 	register atomic_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC(sub_return##name)				\
 	__nops(2),							\
 	/* LSE atomics */						\
 	"	neg	%w[i], %w[i]\n"					\
-	"	ldadd" #mb "	%w[i], w30, %[v]\n"			\
-	"	add	%w[i], %w[i], w30")				\
+	"	ldadd" #mb "	%w[i], w16, %[v]\n"			\
+	"	add	%w[i], %w[i], w16")				\
 	: [i] "+&r" (w0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS , ##cl);					\
+	: __LSE_CLOBBERS_TMP(cl));					\
 									\
 	return w0;							\
 }
@@ -215,7 +208,6 @@ static inline int atomic_fetch_sub##name(int i, atomic_t *v)		\
 	register atomic_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC(fetch_sub##name)					\
@@ -225,7 +217,7 @@ static inline int atomic_fetch_sub##name(int i, atomic_t *v)		\
 	"	ldadd" #mb "	%w[i], %w[i], %[v]")			\
 	: [i] "+&r" (w0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return w0;							\
 }
@@ -246,12 +238,11 @@ static inline void atomic64_##op(long i, atomic64_t *v)			\
 	register atomic64_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(__LL_SC_ATOMIC64(op),			\
 "	" #asm_op "	%[i], %[v]\n")					\
 	: [i] "+r" (x0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS);						\
+	: __LSE_CLOBBERS());						\
 }
 
 ATOMIC64_OP(andnot, stclr)
@@ -268,7 +259,6 @@ static inline long atomic64_fetch_##op##name(long i, atomic64_t *v)	\
 	register atomic64_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC64(fetch_##op##name),				\
@@ -276,7 +266,7 @@ static inline long atomic64_fetch_##op##name(long i, atomic64_t *v)	\
 "	" #asm_op #mb "	%[i], %[i], %[v]")				\
 	: [i] "+r" (x0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return x0;							\
 }
@@ -302,17 +292,16 @@ static inline long atomic64_add_return##name(long i, atomic64_t *v)	\
 	register atomic64_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC64(add_return##name)				\
 	__nops(1),							\
 	/* LSE atomics */						\
-	"	ldadd" #mb "	%[i], x30, %[v]\n"			\
-	"	add	%[i], %[i], x30")				\
+	"	ldadd" #mb "	%[i], x16, %[v]\n"			\
+	"	add	%[i], %[i], x16")				\
 	: [i] "+r" (x0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS_TMP(cl));					\
 									\
 	return x0;							\
 }
@@ -330,7 +319,6 @@ static inline void atomic64_and(long i, atomic64_t *v)
 	register atomic64_t *x1 asm ("x1") = v;
 
 	asm volatile(
-	__LSE_PREAMBLE
 	ARM64_LSE_ATOMIC_INSN(
 	/* LL/SC */
 	__LL_SC_ATOMIC64(and)
@@ -340,7 +328,7 @@ static inline void atomic64_and(long i, atomic64_t *v)
 	"	stclr	%[i], %[v]")
 	: [i] "+&r" (x0), [v] "+Q" (v->counter)
 	: "r" (x1)
-	: __LL_SC_CLOBBERS);
+	: __LSE_CLOBBERS());
 }
 
 #define ATOMIC64_FETCH_OP_AND(name, mb, cl...)				\
@@ -350,7 +338,6 @@ static inline long atomic64_fetch_and##name(long i, atomic64_t *v)	\
 	register atomic64_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC64(fetch_and##name)				\
@@ -360,7 +347,7 @@ static inline long atomic64_fetch_and##name(long i, atomic64_t *v)	\
 	"	ldclr" #mb "	%[i], %[i], %[v]")			\
 	: [i] "+&r" (x0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return x0;							\
 }
@@ -378,7 +365,6 @@ static inline void atomic64_sub(long i, atomic64_t *v)
 	register atomic64_t *x1 asm ("x1") = v;
 
 	asm volatile(
-	__LSE_PREAMBLE
 	ARM64_LSE_ATOMIC_INSN(
 	/* LL/SC */
 	__LL_SC_ATOMIC64(sub)
@@ -388,7 +374,7 @@ static inline void atomic64_sub(long i, atomic64_t *v)
 	"	stadd	%[i], %[v]")
 	: [i] "+&r" (x0), [v] "+Q" (v->counter)
 	: "r" (x1)
-	: __LL_SC_CLOBBERS);
+	: __LSE_CLOBBERS());
 }
 
 #define ATOMIC64_OP_SUB_RETURN(name, mb, cl...)				\
@@ -398,18 +384,17 @@ static inline long atomic64_sub_return##name(long i, atomic64_t *v)	\
 	register atomic64_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC64(sub_return##name)				\
 	__nops(2),							\
 	/* LSE atomics */						\
 	"	neg	%[i], %[i]\n"					\
-	"	ldadd" #mb "	%[i], x30, %[v]\n"			\
-	"	add	%[i], %[i], x30")				\
+	"	ldadd" #mb "	%[i], x16, %[v]\n"			\
+	"	add	%[i], %[i], x16")				\
 	: [i] "+&r" (x0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS_TMP(cl));					\
 									\
 	return x0;							\
 }
@@ -428,7 +413,6 @@ static inline long atomic64_fetch_sub##name(long i, atomic64_t *v)	\
 	register atomic64_t *x1 asm ("x1") = v;				\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_ATOMIC64(fetch_sub##name)				\
@@ -438,7 +422,7 @@ static inline long atomic64_fetch_sub##name(long i, atomic64_t *v)	\
 	"	ldadd" #mb "	%[i], %[i], %[v]")			\
 	: [i] "+&r" (x0), [v] "+Q" (v->counter)				\
 	: "r" (x1)							\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return x0;							\
 }
@@ -455,23 +439,22 @@ static inline long atomic64_dec_if_positive(atomic64_t *v)
 	register long x0 asm ("x0") = (long)v;
 
 	asm volatile(
-	__LSE_PREAMBLE
 	ARM64_LSE_ATOMIC_INSN(
 	/* LL/SC */
 	__LL_SC_ATOMIC64(dec_if_positive)
 	__nops(6),
 	/* LSE atomics */
-	"1:	ldr	x30, %[v]\n"
-	"	subs	%[ret], x30, #1\n"
+	"1:	ldr	x16, %[v]\n"
+	"	subs	%[ret], x16, #1\n"
 	"	b.lt	2f\n"
-	"	casal	x30, %[ret], %[v]\n"
-	"	sub	x30, x30, #1\n"
-	"	sub	x30, x30, %[ret]\n"
-	"	cbnz	x30, 1b\n"
+	"	casal	x16, %[ret], %[v]\n"
+	"	sub	x16, x16, #1\n"
+	"	sub	x16, x16, %[ret]\n"
+	"	cbnz	x16, 1b\n"
 	"2:")
 	: [ret] "+&r" (x0), [v] "+Q" (v->counter)
 	:
-	: __LL_SC_CLOBBERS, "cc", "memory");
+	: __LSE_CLOBBERS_TMP("cc", "memory"));
 
 	return x0;
 }
@@ -490,18 +473,17 @@ static inline unsigned long __cmpxchg_case_##name(volatile void *ptr,	\
 	register unsigned long x2 asm ("x2") = new;			\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_CMPXCHG(name)						\
 	__nops(2),							\
 	/* LSE atomics */						\
-	"	mov	" #w "30, %" #w "[old]\n"			\
-	"	cas" #mb #sz "\t" #w "30, %" #w "[new], %[v]\n"		\
-	"	mov	%" #w "[ret], " #w "30")			\
+	"	mov	" #w "16, %" #w "[old]\n"			\
+	"	cas" #mb #sz "\t" #w "16, %" #w "[new], %[v]\n"		\
+	"	mov	%" #w "[ret], " #w "16")			\
 	: [ret] "+r" (x0), [v] "+Q" (*(unsigned long *)ptr)		\
 	: [old] "r" (x1), [new] "r" (x2)				\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS_TMP(cl));					\
 									\
 	return x0;							\
 }
@@ -544,7 +526,6 @@ static inline long __cmpxchg_double##name(unsigned long old1,		\
 	register unsigned long x4 asm ("x4") = (unsigned long)ptr;	\
 									\
 	asm volatile(							\
-	__LSE_PREAMBLE							\
 	ARM64_LSE_ATOMIC_INSN(						\
 	/* LL/SC */							\
 	__LL_SC_CMPXCHG_DBL(name)					\
@@ -558,7 +539,7 @@ static inline long __cmpxchg_double##name(unsigned long old1,		\
 	  [v] "+Q" (*(unsigned long *)ptr)				\
 	: [new1] "r" (x2), [new2] "r" (x3), [ptr] "r" (x4),		\
 	  [oldval1] "r" (oldval1), [oldval2] "r" (oldval2)		\
-	: __LL_SC_CLOBBERS, ##cl);					\
+	: __LSE_CLOBBERS(cl));						\
 									\
 	return x0;							\
 }

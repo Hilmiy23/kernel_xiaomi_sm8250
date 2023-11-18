@@ -20,6 +20,7 @@
 
 #include <asm/alternative.h>
 #include <asm/cmpxchg.h>
+#include <asm/lse.h>
 #include <asm/stack_pointer.h>
 
 static inline void set_my_cpu_offset(unsigned long off)
@@ -47,6 +48,50 @@ static inline unsigned long __my_cpu_offset(void)
 	return off;
 }
 #define __my_cpu_offset __my_cpu_offset()
+
+#ifdef ARM64_LSE_ATOMICS_ALWAYS
+
+#define __percpu_lse_op(type, asm_op, w, ptr, val)			\
+({									\
+	type previous;							\
+	asm volatile(__LSE_ASM(asm_op "\t%" w "2, %" w "0, %1")		\
+		     : "=r" (previous), "+Q" (*(type *)(ptr))		\
+		     : "r" (val));					\
+	previous;							\
+})
+
+#define PERCPU_OP(op, asm_op, operand, alu_op)				\
+static __always_inline unsigned long __percpu_##op(void *ptr,		\
+				unsigned long val, int size)		\
+{									\
+	unsigned long old;						\
+									\
+	switch (size) {							\
+	case 1:								\
+		old = __percpu_lse_op(u8, #asm_op "b", "w", ptr, operand); \
+		return (u8)(old alu_op val);				\
+	case 2:								\
+		old = __percpu_lse_op(u16, #asm_op "h", "w", ptr, operand); \
+		return (u16)(old alu_op val);				\
+	case 4:								\
+		old = __percpu_lse_op(u32, #asm_op, "w", ptr, operand);	\
+		return (u32)(old alu_op val);				\
+	case 8:								\
+		old = __percpu_lse_op(u64, #asm_op, "x", ptr, operand);	\
+		return old alu_op val;					\
+	default:							\
+		BUILD_BUG();						\
+		return 0;						\
+	}								\
+}
+
+PERCPU_OP(add, ldadd, val, +)
+PERCPU_OP(and, ldclr, ~val, &)
+PERCPU_OP(or, ldset, val, |)
+#undef PERCPU_OP
+#undef __percpu_lse_op
+
+#else
 
 #define PERCPU_OP(op, asm_op)						\
 static inline unsigned long __percpu_##op(void *ptr,			\
@@ -108,6 +153,8 @@ PERCPU_OP(and, and)
 PERCPU_OP(or, orr)
 #undef PERCPU_OP
 
+#endif
+
 static inline unsigned long __percpu_read(void *ptr, int size)
 {
 	unsigned long ret;
@@ -156,6 +203,9 @@ static inline void __percpu_write(void *ptr, unsigned long val, int size)
 static inline unsigned long __percpu_xchg(void *ptr, unsigned long val,
 						int size)
 {
+#ifdef ARM64_LSE_ATOMICS_ALWAYS
+	return __xchg(val, ptr, size);
+#else
 	unsigned long ret, loop;
 
 	switch (size) {
@@ -201,6 +251,7 @@ static inline unsigned long __percpu_xchg(void *ptr, unsigned long val,
 	}
 
 	return ret;
+#endif
 }
 
 /* this_cpu_cmpxchg */
