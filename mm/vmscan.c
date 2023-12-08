@@ -4829,8 +4829,6 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	if (prot == MEMCG_PROT_MIN)
 		return MEMCG_LRU_YOUNG;
-	if (!lruvec_is_sizable(lruvec, sc))
-		return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
 	if (prot == MEMCG_PROT_LOW) {
 		if (seg != MEMCG_LRU_TAIL)
 			return MEMCG_LRU_TAIL;
@@ -4845,7 +4843,15 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	vmpressure(sc->gfp_mask, memcg, false, sc->nr_scanned - scanned,
 		   sc->nr_reclaimed - reclaimed, sc->order);
 	account_reclaimed_slab(sc);
-	return success ? MEMCG_LRU_YOUNG : MEMCG_LRU_NOP;
+
+	if (success)
+		return MEMCG_LRU_YOUNG;
+
+	if (lruvec_is_sizable(lruvec, sc))
+		return MEMCG_LRU_NOP;
+
+	/* Try shrinkers before moving small folio LRUs out of the way. */
+	return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
 }
 
 #ifdef CONFIG_MEMCG
