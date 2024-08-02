@@ -4470,11 +4470,30 @@ static struct cftype mem_cgroup_legacy_files[] = {
  */
 
 static DEFINE_IDR(mem_cgroup_idr);
+static DEFINE_SPINLOCK(memcg_idr_lock);
+
+static int mem_cgroup_alloc_id(void)
+{
+	unsigned long flags;
+	int id;
+
+	idr_preload(GFP_KERNEL);
+	spin_lock_irqsave(&memcg_idr_lock, flags);
+	id = idr_alloc(&mem_cgroup_idr, NULL, 1, MEM_CGROUP_ID_MAX, GFP_NOWAIT);
+	spin_unlock_irqrestore(&memcg_idr_lock, flags);
+	idr_preload_end();
+
+	return id;
+}
 
 static void mem_cgroup_id_remove(struct mem_cgroup *memcg)
 {
+	unsigned long flags;
+
 	if (memcg->id.id > 0) {
+		spin_lock_irqsave(&memcg_idr_lock, flags);
 		idr_remove(&mem_cgroup_idr, memcg->id.id);
+		spin_unlock_irqrestore(&memcg_idr_lock, flags);
 		memcg->id.id = 0;
 	}
 }
@@ -4592,9 +4611,7 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	if (!memcg)
 		return NULL;
 
-	memcg->id.id = idr_alloc(&mem_cgroup_idr, NULL,
-				 1, MEM_CGROUP_ID_MAX,
-				 GFP_KERNEL);
+	memcg->id.id = mem_cgroup_alloc_id();
 	if (memcg->id.id < 0)
 		goto fail;
 
@@ -4694,6 +4711,7 @@ fail:
 static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+	unsigned long flags;
 
 	/*
 	 * A memcg must be visible for memcg_expand_shrinker_maps()
@@ -4711,7 +4729,9 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	lru_gen_online_memcg(memcg);
 
 	/* Publish the ID only after the memcg is ready for lookups. */
+	spin_lock_irqsave(&memcg_idr_lock, flags);
 	idr_replace(&mem_cgroup_idr, memcg, memcg->id.id);
+	spin_unlock_irqrestore(&memcg_idr_lock, flags);
 	return 0;
 }
 
