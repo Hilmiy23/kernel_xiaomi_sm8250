@@ -177,6 +177,12 @@ static inline int page_lru_gen(struct page *page)
 	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
+static inline void page_clear_lru_refs(struct page *page)
+{
+	set_mask_bits(&page->flags, LRU_REFS_MASK |
+		      BIT(PG_referenced) | BIT(PG_workingset), 0);
+}
+
 static inline bool lru_gen_is_active(struct lruvec *lruvec, int gen)
 {
 	unsigned long max_seq = lruvec->lrugen.max_seq;
@@ -238,6 +244,7 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 {
 	unsigned long seq;
 	unsigned long flags;
+	unsigned long mask;
 	int gen = page_lru_gen(page);
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
@@ -273,7 +280,11 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 	gen = lru_gen_from_seq(seq);
 	flags = (gen + 1UL) << LRU_GEN_PGOFF;
 	/* see the comment on MIN_NR_GENS about PG_active */
-	set_mask_bits(&page->flags, LRU_GEN_MASK | BIT(PG_active), flags);
+	mask = LRU_GEN_MASK | BIT(PG_active);
+	/* Preserve PG_workingset for refault and PSI accounting. */
+	if (PageActive(page))
+		mask |= LRU_REFS_MASK | BIT(PG_referenced);
+	set_mask_bits(&page->flags, mask, flags);
 
 	lru_gen_update_size(lruvec, page, -1, gen);
 	/* for rotate_reclaimable_page() */
