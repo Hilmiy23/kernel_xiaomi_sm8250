@@ -29,6 +29,7 @@
 #include <linux/kthread.h>
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
+#include <linux/math64.h>
 
 enum common_ev_idx {
 	INST_IDX,
@@ -203,9 +204,9 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 				common_evs[CYC_IDX].last_delta;
 
 		cpu_data->freq = common_evs[CYC_IDX].last_delta / delta;
-		cpu_data->stall_pct = mult_frac(100,
-				common_evs[STALL_IDX].last_delta,
-				common_evs[CYC_IDX].last_delta);
+		cpu_data->stall_pct = common_evs[CYC_IDX].last_delta ?
+			div64_u64(100ULL * common_evs[STALL_IDX].last_delta,
+				  common_evs[CYC_IDX].last_delta) : 0;
 	}
 
 	for (i = 0; i < cpu_grp->num_mons; i++) {
@@ -252,9 +253,10 @@ static unsigned long get_cnt(struct memlat_hwmon *hw)
 			devstats->mem_count = 1;
 		}
 
-		if (mon->access_ev_id && mon->wb_ev_id)
+		if (mon->access_ev_id && mon->wb_ev_id &&
+		    mon->access_ev[mon_idx].last_delta)
 			devstats->wb_pct =
-				mult_frac(100, mon->wb_ev[mon_idx].last_delta,
+				div64_u64(100ULL * mon->wb_ev[mon_idx].last_delta,
 					  mon->access_ev[mon_idx].last_delta);
 		else
 			devstats->wb_pct = 0;
