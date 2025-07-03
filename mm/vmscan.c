@@ -3859,6 +3859,7 @@ static bool try_to_inc_min_seq(struct lruvec *lruvec, bool can_swap)
 {
 	int gen, type, zone;
 	bool success = false;
+	bool seq_increased = false;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	DEFINE_MIN_SEQ(lruvec);
 
@@ -3874,10 +3875,14 @@ static bool try_to_inc_min_seq(struct lruvec *lruvec, bool can_swap)
 			}
 
 			min_seq[type]++;
+			seq_increased = true;
 		}
 next:
 		;
 	}
+
+	if (!seq_increased)
+		return false;
 
 	/* see the comment on lru_gen_struct */
 	if (can_swap) {
