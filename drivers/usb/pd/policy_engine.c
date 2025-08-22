@@ -1058,12 +1058,13 @@ static int pd_eval_src_caps(struct usbpd *pd)
 		start_usb_peripheral(pd);
 
 	/* Select the first PDO (vSafe5V) immediately. */
-	/* Select thr first PDO for zimi adapter*/
+	if (IS_ENABLED(CONFIG_BOARD_MUNCH))
+		return pd_select_pdo(pd, 1, 0, 0);
+
+	/* Preserve the Zimi adapter workaround for 2S devices. */
 	if (pd->batt_2s && pd->adapter_id == 0xA819)
 		pd_select_pdo(pd, 2, 0, 0);
-	else if (pd->request_reject == 1)
-		;
-	else
+	else if (!pd->request_reject)
 		pd_select_pdo(pd, 1, 0, 0);
 
 	return 0;
@@ -1080,6 +1081,7 @@ static void pd_send_hard_reset(struct usbpd *pd)
 	pd_phy_signal(HARD_RESET_SIG);
 	pd->in_pr_swap = false;
 	pd->pd_connected = false;
+	pd->request_reject = false;
 	reset_vdm_state(pd);
 	power_supply_set_property(pd->usb_psy, POWER_SUPPLY_PROP_PR_SWAP, &val);
 }
@@ -3665,6 +3667,7 @@ static void handle_disconnect(struct usbpd *pd)
 	pd->pd_connected = false;
 	pd->verifed = false;
 	pd->in_explicit_contract = false;
+	pd->request_reject = false;
 	pd->hard_reset_recvd = false;
 	pd->caps_count = 0;
 	pd->hard_reset_count = 0;
@@ -3778,6 +3781,7 @@ static void handle_hard_reset(struct usbpd *pd)
 			POWER_SUPPLY_PROP_PR_SWAP, &val);
 
 	pd->in_explicit_contract = false;
+	pd->request_reject = false;
 	pd->selected_pdo = pd->requested_pdo = 0;
 	pd->rdo = 0;
 	rx_msg_cleanup(pd);
