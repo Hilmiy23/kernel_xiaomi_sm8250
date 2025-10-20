@@ -5295,6 +5295,8 @@ int ufshcd_dme_get_attr(struct ufs_hba *hba, u32 attr_sel,
 	    && pwr_mode_change)
 		ufshcd_change_power_mode(hba, &orig_pwr_info);
 out:
+	if (ret && mib_val)
+		*mib_val = 0;
 	return ret;
 }
 EXPORT_SYMBOL_GPL(ufshcd_dme_get_attr);
