@@ -1833,10 +1833,6 @@ static int ufshcd_devfreq_scale(struct ufs_hba *hba, bool scale_up)
 				hba->clk_gating.delay_ms_pwr_save;
 	}
 
-	/* Enable Write Booster if we have scaled up else disable it */
-	up_write(&hba->lock);
-	ufshcd_wb_ctrl(hba, scale_up);
-	down_write(&hba->lock);
 	goto clk_scaling_unprepare;
 
 scale_up_gear:
@@ -1846,6 +1842,9 @@ scale_up_gear:
 		ufshcd_scale_gear(hba, true);
 clk_scaling_unprepare:
 	ufshcd_clock_scaling_unprepare(hba);
+	/* The Write Booster query needs a tag from the unblocked host. */
+	if (!ret)
+		ufshcd_wb_ctrl(hba, scale_up);
 out:
 	hba->ufs_stats.clk_rel.ctx = CLK_SCALE_WORK;
 	ufshcd_release_all(hba);
