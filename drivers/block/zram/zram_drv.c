@@ -1645,11 +1645,11 @@ static int read_incompressible_page(struct zram *zram, struct page *page,
 	void *src, *dst;
 
 	handle = zram_get_handle(zram, index);
-	src = zs_obj_read_begin(zram->mem_pool, handle, NULL);
+	src = zs_obj_read_begin(zram->mem_pool, handle, PAGE_SIZE, NULL);
 	dst = kmap_atomic(page);
 	copy_page(dst, src);
 	kunmap_atomic(dst);
-	zs_obj_read_end(zram->mem_pool, handle, src);
+	zs_obj_read_end(zram->mem_pool, handle, PAGE_SIZE, src);
 
 	return 0;
 }
@@ -1675,7 +1675,8 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 	if (trace_wait)
 		trace_zram_stream_wait(zram->comps[prio]->ops->name, index,
 			false, ktime_get_ns() - start);
-	src = zs_obj_read_begin(zram->mem_pool, handle, zstrm->local_copy);
+	src = zs_obj_read_begin(zram->mem_pool, handle, size,
+				zstrm->local_copy);
 	dst = kmap(page);
 	trace_decode = trace_zram_decompress_enabled();
 	if (trace_decode)
@@ -1685,7 +1686,7 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 		trace_zram_decompress(zram->comps[prio]->ops->name, index,
 			size, ktime_get_ns() - start, ret);
 	kunmap(page);
-	zs_obj_read_end(zram->mem_pool, handle, src);
+	zs_obj_read_end(zram->mem_pool, handle, size, src);
 	zcomp_stream_put(zstrm);
 
 	return ret;

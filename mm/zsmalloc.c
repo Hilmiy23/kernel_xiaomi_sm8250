@@ -551,13 +551,13 @@ static void zs_zpool_free(void *pool, unsigned long handle)
 static void *zs_zpool_obj_read_begin(void *pool, unsigned long handle,
 				     void *local_copy)
 {
-	return zs_obj_read_begin(pool, handle, local_copy);
+	return zs_obj_read_begin(pool, handle, 0, local_copy);
 }
 
 static void zs_zpool_obj_read_end(void *pool, unsigned long handle,
 				  void *handle_mem)
 {
-	zs_obj_read_end(pool, handle, handle_mem);
+	zs_obj_read_end(pool, handle, 0, handle_mem);
 }
 
 static void zs_zpool_obj_write(void *pool, unsigned long handle,
@@ -1245,14 +1245,21 @@ unsigned long zs_get_total_pages(struct zs_pool *pool)
 }
 EXPORT_SYMBOL_GPL(zs_get_total_pages);
 
+static bool zs_obj_read_atomic(size_t mem_len)
+{
+	/* Preserve atomic mappings for zpool callers and raw page copies. */
+	return IS_ENABLED(CONFIG_HIGHMEM) && (!mem_len || mem_len == PAGE_SIZE);
+}
+
 void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
-			void *local_copy)
+			size_t mem_len, void *local_copy)
 {
 	struct zspage *zspage;
 	struct page *page;
 	unsigned long obj, off;
 	unsigned int obj_idx;
 	struct size_class *class;
+	size_t header_size, size;
 	void *addr;
 
 	/* Guarantee we can get zspage from handle safely */
@@ -1268,64 +1275,51 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 
 	class = zspage_class(pool, zspage);
 	off = offset_in_page(class->size * obj_idx);
+	header_size = ZsHugePage(zspage) ? 0 : ZS_HANDLE_SIZE;
+	/* Legacy zpool callers do not pass the object length. */
+	size = mem_len ? mem_len + header_size : class->size;
 
-	if (off + class->size <= PAGE_SIZE) {
-		/* this object is contained entirely within a page */
-#ifdef CONFIG_HIGHMEM
-		addr = kmap_atomic(page);
-#else
-		/* Keep the permanent lowmem mapping preemptible for readers. */
-		addr = page_address(page);
-#endif
-		addr += off;
-	} else {
-		size_t sizes[2];
+	if (off + size > PAGE_SIZE) {
+		size_t first = PAGE_SIZE - off;
 
-		/* this object spans two pages */
-		sizes[0] = PAGE_SIZE - off;
-		sizes[1] = class->size - sizes[0];
 		addr = local_copy;
-
-		memcpy_from_page(addr, page,
-				 off, sizes[0]);
-		memcpy_from_page(addr + sizes[0],
-				 get_next_page(page),
-				 0, sizes[1]);
+		memcpy_from_page(addr, page, off, first);
+		memcpy_from_page(addr + first, get_next_page(page), 0,
+				 size - first);
+	} else if (zs_obj_read_atomic(mem_len)) {
+		addr = kmap_atomic(page) + off;
+	} else if (PageHighMem(page)) {
+		/* Compressed reads may sleep during decompression. */
+		addr = local_copy;
+		memcpy_from_page(addr, page, off, size);
+	} else {
+		addr = page_address(page) + off;
 	}
 
-	if (!ZsHugePage(zspage))
-		addr += ZS_HANDLE_SIZE;
-
-	return addr;
+	return addr + header_size;
 }
 EXPORT_SYMBOL_GPL(zs_obj_read_begin);
 
 void zs_obj_read_end(struct zs_pool *pool, unsigned long handle,
-		     void *handle_mem)
+		     size_t mem_len, void *handle_mem)
 {
 	struct zspage *zspage;
 	struct page *page;
 	unsigned long obj;
 	unsigned int obj_idx;
-#ifdef CONFIG_HIGHMEM
-	unsigned long off;
-	struct size_class *class;
-#endif
 
 	obj = handle_to_obj(handle);
 	obj_to_location(obj, &page, &obj_idx);
 	zspage = get_zspage(page);
-#ifdef CONFIG_HIGHMEM
-	class = zspage_class(pool, zspage);
-	off = offset_in_page(class->size * obj_idx);
+	if (zs_obj_read_atomic(mem_len)) {
+		struct size_class *class = zspage_class(pool, zspage);
+		unsigned long off = offset_in_page(class->size * obj_idx);
+		size_t header_size = ZsHugePage(zspage) ? 0 : ZS_HANDLE_SIZE;
+		size_t size = mem_len ? mem_len + header_size : class->size;
 
-	if (off + class->size <= PAGE_SIZE) {
-		if (!ZsHugePage(zspage))
-			off += ZS_HANDLE_SIZE;
-		handle_mem -= off;
-		kunmap_atomic(handle_mem);
+		if (off + size <= PAGE_SIZE)
+			kunmap_atomic(handle_mem - off - header_size);
 	}
-#endif
 
 	zspage_read_unlock(zspage);
 }
