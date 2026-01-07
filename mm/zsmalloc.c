@@ -1276,8 +1276,9 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 	class = zspage_class(pool, zspage);
 	off = offset_in_page(class->size * obj_idx);
 	header_size = ZsHugePage(zspage) ? 0 : ZS_HANDLE_SIZE;
+	off += header_size;
 	/* Legacy zpool callers do not pass the object length. */
-	size = mem_len ? mem_len + header_size : class->size;
+	size = mem_len ? mem_len : class->size - header_size;
 
 	if (off + size > PAGE_SIZE) {
 		size_t first = PAGE_SIZE - off;
@@ -1296,7 +1297,7 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 		addr = page_address(page) + off;
 	}
 
-	return addr + header_size;
+	return addr;
 }
 EXPORT_SYMBOL_GPL(zs_obj_read_begin);
 
@@ -1315,10 +1316,11 @@ void zs_obj_read_end(struct zs_pool *pool, unsigned long handle,
 		struct size_class *class = zspage_class(pool, zspage);
 		unsigned long off = offset_in_page(class->size * obj_idx);
 		size_t header_size = ZsHugePage(zspage) ? 0 : ZS_HANDLE_SIZE;
-		size_t size = mem_len ? mem_len + header_size : class->size;
+		size_t size = mem_len ? mem_len : class->size - header_size;
 
+		off += header_size;
 		if (off + size <= PAGE_SIZE)
-			kunmap_atomic(handle_mem - off - header_size);
+			kunmap_atomic(handle_mem - off);
 	}
 
 	zspage_read_unlock(zspage);
