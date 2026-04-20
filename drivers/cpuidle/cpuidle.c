@@ -10,6 +10,7 @@
 
 #include <linux/clockchips.h>
 #include <linux/kernel.h>
+#include <linux/fie.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
@@ -148,6 +149,7 @@ static void enter_s2idle_proper(struct cpuidle_driver *drv,
 	 * cpuidle mechanism enables interrupts and doing that with timekeeping
 	 * suspended is generally unsafe.
 	 */
+	fie_idle_enter();
 	stop_critical_timings();
 	rcu_idle_enter();
 	drv->states[index].enter_s2idle(dev, drv, index);
@@ -159,6 +161,7 @@ static void enter_s2idle_proper(struct cpuidle_driver *drv,
 	 * critical sections, so tell RCU about that.
 	 */
 	rcu_idle_exit();
+	fie_idle_exit();
 	tick_unfreeze();
 	start_critical_timings();
 
@@ -231,10 +234,12 @@ int cpuidle_enter_state(struct cpuidle_device *dev, struct cpuidle_driver *drv,
 	trace_cpu_idle(index, dev->cpu);
 	time_start = ns_to_ktime(local_clock());
 
+	fie_idle_enter();
 	stop_critical_timings();
 	rcu_idle_enter();
 	entered_state = target_state->enter(dev, drv, index);
 	rcu_idle_exit();
+	fie_idle_exit();
 	start_critical_timings();
 
 	sched_clock_idle_wakeup_event();

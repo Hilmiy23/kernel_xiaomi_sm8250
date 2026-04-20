@@ -1274,6 +1274,16 @@ config CHECKPOINT_RESTORE
 
 	  If unsure, say N here.
 
+config SCHED_FIE
+	bool "Counter-based scheduler frequency invariance"
+	depends on ARM64 && SMP && CPU_IDLE && ARM_QCOM_CPUFREQ_HW
+	depends on PERF_EVENTS && HW_PERF_EVENTS && !SCHED_WALT
+	help
+	  Measure CPU frequency from local perf cycle counters immediately before
+	  PELT updates. The Qualcomm cpufreq driver provides each clock domain's
+	  maximum frequency. CPUs without a running counter retain the cpufreq
+	  driver's frequency scale.
+
 config SCHED_CASS
 	bool "Capacity Aware Superset Scheduler"
 	depends on SMP
