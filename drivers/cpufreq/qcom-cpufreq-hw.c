@@ -5,6 +5,7 @@
 
 #include <linux/cpufreq.h>
 #include <linux/init.h>
+#include <linux/fie.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -353,6 +354,8 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	struct em_data_callback em_cb = EM_DATA_CB(of_dev_pm_opp_get_cpu_power);
 	struct cpufreq_qcom *c;
 	struct device *cpu_dev;
+	struct cpufreq_frequency_table *pos;
+	unsigned int max_freq = 0;
 	int ret;
 
 	cpu_dev = get_cpu_device(policy->cpu);
@@ -402,6 +405,11 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		c->dcvsh_freq_limit = U32_MAX;
 		device_create_file(cpu_dev, &c->freq_limit_attr);
 	}
+
+	/* cpuinfo.max_freq is not populated until after ->init() returns. */
+	cpufreq_for_each_valid_entry(pos, c->table)
+		max_freq = max(max_freq, pos->frequency);
+	fie_init_cpu_domain(&c->related_cpus, max_freq);
 
 	return 0;
 }
