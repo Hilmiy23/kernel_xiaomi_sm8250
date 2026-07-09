@@ -487,20 +487,22 @@ EXPORT_SYMBOL_GPL(smp_call_function_any);
  * @mask: The set of cpus to run on (only runs on online subset).
  * @func: The function to run. This must be fast and non-blocking.
  * @info: An arbitrary pointer to pass to the function.
- * @wait: If true, wait (atomically) until function has completed
- *        on other CPUs.
+ * @wait: If true, wait until the function has completed on other CPUs.
  *
  * If @wait is true, then returns once @func has returned.
  *
  * You must not call this function with disabled interrupts or from a
- * hardware interrupt handler or from a bottom half handler. Preemption
- * must be disabled when calling this function.
+ * hardware interrupt handler or from a bottom half handler.
  */
 void smp_call_function_many(const struct cpumask *mask,
 			    smp_call_func_t func, void *info, bool wait)
 {
+	bool preemptible_wait = IS_ENABLED(CONFIG_PREEMPT) && wait &&
+				sizeof(cpumask_t) == sizeof(unsigned long);
+	struct cpumask *cpumask;
 	struct call_function_data *cfd;
-	int cpu, next_cpu, this_cpu = smp_processor_id();
+	cpumask_t wait_mask;
+	int cpu, next_cpu, this_cpu = get_cpu();
 
 	/*
 	 * Can deadlock when called with interrupts disabled.
@@ -518,7 +520,7 @@ void smp_call_function_many(const struct cpumask *mask,
 
 	/* No online cpus?  We're done. */
 	if (cpu >= nr_cpu_ids)
-		return;
+		goto out;
 
 	/* Do we have another CPU which isn't us? */
 	next_cpu = cpumask_next_and(cpu, mask, cpu_online_mask);
@@ -527,21 +529,23 @@ void smp_call_function_many(const struct cpumask *mask,
 
 	/* Fastpath: do that cpu by itself. */
 	if (next_cpu >= nr_cpu_ids) {
-		smp_call_function_single(cpu, func, info, wait);
+		smp_call_function_single_pinned(cpu, func, info, wait,
+						this_cpu);
 		return;
 	}
 
 	cfd = this_cpu_ptr(&cfd_data);
+	cpumask = preemptible_wait ? &wait_mask : cfd->cpumask;
 
-	cpumask_and(cfd->cpumask, mask, cpu_online_mask);
-	__cpumask_clear_cpu(this_cpu, cfd->cpumask);
+	cpumask_and(cpumask, mask, cpu_online_mask);
+	__cpumask_clear_cpu(this_cpu, cpumask);
 
 	/* Some callers race with other cpus changing the passed mask */
-	if (unlikely(!cpumask_weight(cfd->cpumask)))
-		return;
+	if (unlikely(cpumask_empty(cpumask)))
+		goto out;
 
 	cpumask_clear(cfd->cpumask_ipi);
-	for_each_cpu(cpu, cfd->cpumask) {
+	for_each_cpu(cpu, cpumask) {
 		call_single_data_t *csd = per_cpu_ptr(cfd->csd, cpu);
 
 		csd_lock(csd);
@@ -556,14 +560,27 @@ void smp_call_function_many(const struct cpumask *mask,
 	/* Send a message to all CPUs in the map */
 	arch_send_call_function_ipi_mask(cfd->cpumask_ipi);
 
+	/*
+	 * The stack mask stays private after unpinning, and cfd->csd stays
+	 * allocated even if this CPU goes offline. Larger masks use per-CPU
+	 * scratch space and still need the pin through the wait.
+	 */
+	if (preemptible_wait)
+		put_cpu();
+
 	if (wait) {
-		for_each_cpu(cpu, cfd->cpumask) {
+		for_each_cpu(cpu, cpumask) {
 			call_single_data_t *csd;
 
 			csd = per_cpu_ptr(cfd->csd, cpu);
 			csd_lock_wait(csd);
 		}
 	}
+
+	if (preemptible_wait)
+		return;
+out:
+	put_cpu();
 }
 EXPORT_SYMBOL(smp_call_function_many);
 
