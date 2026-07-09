@@ -336,29 +336,33 @@ void flush_smp_call_function_from_idle(void)
 	local_irq_restore(flags);
 }
 
-/*
- * smp_call_function_single - Run a function on a specific CPU
- * @func: The function to run. This must be fast and non-blocking.
- * @info: An arbitrary pointer to pass to the function.
- * @wait: If true, wait until function has completed on other CPUs.
- *
- * Returns 0 on success, else a negative status code.
- */
-int smp_call_function_single(int cpu, smp_call_func_t func, void *info,
-			     int wait)
+static int smp_call_pick_cpu(const struct cpumask *mask, int this_cpu)
+{
+	const struct cpumask *nodemask;
+	int cpu;
+
+	if (cpumask_test_cpu(this_cpu, mask))
+		return this_cpu;
+
+	nodemask = cpumask_of_node(cpu_to_node(this_cpu));
+	for (cpu = cpumask_first_and(nodemask, mask); cpu < nr_cpu_ids;
+	     cpu = cpumask_next_and(cpu, nodemask, mask)) {
+		if (cpu_online(cpu))
+			return cpu;
+	}
+
+	return cpumask_any_and(mask, cpu_online_mask);
+}
+
+/* The caller pins this_cpu; release that pin once the call is dispatched. */
+static int smp_call_function_single_pinned(int cpu, smp_call_func_t func,
+					   void *info, bool wait, int this_cpu)
 {
 	call_single_data_t *csd;
 	call_single_data_t csd_stack = {
 		.flags = CSD_FLAG_LOCK | CSD_TYPE_SYNC,
 	};
-	int this_cpu;
 	int err;
-
-	/*
-	 * prevent preemption and reschedule on another processor,
-	 * as well as CPU removal
-	 */
-	this_cpu = get_cpu();
 
 	/*
 	 * Can deadlock when called with interrupts disabled.
@@ -391,6 +395,24 @@ int smp_call_function_single(int cpu, smp_call_func_t func, void *info,
 		csd_lock_wait(csd);
 
 	return err;
+}
+
+/**
+ * smp_call_function_single - Run a function on a specific CPU
+ * @cpu: Target CPU.
+ * @func: The function to run. This must be fast and non-blocking.
+ * @info: An arbitrary pointer to pass to the function.
+ * @wait: If true, wait until the function has completed.
+ *
+ * Returns: 0 on success, else a negative status code.
+ */
+int smp_call_function_single(int cpu, smp_call_func_t func, void *info,
+			     int wait)
+{
+	int this_cpu = get_cpu();
+
+	return smp_call_function_single_pinned(cpu, func, info, wait,
+					       this_cpu);
 }
 EXPORT_SYMBOL(smp_call_function_single);
 
@@ -447,29 +469,10 @@ EXPORT_SYMBOL_GPL(smp_call_function_single_async);
 int smp_call_function_any(const struct cpumask *mask,
 			  smp_call_func_t func, void *info, int wait)
 {
-	unsigned int cpu;
-	const struct cpumask *nodemask;
-	int ret;
+	int this_cpu = get_cpu();
+	int cpu = smp_call_pick_cpu(mask, this_cpu);
 
-	/* Try for same CPU (cheapest) */
-	cpu = get_cpu();
-	if (cpumask_test_cpu(cpu, mask))
-		goto call;
-
-	/* Try for same node. */
-	nodemask = cpumask_of_node(cpu_to_node(cpu));
-	for (cpu = cpumask_first_and(nodemask, mask); cpu < nr_cpu_ids;
-	     cpu = cpumask_next_and(cpu, nodemask, mask)) {
-		if (cpu_online(cpu))
-			goto call;
-	}
-
-	/* Any online will do: smp_call_function_single handles nr_cpu_ids. */
-	cpu = cpumask_any_and(mask, cpu_online_mask);
-call:
-	ret = smp_call_function_single(cpu, func, info, wait);
-	put_cpu();
-	return ret;
+	return smp_call_function_single_pinned(cpu, func, info, wait, this_cpu);
 }
 EXPORT_SYMBOL_GPL(smp_call_function_any);
 
