@@ -588,8 +588,7 @@ EXPORT_SYMBOL(smp_call_function_many);
  * smp_call_function(): Run a function on all other CPUs.
  * @func: The function to run. This must be fast and non-blocking.
  * @info: An arbitrary pointer to pass to the function.
- * @wait: If true, wait (atomically) until function has completed
- *        on other CPUs.
+ * @wait: If true, wait until the function has completed on other CPUs.
  *
  * Returns 0.
  *
@@ -601,9 +600,7 @@ EXPORT_SYMBOL(smp_call_function_many);
  */
 int smp_call_function(smp_call_func_t func, void *info, int wait)
 {
-	preempt_disable();
 	smp_call_function_many(cpu_online_mask, func, info, wait);
-	preempt_enable();
 
 	return 0;
 }
