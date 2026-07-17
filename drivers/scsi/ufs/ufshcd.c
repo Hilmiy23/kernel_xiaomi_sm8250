@@ -4814,59 +4814,57 @@ int ufshcd_read_device_desc(struct ufs_hba *hba, u8 *buf, u32 size)
 int ufshcd_read_string_desc(struct ufs_hba *hba, int desc_index,
 			    u8 *buf, u32 size, bool ascii)
 {
-	int err = 0;
+	u8 desc[QUERY_DESC_MAX_SIZE] __aligned(sizeof(wchar_t)) = { 0 };
+	u8 *str;
+	int len = sizeof(desc);
+	int desc_len, payload_len;
+	int ascii_len, written, i;
+	int err;
 
-	err = ufshcd_read_desc(hba,
-				QUERY_DESC_IDN_STRING, desc_index, buf, size);
+	if (!buf || size < QUERY_DESC_HDR_SIZE || size > sizeof(desc))
+		return -EINVAL;
 
+	/* A caller's ASCII buffer can be smaller than the UTF-16 input. */
+	err = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
+					    QUERY_DESC_IDN_STRING, desc_index,
+					    0, desc, &len);
 	if (err) {
 		dev_err(hba->dev, "%s: reading String Desc failed after %d retries. err = %d\n",
 			__func__, QUERY_REQ_RETRIES, err);
-		goto out;
+		return err;
 	}
 
-	if (ascii) {
-		int desc_len;
-		int ascii_len;
-		int i;
-		char *buff_ascii;
+	desc_len = desc[QUERY_DESC_LENGTH_OFFSET];
+	payload_len = desc_len - QUERY_DESC_HDR_SIZE;
+	if (desc[QUERY_DESC_DESC_TYPE_OFFSET] != QUERY_DESC_IDN_STRING ||
+	    payload_len < 0 || desc_len > len || len > sizeof(desc) ||
+	    payload_len % sizeof(wchar_t))
+		return -EINVAL;
 
-		desc_len = buf[0];
-		/* remove header and divide by 2 to move from UTF16 to UTF8 */
-		ascii_len = (desc_len - QUERY_DESC_HDR_SIZE) / 2 + 1;
-		if (size < ascii_len + QUERY_DESC_HDR_SIZE) {
-			dev_err(hba->dev, "%s: buffer allocated size is too small\n",
-					__func__);
-			err = -ENOMEM;
-			goto out;
-		}
-
-		buff_ascii = kzalloc(ascii_len, GFP_KERNEL);
-		if (!buff_ascii) {
-			err = -ENOMEM;
-			goto out;
-		}
-
-		/*
-		 * the descriptor contains string in UTF16 format
-		 * we need to convert to utf-8 so it can be displayed
-		 */
-		utf16s_to_utf8s((wchar_t *)&buf[QUERY_DESC_HDR_SIZE],
-				desc_len - QUERY_DESC_HDR_SIZE,
-				UTF16_BIG_ENDIAN, buff_ascii, ascii_len);
-
-		/* replace non-printable or non-ASCII characters with spaces */
-		for (i = 0; i < ascii_len; i++)
-			ufshcd_remove_non_printable(&buff_ascii[i]);
-
-		memset(buf + QUERY_DESC_HDR_SIZE, 0,
-				size - QUERY_DESC_HDR_SIZE);
-		memcpy(buf + QUERY_DESC_HDR_SIZE, buff_ascii, ascii_len);
-		buf[QUERY_DESC_LENGTH_OFFSET] = ascii_len + QUERY_DESC_HDR_SIZE;
-		kfree(buff_ascii);
+	if (!ascii) {
+		memcpy(buf, desc, min_t(u32, size, desc_len));
+		return 0;
 	}
-out:
-	return err;
+
+	/* Keep the legacy one-byte-per-code-unit ASCII buffer size. */
+	ascii_len = payload_len / sizeof(wchar_t) + 1;
+	if (size < ascii_len + QUERY_DESC_HDR_SIZE) {
+		dev_err(hba->dev, "%s: buffer allocated size is too small\n",
+				__func__);
+		return -ENOMEM;
+	}
+
+	str = buf + QUERY_DESC_HDR_SIZE;
+	memcpy(buf, desc, QUERY_DESC_HDR_SIZE);
+	memset(str, 0, size - QUERY_DESC_HDR_SIZE);
+	written = utf16s_to_utf8s((wchar_t *)(desc + QUERY_DESC_HDR_SIZE),
+				 payload_len / sizeof(wchar_t),
+				 UTF16_BIG_ENDIAN, str, ascii_len - 1);
+	for (i = 0; i < written; i++)
+		ufshcd_remove_non_printable((char *)&str[i]);
+	buf[QUERY_DESC_LENGTH_OFFSET] = ascii_len + QUERY_DESC_HDR_SIZE;
+
+	return 0;
 }
 
 /**
