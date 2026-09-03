@@ -266,11 +266,12 @@ static long madvise_willneed(struct vm_area_struct *vma,
 
 	*prev = vma;
 #ifdef CONFIG_SWAP
-	if (!file) {
+	if (!file || (is_cow_mapping(vma->vm_flags) && vma->anon_vma)) {
 		walk_page_range(vma->vm_mm, start, end, &swapin_walk_ops, vma);
 		lru_add_drain(); /* Push any new pages onto the LRU now */
-		return 0;
 	}
+	if (!file)
+		return 0;
 
 	if (shmem_mapping(file->f_mapping)) {
 		force_shm_swapin_readahead(vma, start, end,
