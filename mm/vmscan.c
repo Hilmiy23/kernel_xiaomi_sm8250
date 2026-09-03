@@ -4371,14 +4371,6 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 		return true;
 	}
 
-	/* waiting for writeback */
-	if (PageLocked(page) || PageWriteback(page) ||
-	    (type == LRU_GEN_FILE && PageDirty(page))) {
-		gen = page_inc_gen(lruvec, page, true);
-		list_move(&page->lru, &lrugen->lists[gen][type][zone]);
-		return true;
-	}
-
 	return false;
 }
 
@@ -4411,7 +4403,6 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 		page_clear_lru_refs(page);
 
 	/* for shrink_page_list() */
-	ClearPageReclaim(page);
 	ClearPageReferenced(page);
 
 	success = lru_gen_del_page(lruvec, page, true);
@@ -4620,6 +4611,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 	bool skip_retry = false;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+	struct reclaim_stat stat;
 
 	spin_lock_irq(&lruvec->lru_lock);
 
@@ -4639,9 +4631,18 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	if (list_empty(&list))
 		return scanned;
+
+	sc->nr.taken += isolated;
+	if (type == LRU_GEN_FILE)
+		sc->nr.file_taken += isolated;
 retry:
-	reclaimed = shrink_page_list(&list, pgdat, sc, 0, NULL, false);
+	reclaimed = shrink_page_list(&list, pgdat, sc, 0, &stat, false);
 	sc->nr_reclaimed += reclaimed;
+	sc->nr.dirty += stat.nr_dirty;
+	sc->nr.congested += stat.nr_congested;
+	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
+	sc->nr.writeback += stat.nr_writeback;
+	sc->nr.immediate += stat.nr_immediate;
 
 	list_for_each_entry_safe_reverse(page, next, &list, lru) {
 		if (!page_evictable(page)) {
@@ -4787,6 +4788,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	if (nr_to_scan <= 0)
 		return nr_to_scan < 0;
 
+	memset(&sc->nr, 0, sizeof(sc->nr));
+
 	/* Pin this pass's budget even if aging or concurrent additions grow it. */
 	remaining = nr_to_scan;
 	while (remaining > 0) {
@@ -4806,6 +4809,9 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		if (nr_to_scan <= 0)
 			break;
 	}
+	if (sc->nr.unqueued_dirty && sc->nr.unqueued_dirty == sc->nr.file_taken)
+		wakeup_flusher_threads(WB_REASON_VMSCAN);
+
 	return nr_to_scan < 0;
 }
 
