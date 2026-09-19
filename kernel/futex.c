@@ -2746,7 +2746,7 @@ static void futex_wait_queue_me(struct futex_hash_bucket *hb, struct futex_q *q,
 		 * flagged for rescheduling. Only call schedule if there
 		 * is no timeout, or if it has yet to expire.
 		 */
-		if (!timeout || timeout->task)
+		if (!timeout || hrtimer_sleeper_task_get(timeout))
 			freezable_schedule();
 	}
 	__set_current_state(TASK_RUNNING);
@@ -2861,7 +2861,7 @@ retry:
 	if (!unqueue_me(&q))
 		goto out;
 	ret = -ETIMEDOUT;
-	if (to && !to->task)
+	if (to && !hrtimer_sleeper_task_get(to))
 		goto out;
 
 	/*
