@@ -132,6 +132,19 @@ struct hrtimer_sleeper {
 	struct task_struct *task;
 };
 
+/* The timer callback clears task while the waiting thread tests it. */
+static inline struct task_struct *
+hrtimer_sleeper_task_get(struct hrtimer_sleeper *sl)
+{
+	return READ_ONCE(sl->task);
+}
+
+static inline void hrtimer_sleeper_task_set(struct hrtimer_sleeper *sl,
+					    struct task_struct *task)
+{
+	WRITE_ONCE(sl->task, task);
+}
+
 #ifdef CONFIG_64BIT
 # define __hrtimer_clock_base_align	____cacheline_aligned
 #else
