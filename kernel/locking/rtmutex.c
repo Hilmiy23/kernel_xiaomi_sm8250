@@ -1184,7 +1184,7 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
 			/* Signal pending? */
 			if (signal_pending(current))
 				ret = -EINTR;
-			if (timeout && !timeout->task)
+			if (timeout && !hrtimer_sleeper_task_get(timeout))
 				ret = -ETIMEDOUT;
 			if (ret)
 				break;
