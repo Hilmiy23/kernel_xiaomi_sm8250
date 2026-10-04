@@ -451,9 +451,10 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw);
  * corresponding generation and reset its segment.
  *
  * Soft-limit excess moves a memcg to HEAD. The first reclaim attempt below
- * low or the size threshold moves it to TAIL; the second size-threshold
- * attempt moves it to YOUNG. Below-min protection and successful aging also
- * move it to YOUNG. Offlining moves it to OLD to reclaim remaining pages.
+ * low or the size threshold moves it to TAIL; offlined memcgs also get one
+ * retry at TAIL. The second size-threshold or offline attempt moves it to
+ * YOUNG. Below-min protection and successful aging of online memcgs also
+ * move them to YOUNG. Offlining moves them to OLD to reclaim remaining pages.
  *
  * This LRU only schedules global reclaim. Memcg reclaim still walks the
  * hierarchy, while successful aging rotates its memcgs to preserve fairness.

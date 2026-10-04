@@ -4856,6 +4856,10 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 		   sc->nr_reclaimed - reclaimed, sc->order);
 	account_reclaimed_slab(sc);
 
+	/* Give offlined memcgs one retry in their current generation. */
+	if (!mem_cgroup_online(memcg))
+		return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
+
 	if (success)
 		return MEMCG_LRU_YOUNG;
 
