@@ -28,7 +28,9 @@
 #include <linux/mutex.h>
 #include <linux/kthread.h>
 #include <linux/freezer.h>
-#include <linux/hrtimer.h>
+#include <linux/timer.h>
+#include <linux/jiffies.h>
+#include <linux/spinlock.h>
 #include <linux/math64.h>
 
 enum common_ev_idx {
@@ -54,6 +56,9 @@ struct event_data {
 };
 
 struct cpu_data {
+	struct timer_list	timer;
+	struct memlat_cpu_grp	*cpu_grp;
+	unsigned int		cpu;
 	struct event_data common_evs[NUM_COMMON_EVS];
 	unsigned long freq;
 	unsigned long stall_pct;
@@ -121,8 +126,11 @@ struct memlat_mon {
  * @thread:			The kthread used for handling updates.
  * @waitq:			Waitqueue to wake the kthread.
  * @kick:			Atomic flag to signal the kthread.
- * @timer:			High-resolution timer for periodic kicks.
- * @update_ms:			The frequency with which @timer triggers.
+ * @timer_lock:		Protects periodic sampling state and the deadline.
+ * @sampling:			Whether periodic sampling is enabled.
+ * @next_sample:		The next group sampling deadline, in jiffies.
+ * @hp_node:			CPU hotplug instance for this group.
+ * @update_ms:			The requested sampling interval in milliseconds.
  * @num_mons:		The number of @mons for this cpu_grp.
  * @num_inited_mons:	The number of @mons who have probed.
  * @num_active_mons:	The number of @mons currently running
@@ -143,7 +151,10 @@ struct memlat_cpu_grp {
 	struct task_struct	*thread;
 	wait_queue_head_t	waitq;
 	atomic_t		kick;
-	struct hrtimer		timer;
+	spinlock_t		timer_lock;
+	bool			sampling;
+	unsigned long		next_sample;
+	struct hlist_node	hp_node;
 	unsigned int		update_ms;
 
 	unsigned int		num_mons;
@@ -166,6 +177,8 @@ struct memlat_mon_spec {
 #define to_devstats(mon, cpu) \
 	(&mon->hw.core_stats[cpu - cpumask_first(&mon->cpus)])
 #define to_mon(hwmon) container_of(hwmon, struct memlat_mon, hw)
+
+static int memlat_hp_state;
 
 #define MAX_COUNT_LIM 0xFFFFFFFFFFFFFFFF
 static inline void read_event(struct event_data *event)
@@ -357,15 +370,58 @@ static void free_mon_evs(struct memlat_mon *mon)
 	}
 }
 
-static enum hrtimer_restart memlat_hrtimer_handler(struct hrtimer *timer)
+/* A pinned deferrable timer never wakes an idle CPU just to sample. */
+static void memlat_timer(struct timer_list *timer)
+{
+	struct cpu_data *data = from_timer(data, timer, timer);
+	struct memlat_cpu_grp *cpu_grp = data->cpu_grp;
+	unsigned long flags, period;
+
+	spin_lock_irqsave(&cpu_grp->timer_lock, flags);
+	if (!cpu_grp->sampling || data->cpu != smp_processor_id())
+		goto unlock;
+
+	period = msecs_to_jiffies(cpu_grp->update_ms);
+	if (time_after_eq(jiffies, cpu_grp->next_sample)) {
+		cpu_grp->next_sample = jiffies + period;
+		if (!atomic_xchg(&cpu_grp->kick, 1))
+			wake_up(&cpu_grp->waitq);
+	}
+	mod_timer(timer, jiffies + period);
+
+unlock:
+	spin_unlock_irqrestore(&cpu_grp->timer_lock, flags);
+}
+
+static int memlat_cpu_online(unsigned int cpu, struct hlist_node *node)
 {
 	struct memlat_cpu_grp *cpu_grp =
-		container_of(timer, struct memlat_cpu_grp, timer);
+		container_of(node, struct memlat_cpu_grp, hp_node);
+	struct timer_list *timer;
+	unsigned long flags;
 
-	if (!atomic_xchg(&cpu_grp->kick, 1))
-		wake_up(&cpu_grp->waitq);
+	if (!cpumask_test_cpu(cpu, &cpu_grp->cpus))
+		return 0;
 
-	return HRTIMER_NORESTART;
+	timer = &to_cpu_data(cpu_grp, cpu)->timer;
+	spin_lock_irqsave(&cpu_grp->timer_lock, flags);
+	if (cpu_grp->sampling)
+		mod_timer(timer,
+			  jiffies + msecs_to_jiffies(cpu_grp->update_ms));
+	spin_unlock_irqrestore(&cpu_grp->timer_lock, flags);
+
+	return 0;
+}
+
+static int memlat_cpu_offline(unsigned int cpu, struct hlist_node *node)
+{
+	struct memlat_cpu_grp *cpu_grp =
+		container_of(node, struct memlat_cpu_grp, hp_node);
+
+	if (cpumask_test_cpu(cpu, &cpu_grp->cpus))
+		del_timer_sync(&to_cpu_data(cpu_grp, cpu)->timer);
+
+	return 0;
 }
 
 static int memlat_thread(void *data)
@@ -393,9 +449,6 @@ static int memlat_thread(void *data)
 
 		mutex_lock(&cpu_grp->mons_lock);
 		if (cpu_grp->num_active_mons && cpu_grp->update_ms != UINT_MAX) {
-			/* An interval change may have armed another timeout. */
-			hrtimer_cancel(&cpu_grp->timer);
-			atomic_set(&cpu_grp->kick, 0);
 			update_counts(cpu_grp);
 			for (i = 0; i < cpu_grp->num_mons; i++) {
 				struct devfreq *df;
@@ -414,11 +467,6 @@ static int memlat_thread(void *data)
 						err);
 				mutex_unlock(&df->lock);
 			}
-
-			if (cpu_grp->update_ms != UINT_MAX)
-				hrtimer_start(&cpu_grp->timer,
-					      ms_to_ktime(cpu_grp->update_ms),
-					      HRTIMER_MODE_REL);
 		}
 
 		mutex_unlock(&cpu_grp->mons_lock);
@@ -563,7 +611,8 @@ unlock_out:
 static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
 {
 	struct memlat_mon *mon;
-	unsigned int i, new_update_ms = UINT_MAX;
+	unsigned int i, cpu, new_update_ms = UINT_MAX;
+	unsigned long flags;
 
 	for (i = 0; i < cpu_grp->num_mons; i++) {
 		mon = &cpu_grp->mons[i];
@@ -572,15 +621,35 @@ static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
 				min(new_update_ms, mon->requested_update_ms);
 	}
 
-	if (new_update_ms != cpu_grp->update_ms) {
-		cpu_grp->update_ms = new_update_ms;
-		if (new_update_ms == UINT_MAX)
-			hrtimer_cancel(&cpu_grp->timer);
-		else
-			hrtimer_start(&cpu_grp->timer,
-				      ms_to_ktime(new_update_ms),
-				      HRTIMER_MODE_REL);
+	if (new_update_ms == cpu_grp->update_ms)
+		return;
+
+	/* Exclude online/offline callbacks while moving the pinned timers. */
+	get_online_cpus();
+	spin_lock_irqsave(&cpu_grp->timer_lock, flags);
+	cpu_grp->sampling = false;
+	spin_unlock_irqrestore(&cpu_grp->timer_lock, flags);
+
+	for_each_cpu(cpu, &cpu_grp->cpus)
+		del_timer_sync(&to_cpu_data(cpu_grp, cpu)->timer);
+	atomic_set(&cpu_grp->kick, 0);
+
+	spin_lock_irqsave(&cpu_grp->timer_lock, flags);
+	cpu_grp->update_ms = new_update_ms;
+	if (new_update_ms != UINT_MAX) {
+		unsigned long expires = jiffies + msecs_to_jiffies(new_update_ms);
+
+		cpu_grp->next_sample = expires;
+		cpu_grp->sampling = true;
+		for_each_cpu_and(cpu, &cpu_grp->cpus, cpu_online_mask) {
+			struct timer_list *timer = &to_cpu_data(cpu_grp, cpu)->timer;
+
+			timer->expires = expires;
+			add_timer_on(timer, cpu);
+		}
 	}
+	spin_unlock_irqrestore(&cpu_grp->timer_lock, flags);
+	put_online_cpus();
 }
 
 static void request_update_ms(struct memlat_hwmon *hw, unsigned int update_ms)
@@ -645,12 +714,19 @@ static struct device_node *parse_child_nodes(struct device *dev)
 	return NULL;
 }
 
+static void memlat_unregister_notifiers(void *data)
+{
+	struct memlat_cpu_grp *cpu_grp = data;
+
+	cpuhp_state_remove_instance(memlat_hp_state, &cpu_grp->hp_node);
+}
+
 static int memlat_cpu_grp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct memlat_cpu_grp *cpu_grp;
 	int ret = 0;
-	unsigned int event_id, num_cpus, num_mons;
+	unsigned int event_id, num_cpus, num_mons, cpu;
 
 	cpu_grp = devm_kzalloc(dev, sizeof(*cpu_grp), GFP_KERNEL);
 	if (!cpu_grp)
@@ -709,11 +785,26 @@ static int memlat_cpu_grp_probe(struct platform_device *pdev)
 	mutex_init(&cpu_grp->mons_lock);
 	mutex_init(&cpu_grp->state_lock);
 	mutex_init(&cpu_grp->init_mons_lock);
-	hrtimer_init(&cpu_grp->timer, CLOCK_BOOTTIME, HRTIMER_MODE_REL);
-	cpu_grp->timer.function = memlat_hrtimer_handler;
+	spin_lock_init(&cpu_grp->timer_lock);
+	for_each_cpu(cpu, &cpu_grp->cpus) {
+		struct cpu_data *data = to_cpu_data(cpu_grp, cpu);
+
+		data->cpu_grp = cpu_grp;
+		data->cpu = cpu;
+		timer_setup(&data->timer, memlat_timer,
+			    TIMER_DEFERRABLE | TIMER_PINNED);
+	}
 	init_waitqueue_head(&cpu_grp->waitq);
 	atomic_set(&cpu_grp->kick, 0);
 	cpu_grp->update_ms = UINT_MAX;
+
+	ret = cpuhp_state_add_instance(memlat_hp_state, &cpu_grp->hp_node);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, memlat_unregister_notifiers,
+				      cpu_grp);
+	if (ret)
+		return ret;
 
 	dev_set_drvdata(dev, cpu_grp);
 
@@ -867,7 +958,7 @@ static int arm_memlat_mon_driver_probe(struct platform_device *pdev)
 	switch (type) {
 	case MEMLAT_CPU_GRP:
 		ret = memlat_cpu_grp_probe(pdev);
-		if (of_get_available_child_count(dev->of_node))
+		if (!ret && of_get_available_child_count(dev->of_node))
 			of_platform_populate(dev->of_node, NULL, NULL, dev);
 		break;
 	case MEMLAT_MON:
@@ -914,4 +1005,30 @@ static struct platform_driver arm_memlat_mon_driver = {
 	},
 };
 
-module_platform_driver(arm_memlat_mon_driver);
+static int __init arm_memlat_mon_init(void)
+{
+	int ret;
+
+	ret = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN,
+				      "devfreq/memlat:online",
+				      memlat_cpu_online, memlat_cpu_offline);
+	if (ret < 0)
+		return ret;
+	memlat_hp_state = ret;
+
+	ret = platform_driver_register(&arm_memlat_mon_driver);
+	if (ret)
+		cpuhp_remove_multi_state(memlat_hp_state);
+
+	return ret;
+}
+module_init(arm_memlat_mon_init);
+
+static void __exit arm_memlat_mon_exit(void)
+{
+	platform_driver_unregister(&arm_memlat_mon_driver);
+	cpuhp_remove_multi_state(memlat_hp_state);
+}
+module_exit(arm_memlat_mon_exit);
+
+MODULE_LICENSE("GPL v2");
