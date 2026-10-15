@@ -843,6 +843,9 @@ struct task_struct {
 	int				wake_cpu;
 #endif
 	int				on_rq;
+	/* CPU charged while an I/O sleep is outstanding. */
+	int				iowait_cpu;
+	bool				iowait_started;
 
 	int				prio;
 	int				static_prio;

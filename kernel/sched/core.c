@@ -2610,6 +2610,15 @@ ttwu_stat(struct task_struct *p, int cpu, int wake_flags)
 		__schedstat_inc(p->se.statistics.nr_wakeups_sync);
 }
 
+static inline void ttwu_iowait_end(struct task_struct *p)
+{
+	if (p->in_iowait && p->iowait_started) {
+		delayacct_blkio_end(p);
+		atomic_dec(&cpu_rq(p->iowait_cpu)->nr_iowait);
+		p->iowait_started = false;
+	}
+}
+
 /*
  * Mark the task runnable and perform wakeup-preemption.
  */
@@ -2617,6 +2626,7 @@ static void ttwu_do_wakeup(struct rq *rq, struct task_struct *p, int wake_flags,
 			   struct rq_flags *rf)
 {
 	check_preempt_curr(rq, p, wake_flags);
+	ttwu_iowait_end(p);
 	p->state = TASK_RUNNING;
 	trace_sched_wakeup(p);
 
@@ -2670,12 +2680,7 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 		en_flags |= ENQUEUE_RQ_SELECTED;
 	if (wake_flags & WF_MIGRATED)
 		en_flags |= ENQUEUE_MIGRATED;
-	else
 #endif
-	if (p->in_iowait) {
-		delayacct_blkio_end(p);
-		atomic_dec(&task_rq(p)->nr_iowait);
-	}
 
 	activate_task(rq, p, en_flags);
 	ttwu_do_wakeup(rq, p, wake_flags, rf);
@@ -2705,6 +2710,7 @@ static int ttwu_remote(struct task_struct *p, int wake_flags)
 			 */
 			check_preempt_curr(rq, p, wake_flags);
 		}
+		ttwu_iowait_end(p);
 		p->state = TASK_RUNNING;
 		trace_sched_wakeup(p);
 		ret = 1;
@@ -3153,11 +3159,6 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 
 	cpu = select_task_rq(p, p->wake_cpu, &wake_flags);
 	if (task_cpu(p) != cpu) {
-		if (p->in_iowait) {
-			delayacct_blkio_end(p);
-			atomic_dec(&task_rq(p)->nr_iowait);
-		}
-
 		wake_flags |= WF_MIGRATED;
 		psi_ttwu_dequeue(p);
 		set_task_cpu(p, cpu);
@@ -3277,6 +3278,7 @@ int wake_up_state(struct task_struct *p, unsigned int state)
 static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
 	p->on_rq			= 0;
+	p->iowait_started		= false;
 
 	p->se.on_rq			= 0;
 	p->se.exec_start		= 0;
@@ -4712,6 +4714,13 @@ static void __sched notrace __schedule(bool preempt)
 
 			if (unlikely(is_special_task_state(prev_state)))
 				flags |= DEQUEUE_SPECIAL;
+
+			if (prev->in_iowait) {
+				prev->iowait_cpu = cpu_of(rq);
+				atomic_inc(&rq->nr_iowait);
+				delayacct_blkio_start();
+				prev->iowait_started = true;
+			}
 
 			/*
 			 * __schedule()			ttwu()
