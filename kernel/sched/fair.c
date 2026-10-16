@@ -3690,11 +3690,14 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 
 	enqueue_load_avg(cfs_rq, se);
 	if (se->on_rq) {
-		if (rel_vprot)
-			se->vprot += avruntime;
 		se->deadline += avruntime;
 		se->rel_deadline = 0;
 		se->vruntime = avruntime - se->vlag;
+
+		if (rel_vprot)
+			se->vprot += avruntime;
+		else if (curr)
+			se->vprot = se->vruntime;
 
 		update_load_add(&cfs_rq->load, se->load.weight);
 		if (!curr)
@@ -5340,8 +5343,17 @@ enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	 * XXX now that the entity has been re-weighted, and it's lag adjusted,
 	 * we can place the entity.
 	 */
-	if (!curr)
+	if (!curr) {
 		place_entity(cfs_rq, se, flags);
+		/*
+		 * Requeueing the current task after a scheduling change can
+		 * change its virtual runtime. Its old slice protection is
+		 * no longer reliable.
+		 */
+		if ((flags & ENQUEUE_RESTORE) && entity_is_task(se) &&
+		    task_current(rq_of(cfs_rq), task_of(se)))
+			cancel_protect_slice(se);
+	}
 
 	account_entity_enqueue(cfs_rq, se);
 
