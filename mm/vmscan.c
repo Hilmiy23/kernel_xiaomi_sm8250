@@ -2672,7 +2672,7 @@ static struct lruvec *get_lruvec(struct mem_cgroup *memcg, int nid)
 #endif
 	VM_WARN_ON_ONCE(!mem_cgroup_disabled());
 
-	return pgdat ? &pgdat->lruvec : NULL;
+	return pgdat ? mem_cgroup_lruvec(pgdat, NULL) : NULL;
 }
 
 static struct lruvec *get_root_lruvec(struct pglist_data *pgdat)
@@ -2681,7 +2681,7 @@ static struct lruvec *get_root_lruvec(struct pglist_data *pgdat)
 	if (!mem_cgroup_disabled())
 		return get_lruvec(root_mem_cgroup, pgdat->node_id);
 #endif
-	return &pgdat->lruvec;
+	return mem_cgroup_lruvec(pgdat, NULL);
 }
 
 static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
@@ -5113,7 +5113,7 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 	account_reclaimed_slab(sc);
 	if (sc->nr_reclaimed < get_nr_to_reclaim(sc)) {
 		if (mem_cgroup_disabled()) {
-			shrink_one(&pgdat->lruvec, sc);
+			shrink_one(mem_cgroup_lruvec(pgdat, NULL), sc);
 		} else {
 			lru_gen_online_node(pgdat);
 			shrink_many(pgdat, sc);
