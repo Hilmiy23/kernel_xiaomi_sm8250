@@ -172,6 +172,32 @@ static void sugov_deferred_update(struct sugov_policy *sg_policy)
 	}
 }
 
+/* The caller holds update_lock, including on single-CPU policies. */
+static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
+				unsigned int next_freq)
+{
+	unsigned int freq;
+
+	if (!sugov_update_next_freq(sg_policy, time, next_freq))
+		return;
+
+	if (!sg_policy->policy->fast_switch_enabled) {
+		sugov_deferred_update(sg_policy);
+		return;
+	}
+
+	freq = cpufreq_driver_fast_switch(sg_policy->policy, next_freq);
+	if (unlikely(!freq)) {
+		sg_policy->next_freq = sg_policy->policy->cur;
+		sg_policy->need_freq_update = true;
+		return;
+	}
+
+	sg_policy->next_freq = freq;
+	if (unlikely(freq != next_freq))
+		sg_policy->need_freq_update = true;
+}
+
 /**
  * get_next_freq - Compute a new frequency for a given cpufreq policy.
  * @sg_policy: schedutil policy object to compute the new frequency for.
@@ -447,14 +473,7 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 		goto unlock;
 
 	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
-
-	if (!sugov_update_next_freq(sg_policy, time, next_f))
-		goto unlock;
-
-	if (sg_policy->policy->fast_switch_enabled)
-		cpufreq_driver_fast_switch(sg_policy->policy, next_f);
-	else
-		sugov_deferred_update(sg_policy);
+	sugov_update_commit(sg_policy, time, next_f);
 
 unlock:
 	raw_spin_unlock(&sg_policy->update_lock);
@@ -525,16 +544,8 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 
 	if (sugov_should_update_freq(sg_policy, time)) {
 		next_f = sugov_next_freq_shared(sg_cpu, time);
-
-		if (!sugov_update_next_freq(sg_policy, time, next_f))
-			goto unlock;
-
-		if (sg_policy->policy->fast_switch_enabled)
-			cpufreq_driver_fast_switch(sg_policy->policy, next_f);
-		else
-			sugov_deferred_update(sg_policy);
+		sugov_update_commit(sg_policy, time, next_f);
 	}
-unlock:
 	raw_spin_unlock(&sg_policy->update_lock);
 }
 
@@ -912,8 +923,7 @@ static void sugov_limits(struct cpufreq_policy *policy)
 
 		/* Policy limits must be applied without the downscale delay. */
 		sg_policy->need_freq_update = true;
-		if (sugov_update_next_freq(sg_policy, now, freq))
-			cpufreq_driver_fast_switch(sg_policy->policy, freq);
+		sugov_update_commit(sg_policy, now, freq);
 		/* The limits resolver replaced the driver's cached index. */
 		sg_policy->need_freq_update = true;
 
