@@ -30,6 +30,7 @@ struct sugov_policy {
 	s64			freq_update_delay_ns;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
+	unsigned int		cached_resolved_freq;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
@@ -153,11 +154,8 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 		return false;
 
 	if (next_freq < sg_policy->next_freq &&
-	    sugov_should_rate_limit(sg_policy, time)) {
-		/* Retry this raw target after the downscale delay. */
-		sg_policy->cached_raw_freq = UINT_MAX;
+	    sugov_should_rate_limit(sg_policy, time))
 		return false;
-	}
 
 must_update:
 	sg_policy->next_freq = next_freq;
@@ -214,10 +212,13 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	freq = map_util_freq(util, freq, max);
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
-		return sg_policy->next_freq;
+		return sg_policy->cached_resolved_freq;
 
 	sg_policy->cached_raw_freq = freq;
-	return cpufreq_driver_resolve_freq(policy, freq);
+	/* Keep the candidate separate from the last committed frequency. */
+	sg_policy->cached_resolved_freq =
+		cpufreq_driver_resolve_freq(policy, freq);
+	return sg_policy->cached_resolved_freq;
 }
 
 static inline unsigned long sugov_apply_dvfs_headroom(unsigned long util,
@@ -844,8 +845,10 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->work_in_progress		= false;
 	sg_policy->limits_changed		= false;
 	sg_policy->cached_raw_freq		= 0;
+	sg_policy->cached_resolved_freq	= 0;
 
-	sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
+	/* Resolve the first request even if its raw target is zero. */
+	sg_policy->need_freq_update = true;
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
@@ -909,10 +912,10 @@ static void sugov_limits(struct cpufreq_policy *policy)
 
 		/* Policy limits must be applied without the downscale delay. */
 		sg_policy->need_freq_update = true;
-		if (sugov_update_next_freq(sg_policy, now, freq)) {
-			sg_policy->cached_raw_freq = freq;
+		if (sugov_update_next_freq(sg_policy, now, freq))
 			cpufreq_driver_fast_switch(sg_policy->policy, freq);
-		}
+		/* The limits resolver replaced the driver's cached index. */
+		sg_policy->need_freq_update = true;
 
 		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	}
