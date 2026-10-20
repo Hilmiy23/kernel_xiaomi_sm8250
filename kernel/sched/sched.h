@@ -1800,7 +1800,6 @@ extern void flush_smp_call_function_from_idle(void);
 static inline void flush_smp_call_function_from_idle(void) { }
 #endif
 
-#include "stats.h"
 #include "autogroup.h"
 
 #ifdef CONFIG_CGROUP_SCHED
@@ -1999,6 +1998,8 @@ extern const u32		sched_prio_to_wmult[40];
 #define ENQUEUE_INITIAL		0x100
 #define ENQUEUE_DELAYED		0x200
 #define ENQUEUE_RQ_SELECTED	0x400
+
+#include "stats.h"
 
 #define RETRY_TASK		((void *)-1UL)
 

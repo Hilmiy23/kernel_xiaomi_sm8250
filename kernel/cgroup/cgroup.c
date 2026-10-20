@@ -3522,27 +3522,50 @@ static int cgroup_cpu_pressure_show(struct seq_file *seq, void *v)
 static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 					  size_t nbytes, enum psi_res res)
 {
+	struct cgroup_file_ctx *ctx;
 	struct psi_trigger *new;
 	struct cgroup *cgrp;
+	ssize_t ret = 0;
 
 	cgrp = cgroup_kn_lock_live(of->kn, false);
 	if (!cgrp)
 		return -ENODEV;
 
-	cgroup_get(cgrp);
-	cgroup_kn_unlock(of->kn);
-
-	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
-	if (IS_ERR(new)) {
-		cgroup_put(cgrp);
-		return PTR_ERR(new);
+	ctx = of->priv;
+	if (!ctx) {
+		ret = -ENODEV;
+		goto out_unlock;
 	}
 
-	psi_trigger_replace(&of->priv, new);
+	/* Allow only one trigger per file descriptor. */
+	if (ctx->psi.trigger) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 
-	cgroup_put(cgrp);
+	/* Keep active protection broken while psimon is being forked. */
+	cgroup_unlock();
+	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
+	cgroup_lock();
+	if (IS_ERR(new)) {
+		ret = PTR_ERR(new);
+		goto out_unlock;
+	}
 
-	return nbytes;
+	/* Removal can release the file while cgroup_mutex is dropped. */
+	ctx = of->priv;
+	if (!ctx) {
+		psi_trigger_destroy(new);
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
+	/* Publish the initialized trigger to concurrent poll calls. */
+	smp_store_release(&ctx->psi.trigger, new);
+
+out_unlock:
+	cgroup_kn_unlock(of->kn);
+	return ret ?: nbytes;
 }
 
 static ssize_t cgroup_io_pressure_write(struct kernfs_open_file *of,
@@ -3569,12 +3592,19 @@ static ssize_t cgroup_cpu_pressure_write(struct kernfs_open_file *of,
 static __poll_t cgroup_pressure_poll(struct kernfs_open_file *of,
 					  poll_table *pt)
 {
-	return psi_trigger_poll(&of->priv, of->file, pt);
+	struct cgroup_file_ctx *ctx = of->priv;
+
+	if (!ctx)
+		return DEFAULT_POLLMASK | EPOLLERR | EPOLLPRI;
+
+	return psi_trigger_poll(&ctx->psi.trigger, of->file, pt);
 }
 
 static void cgroup_pressure_release(struct kernfs_open_file *of)
 {
-	psi_trigger_replace(&of->priv, NULL);
+	struct cgroup_file_ctx *ctx = of->priv;
+
+	psi_trigger_destroy(ctx->psi.trigger);
 }
 
 bool cgroup_psi_enabled(void)
@@ -3658,6 +3688,7 @@ static void cgroup_file_release(struct kernfs_open_file *of)
 		cft->release(of);
 	put_cgroup_ns(ctx->ns);
 	kfree(ctx);
+	of->priv = NULL;
 }
 
 static ssize_t cgroup_file_write(struct kernfs_open_file *of, char *buf,
