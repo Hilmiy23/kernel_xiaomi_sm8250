@@ -3979,8 +3979,10 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 		}
 	}
 
-	/* Try to reclaim all memory from an offlined memcg. */
-	*nr_to_scan = mem_cgroup_online(memcg) ? total >> sc->priority : total;
+	*nr_to_scan = total >> sc->priority;
+	/* Reclaim the remaining pages of an offlined memcg in small batches. */
+	if (!*nr_to_scan && !mem_cgroup_online(memcg))
+		*nr_to_scan = min_t(long, total, SWAP_CLUSTER_MAX);
 
 	/*
 	 * The aging tries to be lazy to reduce the overhead, while the eviction
@@ -6265,9 +6267,10 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 					   gfp_t gfp_mask,
 					   bool may_swap)
 {
+	struct reclaim_state reclaim_state = {};
+	struct reclaim_state *saved_reclaim_state = current->reclaim_state;
 	struct zonelist *zonelist;
 	unsigned long nr_reclaimed;
-	unsigned long pflags;
 	int nid;
 	unsigned int noreclaim_flag;
 	struct scan_control sc = {
@@ -6297,13 +6300,14 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 					    sc.gfp_mask,
 					    sc.reclaim_idx);
 
-	psi_memstall_enter(&pflags);
 	noreclaim_flag = memalloc_noreclaim_save();
 
+	/* MGLRU page-table walks need a context for memcg reclaim too. */
+	current->reclaim_state = &reclaim_state;
 	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
+	current->reclaim_state = saved_reclaim_state;
 
 	memalloc_noreclaim_restore(noreclaim_flag);
-	psi_memstall_leave(&pflags);
 
 	trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
 

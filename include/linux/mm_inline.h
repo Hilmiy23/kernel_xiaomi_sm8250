@@ -31,9 +31,13 @@ static __always_inline void __update_lru_size(struct lruvec *lruvec,
 
 	lockdep_assert_held(&pgdat->lru_lock);
 
-	__mod_node_page_state(pgdat, NR_LRU_BASE + lru, nr_pages);
+	__mod_lruvec_state(lruvec, NR_LRU_BASE + lru, nr_pages);
 	__mod_zone_page_state(&pgdat->node_zones[zid],
 				NR_ZONE_LRU_BASE + lru, nr_pages);
+#ifdef CONFIG_MEMCG
+	/* 4.19 reclaim and memory.stat still use these per-zone counters. */
+	mem_cgroup_update_lru_size(lruvec, lru, zid, nr_pages);
+#endif
 }
 
 static __always_inline void update_lru_size(struct lruvec *lruvec,
@@ -41,9 +45,6 @@ static __always_inline void update_lru_size(struct lruvec *lruvec,
 				int nr_pages)
 {
 	__update_lru_size(lruvec, lru, zid, nr_pages);
-#ifdef CONFIG_MEMCG
-	mem_cgroup_update_lru_size(lruvec, lru, zid, nr_pages);
-#endif
 }
 
 /**
@@ -272,7 +273,9 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 
 	/* for migrate_page_states() */
 	flags = !reclaiming && lru_gen_is_active(lruvec, gen) ? BIT(PG_active) : 0;
-	set_mask_bits(&page->flags, LRU_GEN_MASK, flags);
+	/* Aging can promote the page without holding the LRU lock. */
+	flags = set_mask_bits(&page->flags, LRU_GEN_MASK, flags);
+	gen = ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 
 	lru_gen_update_size(lruvec, page, gen, -1);
 	list_del(&page->lru);
