@@ -38,22 +38,18 @@ struct cass_cpu_cand {
 };
 
 static __always_inline
-void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
+void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
+		   int p_cpu, unsigned long p_util_avg,
+		   unsigned long p_util_est)
 {
 	struct rq *rq = cpu_rq(c->cpu);
 	struct cfs_rq *cfs_rq = &rq->cfs;
 	unsigned long est;
 
-	/* Get this CPU's utilization from CFS tasks */
+	/* PELT includes the wakee's blocked load on its previous CPU. */
 	c->util = READ_ONCE(cfs_rq->avg.util_avg);
-	if (sched_feat(UTIL_EST)) {
-		est = READ_ONCE(cfs_rq->avg.util_est.enqueued);
-		if (est > c->util) {
-			/* Don't deduct @current's util from estimated util */
-			sync = false;
-			c->util = est;
-		}
-	}
+	if (c->cpu != p_cpu)
+		c->util += p_util_avg;
 
 	/*
 	 * Deduct @current's util from this CPU if this is a sync wake, unless
@@ -61,6 +57,16 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
 	 */
 	if (sync && c->cpu == this_cpu && !rt_task(current))
 		c->util -= min(c->util, task_util(current));
+
+	/*
+	 * Unlike PELT, util_est only includes enqueued tasks. Add the wakee's
+	 * estimate on every candidate, including its previous CPU, and keep
+	 * @current's estimate since a sync wake need not make it sleep.
+	 */
+	if (sched_feat(UTIL_EST)) {
+		est = READ_ONCE(cfs_rq->avg.util_est.enqueued) + p_util_est;
+		c->util = max(c->util, est);
+	}
 
 	/* Get the utilization of everything other than CFS tasks */
 	c->hard_util = cpu_util_rt(rq) + cpu_util_dl(rq) + cpu_util_irq(rq);
@@ -173,7 +179,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 {
 	struct cass_cpu_cand cands[2], *best = NULL;
 	int this_cpu = raw_smp_processor_id();
-	unsigned long p_util, uc_min;
+	int p_cpu = task_cpu(p);
+	unsigned long p_util, p_util_avg, p_util_est, uc_min;
 	bool has_idle = false;
 	int cidx = 0, cpu, prev_llc_id;
 
@@ -182,6 +189,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	 * that RT tasks don't have per-entity load tracking.
 	 */
 	p_util = rt ? 0 : task_util_est(p);
+	p_util_avg = rt ? 0 : task_util(p);
+	p_util_est = rt ? 0 : _task_util_est(p);
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 
 	/*
@@ -266,15 +275,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		}
 
 		/* Get this CPU's capacity and utilization */
-		cass_cpu_util(curr, this_cpu, sync);
-
-		/*
-		 * Add @p's utilization to this CPU if it's not @p's CPU, to
-		 * find what this CPU's relative utilization would look like if
-		 * @p were on it.
-		 */
-		if (cpu != task_cpu(p))
-			curr->util += p_util;
+		cass_cpu_util(curr, this_cpu, sync, p_cpu, p_util_avg,
+			      p_util_est);
 
 		/*
 		 * Calculate the effective utilization for this CPU candidate;
