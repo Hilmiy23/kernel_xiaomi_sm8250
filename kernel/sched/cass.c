@@ -104,6 +104,7 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
 static __always_inline
 bool cass_cpu_better(const struct cass_cpu_cand *a,
 		     const struct cass_cpu_cand *b,
+		     unsigned long uc_min,
 		     int this_cpu, int prev_cpu, int prev_llc_id, bool sync)
 {
 #define cass_cmp(a, b) ({				\
@@ -113,6 +114,11 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 })
 #define cass_eq(a, b) ({ res = (a) == (b); })
 	long res;
+
+	/* Honor uclamp even when neither CPU can reach the minimum. */
+	if ((a->cap_max < uc_min || b->cap_max < uc_min) &&
+	    cass_cmp(a->cap_max, b->cap_max))
+		goto done;
 
 	/* Prefer the CPU that's not overloaded */
 	if (cass_cmp(b->eff_util / b->cap_max, a->eff_util / a->cap_max))
@@ -329,7 +335,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 * cidx still needs to be changed to the other candidate slot.
 		 */
 		if (!best || best == curr ||
-		    cass_cpu_better(curr, best, this_cpu, prev_cpu,
+		    cass_cpu_better(curr, best, uc_min, this_cpu, prev_cpu,
 				    prev_llc_id, sync)) {
 			best = curr;
 			cidx ^= 1;
