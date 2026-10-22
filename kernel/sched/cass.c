@@ -170,8 +170,7 @@ done:
 
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt)
 {
-	/* Initialize @best such that @best always has a valid CPU at the end */
-	struct cass_cpu_cand cands[2], *best = cands;
+	struct cass_cpu_cand cands[2], *best = NULL;
 	int this_cpu = raw_smp_processor_id();
 	unsigned long p_util, uc_min;
 	bool has_idle = false;
@@ -205,11 +204,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	 * an RCU read lock, an RCU read lock isn't needed because we're not
 	 * preemptible and RCU-sched is unified with normal RCU. Therefore,
 	 * non-preemptible contexts are implicitly RCU-safe.
-	 *
-	 * Note: @curr->cpu must be initialized before this loop ends. This is
-	 * necessary to ensure @best->cpu contains a valid CPU upon returning;
-	 * otherwise, if only one CPU is allowed and it is skipped before
-	 * @curr->cpu is set, then @best->cpu will be garbage.
+
 	 */
 	for_each_cpu_and(cpu, &p->cpus_allowed, cpu_active_mask) {
 		/* Use the free candidate slot for @curr */
@@ -218,13 +213,16 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		struct rq *rq = cpu_rq(cpu);
 
 		/* Get the original, maximum _possible_ capacity of this CPU */
-		curr->cap_orig = arch_scale_cpu_capacity(cpu);
+		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
 
-		/* Get the _current_, throttled maximum capacity of this CPU */
-		curr->cap_max = curr->cap_orig - thermal_load_avg(rq);
+		/* Keep capacity positive even under full thermal pressure. */
+		curr->cap_max = curr->cap_orig -
+			min_t(unsigned long, thermal_load_avg(rq),
+			      curr->cap_orig - 1);
 
 		/* Prefer the CPU that more closely meets the uclamp minimum */
-		if (curr->cap_max < uc_min && curr->cap_max < best->cap_max)
+		if (best && curr->cap_max < uc_min &&
+		    curr->cap_max < best->cap_max)
 			continue;
 
 		/*
@@ -311,7 +309,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		 * If @best == @curr then there's no need to compare them, but
 		 * cidx still needs to be changed to the other candidate slot.
 		 */
-		if (best == curr ||
+		if (!best || best == curr ||
 		    cass_cpu_better(curr, best, p_util, this_cpu, prev_cpu,
 				    prev_llc_id, sync)) {
 			best = curr;
@@ -319,7 +317,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		}
 	}
 
-	return best->cpu;
+	/* CPU hotplug may empty the active mask after the caller's check. */
+	return best ? best->cpu : prev_cpu;
 }
 
 static int cass_select_task_rq(struct task_struct *p, int prev_cpu,
