@@ -584,6 +584,7 @@ void a6xx_preemption_start(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct adreno_ringbuffer *rb;
 	unsigned int i;
 
@@ -612,14 +613,25 @@ void a6xx_preemption_start(struct adreno_device *adreno_dev)
 		iommu->smmu_info.gpuaddr);
 
 	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
-		/*
-		 * preemption_desc is allocated and mapped at init time,
-		 * so no need to check sharedmem_writel return value
-		 */
-		kgsl_sharedmem_writel(device, &rb->preemption_desc,
-			PREEMPT_RECORD(rptr), 0);
-		kgsl_sharedmem_writel(device, &rb->preemption_desc,
-			PREEMPT_RECORD(wptr), 0);
+		struct kgsl_memdesc *record = &rb->preemption_desc;
+
+		/* Restore the CP header after collapse or reset. */
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(magic),
+				      A6XX_CP_CTXRECORD_MAGIC_REF);
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(info), 0);
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(errno), 0);
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(data), 0);
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(cntl),
+				      gpudev->cp_rb_cntl);
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(rptr), 0);
+		kgsl_sharedmem_writel(device, record, PREEMPT_RECORD(wptr), 0);
+		kgsl_sharedmem_writeq(device, record,
+				      PREEMPT_RECORD(rptr_addr),
+				      SCRATCH_RPTR_GPU_ADDR(device, rb->id));
+		kgsl_sharedmem_writeq(device, record, PREEMPT_RECORD(rbase),
+				      rb->buffer_desc.gpuaddr);
+		kgsl_sharedmem_writeq(device, record, PREEMPT_RECORD(counter),
+				      0);
 
 		adreno_ringbuffer_set_pagetable(rb,
 			device->mmu.defaultpagetable);
@@ -629,7 +641,6 @@ void a6xx_preemption_start(struct adreno_device *adreno_dev)
 static int a6xx_preemption_ringbuffer_init(struct adreno_device *adreno_dev,
 	struct adreno_ringbuffer *rb)
 {
-	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
 
@@ -660,26 +671,6 @@ static int a6xx_preemption_ringbuffer_init(struct adreno_device *adreno_dev,
 			&rb->secure_preemption_desc);
 	if (ret)
 		goto free_secure;
-
-	kgsl_sharedmem_writel(device, &rb->preemption_desc,
-		PREEMPT_RECORD(magic), A6XX_CP_CTXRECORD_MAGIC_REF);
-	kgsl_sharedmem_writel(device, &rb->preemption_desc,
-		PREEMPT_RECORD(info), 0);
-	kgsl_sharedmem_writel(device, &rb->preemption_desc,
-		PREEMPT_RECORD(data), 0);
-	kgsl_sharedmem_writel(device, &rb->preemption_desc,
-		PREEMPT_RECORD(cntl), gpudev->cp_rb_cntl);
-	kgsl_sharedmem_writel(device, &rb->preemption_desc,
-		PREEMPT_RECORD(rptr), 0);
-	kgsl_sharedmem_writel(device, &rb->preemption_desc,
-		PREEMPT_RECORD(wptr), 0);
-	kgsl_sharedmem_writeq(device, &rb->preemption_desc,
-		PREEMPT_RECORD(rptr_addr), SCRATCH_RPTR_GPU_ADDR(device,
-		rb->id));
-	kgsl_sharedmem_writeq(device, &rb->preemption_desc,
-		PREEMPT_RECORD(rbase), rb->buffer_desc.gpuaddr);
-	kgsl_sharedmem_writeq(device, &rb->preemption_desc,
-		PREEMPT_RECORD(counter), 0);
 
 	return 0;
 
