@@ -156,7 +156,8 @@ int zcomp_decompress(struct zcomp *comp, struct zcomp_strm *zstrm,
 	};
 
 	might_sleep();
-	return comp->ops->decompress(comp->params, &zstrm->ctx, &req);
+	return comp->ops->decompress(comp->params, zstrm ? &zstrm->ctx : NULL,
+				     &req);
 }
 
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)

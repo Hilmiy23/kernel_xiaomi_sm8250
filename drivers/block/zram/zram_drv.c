@@ -1710,37 +1710,48 @@ static int read_incompressible_page(struct zram *zram, struct page *page,
 
 static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 {
-	struct zcomp_strm *zstrm;
+	struct zcomp_strm *zstrm = NULL;
+	struct zcomp *comp;
 	unsigned long handle;
 	unsigned int size;
-	void *src, *dst;
-	int ret, prio;
+	void *src = NULL, *dst;
+	int ret;
 	bool trace_wait = trace_zram_stream_wait_enabled();
 	bool trace_decode;
 	u64 start = 0;
 
 	handle = zram_get_handle(zram, index);
 	size = zram_get_obj_size(zram, index);
-	prio = zram_get_priority(zram, index);
+	comp = zram->comps[zram_get_priority(zram, index)];
 
-	if (trace_wait)
-		start = ktime_get_ns();
-	zstrm = zcomp_stream_get(zram->comps[prio], ZCOMP_DECOMPRESS);
-	if (trace_wait)
-		trace_zram_stream_wait(zram->comps[prio]->ops->name, index,
-			false, ktime_get_ns() - start);
-	src = zs_obj_read_begin(zram->mem_pool, handle, size, zstrm->buffer);
+	if (comp->ops->stateless_decompress)
+		src = zs_obj_read_begin(zram->mem_pool, handle, size, NULL);
+	if (!src) {
+		/* Never wait for a stream with a zspage pinned. */
+		if (trace_wait)
+			start = ktime_get_ns();
+		zstrm = zcomp_stream_get(comp, ZCOMP_DECOMPRESS);
+		if (trace_wait)
+			trace_zram_stream_wait(comp->ops->name, index, false,
+					       ktime_get_ns() - start);
+		src = zs_obj_read_begin(zram->mem_pool, handle, size,
+					zstrm->buffer);
+	} else if (trace_wait) {
+		trace_zram_stream_wait(comp->ops->name, index, false, 0);
+	}
+
 	dst = kmap(page);
 	trace_decode = trace_zram_decompress_enabled();
 	if (trace_decode)
 		start = ktime_get_ns();
-	ret = zcomp_decompress(zram->comps[prio], zstrm, src, size, dst);
+	ret = zcomp_decompress(comp, zstrm, src, size, dst);
 	if (trace_decode)
-		trace_zram_decompress(zram->comps[prio]->ops->name, index,
-			size, ktime_get_ns() - start, ret);
+		trace_zram_decompress(comp->ops->name, index, size,
+				      ktime_get_ns() - start, ret);
 	kunmap(page);
 	zs_obj_read_end(zram->mem_pool, handle, size, src);
-	zcomp_stream_put(zstrm);
+	if (zstrm)
+		zcomp_stream_put(zstrm);
 
 	return ret;
 }

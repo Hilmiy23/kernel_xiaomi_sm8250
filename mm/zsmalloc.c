@@ -1289,6 +1289,8 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 	if (off + size > PAGE_SIZE) {
 		size_t first = PAGE_SIZE - off;
 
+		if (!local_copy)
+			goto need_copy;
 		addr = local_copy;
 		memcpy_from_page(addr, page, off, first);
 		memcpy_from_page(addr + first, get_next_page(page), 0,
@@ -1297,6 +1299,8 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 		addr = kmap_atomic(page) + off;
 	} else if (PageHighMem(page)) {
 		/* Compressed reads may sleep during decompression. */
+		if (!local_copy)
+			goto need_copy;
 		addr = local_copy;
 		memcpy_from_page(addr, page, off, size);
 	} else {
@@ -1304,6 +1308,10 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 	}
 
 	return addr;
+
+need_copy:
+	zspage_read_unlock(zspage);
+	return NULL;
 }
 EXPORT_SYMBOL_GPL(zs_obj_read_begin);
 
