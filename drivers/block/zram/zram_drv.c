@@ -1752,6 +1752,7 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 	int ret;
 
 	zram_slot_lock(zram, index);
+	zram_accessed(zram, index);
 	if (!zram_test_flag(zram, index, ZRAM_WB)) {
 		/* Slot should be locked through out the function call */
 		ret = zram_read_from_zspool(zram, page, index);
@@ -1810,6 +1811,7 @@ static int write_same_filled_page(struct zram *zram, unsigned long fill,
 	zram_set_handle(zram, index, fill);
 	zram_stat_add(zram, ZRAM_STAT_SAME_PAGES, 1);
 	zram_stat_add(zram, ZRAM_STAT_PAGES_STORED, 1);
+	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 
 	return 0;
@@ -1850,6 +1852,7 @@ static int write_incompressible_page(struct zram *zram, struct page *page,
 	zram_stat_add(zram, ZRAM_STAT_HUGE_PAGES, 1);
 	zram_stat_add(zram, ZRAM_STAT_HUGE_PAGES_SINCE, 1);
 	zram_stat_add(zram, ZRAM_STAT_PAGES_STORED, 1);
+	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 
 	return 0;
@@ -1930,6 +1933,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	zram_set_obj_size(zram, index, comp_len);
 	zram_stat_add(zram, ZRAM_STAT_PAGES_STORED, 1);
 	zram_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE, comp_len);
+	zram_accessed(zram, index);
 	zram_slot_unlock(zram, index);
 
 	return ret;
@@ -2386,9 +2390,6 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 
 	generic_end_io_acct(q, op, &zram->disk->part0, start_time);
 
-	zram_slot_lock(zram, index);
-	zram_accessed(zram, index);
-	zram_slot_unlock(zram, index);
 	return 0;
 }
 
