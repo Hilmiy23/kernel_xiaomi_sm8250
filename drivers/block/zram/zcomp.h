@@ -30,13 +30,21 @@ struct zcomp_ctx {
 	void *context;
 };
 
+enum zcomp_direction {
+	ZCOMP_COMPRESS,
+	ZCOMP_DECOMPRESS,
+};
+
 struct zcomp_strm {
 	struct mutex lock;
-	/* compression buffer */
+	/* Compressed output or a linear copy of the object being decoded. */
 	void *buffer;
-	/* local copy of handle memory */
-	void *local_copy;
 	struct zcomp_ctx ctx;
+};
+
+struct zcomp_streams {
+	struct zcomp_strm compr;
+	struct zcomp_strm decompr;
 };
 
 struct zcomp_req {
@@ -55,6 +63,9 @@ struct zcomp_ops {
 
 	int (*create_ctx)(struct zcomp_params *params, struct zcomp_ctx *ctx);
 	void (*destroy_ctx)(struct zcomp_ctx *ctx);
+	/* Only stateful decoders need a private context. */
+	int (*create_dctx)(struct zcomp_params *params, struct zcomp_ctx *ctx);
+	void (*destroy_dctx)(struct zcomp_ctx *ctx);
 
 	int (*setup_params)(struct zcomp_params *params);
 	void (*release_params)(struct zcomp_params *params);
@@ -64,7 +75,7 @@ struct zcomp_ops {
 
 /* dynamic per-device compression frontend */
 struct zcomp {
-	struct zcomp_strm __percpu *stream;
+	struct zcomp_streams __percpu *streams;
 	const struct zcomp_ops *ops;
 	struct zcomp_params *params;
 	struct hlist_node node;
@@ -78,7 +89,8 @@ const char *zcomp_lookup_backend_name(const char *comp);
 struct zcomp *zcomp_create(const char *alg, struct zcomp_params *params);
 void zcomp_destroy(struct zcomp *comp);
 
-struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
+struct zcomp_strm *zcomp_stream_get(struct zcomp *comp,
+				    enum zcomp_direction dir);
 void zcomp_stream_put(struct zcomp_strm *zstrm);
 
 int zcomp_compress(struct zcomp *comp, struct zcomp_strm *zstrm,

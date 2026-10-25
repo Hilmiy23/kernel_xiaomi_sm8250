@@ -42,47 +42,26 @@ static const struct zcomp_ops *backends[] = {
 	NULL
 };
 
-static void zcomp_strm_free(struct zcomp *comp, struct zcomp_strm *zstrm)
+static void zcomp_strm_free(struct zcomp_strm *zstrm,
+			    void (*destroy)(struct zcomp_ctx *))
 {
-	comp->ops->destroy_ctx(&zstrm->ctx);
-	vfree(zstrm->local_copy);
+	mutex_lock(&zstrm->lock);
+	if (zstrm->buffer && destroy)
+		destroy(&zstrm->ctx);
 	vfree(zstrm->buffer);
 	zstrm->ctx.context = NULL;
-	zstrm->local_copy = NULL;
 	zstrm->buffer = NULL;
+	mutex_unlock(&zstrm->lock);
 }
 
-static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm)
+static void zcomp_strm_publish(struct zcomp_strm *zstrm,
+			       struct zcomp_ctx ctx, void *buffer)
 {
-	struct zcomp_ctx ctx = {};
-	void *local_copy, *buffer;
-	int ret;
-
-	/* Allocations can enter reclaim, which takes the stream lock. */
-	ret = comp->ops->create_ctx(comp->params, &ctx);
-	if (ret)
-		return ret;
-
-	local_copy = vzalloc(PAGE_SIZE);
-	/*
-	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
-	 * case when compressed size is larger than the original one
-	 */
-	buffer = vzalloc(2 * PAGE_SIZE);
-	if (!buffer || !local_copy) {
-		vfree(buffer);
-		vfree(local_copy);
-		comp->ops->destroy_ctx(&ctx);
-		return -ENOMEM;
-	}
-
 	/* A migrated task can still hold a pointer from before CPU offline. */
 	mutex_lock(&zstrm->lock);
 	zstrm->ctx = ctx;
-	zstrm->local_copy = local_copy;
 	zstrm->buffer = buffer;
 	mutex_unlock(&zstrm->lock);
-	return 0;
 }
 
 static const struct zcomp_ops *lookup_backend_ops(const char *comp)
@@ -127,22 +106,15 @@ ssize_t zcomp_available_show(const char *comp, char *buf)
 	return sz;
 }
 
-struct zcomp_strm *zcomp_stream_get(struct zcomp *comp)
+struct zcomp_strm *zcomp_stream_get(struct zcomp *comp,
+				    enum zcomp_direction dir)
 {
 	for (;;) {
-		struct zcomp_strm *zstrm = raw_cpu_ptr(comp->stream);
+		struct zcomp_streams *streams = raw_cpu_ptr(comp->streams);
+		struct zcomp_strm *zstrm = dir == ZCOMP_COMPRESS ?
+			&streams->compr : &streams->decompr;
 
-		/*
-		 * Inspired by zswap
-		 *
-		 * stream is returned with ->mutex locked which prevents
-		 * cpu_dead() from releasing this stream under us, however
-		 * there is still a race window between raw_cpu_ptr() and
-		 * mutex_lock(), during which we could have been migrated
-		 * from a CPU that has already destroyed its stream (or is
-		 * still rebuilding it).  If so then unlock and re-try on
-		 * the current CPU.
-		 */
+		/* Migration can race CPU teardown between lookup and lock. */
 		mutex_lock(&zstrm->lock);
 		if (likely(zstrm->buffer))
 			return zstrm;
@@ -190,23 +162,49 @@ int zcomp_decompress(struct zcomp *comp, struct zcomp_strm *zstrm,
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-	struct zcomp_strm *zstrm = per_cpu_ptr(comp->stream, cpu);
+	struct zcomp_streams *streams = per_cpu_ptr(comp->streams, cpu);
+	struct zcomp_ctx cctx = {}, dctx = {};
+	void *buffer, *local_copy;
 	int ret;
 
-	ret = zcomp_strm_init(comp, zstrm);
+	/* Allocate outside both locks because reclaim can use either stream. */
+	ret = comp->ops->create_ctx(comp->params, &cctx);
 	if (ret)
-		pr_err("Can't allocate a compression stream\n");
+		return ret;
+	if (comp->ops->create_dctx) {
+		ret = comp->ops->create_dctx(comp->params, &dctx);
+		if (ret)
+			goto free_cctx;
+	}
+
+	/* Compressed output can exceed the input page size. */
+	buffer = vzalloc(2 * PAGE_SIZE);
+	local_copy = vzalloc(PAGE_SIZE);
+	if (!buffer || !local_copy) {
+		vfree(buffer);
+		vfree(local_copy);
+		if (comp->ops->destroy_dctx)
+			comp->ops->destroy_dctx(&dctx);
+		ret = -ENOMEM;
+		goto free_cctx;
+	}
+
+	zcomp_strm_publish(&streams->compr, cctx, buffer);
+	zcomp_strm_publish(&streams->decompr, dctx, local_copy);
+	return 0;
+
+free_cctx:
+	comp->ops->destroy_ctx(&cctx);
 	return ret;
 }
 
 int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-	struct zcomp_strm *zstrm = per_cpu_ptr(comp->stream, cpu);
+	struct zcomp_streams *streams = per_cpu_ptr(comp->streams, cpu);
 
-	mutex_lock(&zstrm->lock);
-	zcomp_strm_free(comp, zstrm);
-	mutex_unlock(&zstrm->lock);
+	zcomp_strm_free(&streams->decompr, comp->ops->destroy_dctx);
+	zcomp_strm_free(&streams->compr, comp->ops->destroy_ctx);
 	return 0;
 }
 
@@ -214,8 +212,8 @@ static int zcomp_init(struct zcomp *comp, struct zcomp_params *params)
 {
 	int ret, cpu;
 
-	comp->stream = alloc_percpu(struct zcomp_strm);
-	if (!comp->stream)
+	comp->streams = alloc_percpu(struct zcomp_streams);
+	if (!comp->streams)
 		return -ENOMEM;
 
 	comp->params = params;
@@ -223,8 +221,12 @@ static int zcomp_init(struct zcomp *comp, struct zcomp_params *params)
 	if (ret)
 		goto cleanup;
 
-	for_each_possible_cpu(cpu)
-		mutex_init(&per_cpu_ptr(comp->stream, cpu)->lock);
+	for_each_possible_cpu(cpu) {
+		struct zcomp_streams *streams = per_cpu_ptr(comp->streams, cpu);
+
+		mutex_init(&streams->compr.lock);
+		mutex_init(&streams->decompr.lock);
+	}
 
 	ret = cpuhp_state_add_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
 	if (ret < 0)
@@ -234,7 +236,7 @@ static int zcomp_init(struct zcomp *comp, struct zcomp_params *params)
 
 cleanup:
 	comp->ops->release_params(comp->params);
-	free_percpu(comp->stream);
+	free_percpu(comp->streams);
 	return ret;
 }
 
@@ -242,7 +244,7 @@ void zcomp_destroy(struct zcomp *comp)
 {
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
 	comp->ops->release_params(comp->params);
-	free_percpu(comp->stream);
+	free_percpu(comp->streams);
 	kfree(comp);
 }
 

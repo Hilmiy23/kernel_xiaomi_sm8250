@@ -1725,12 +1725,11 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 
 	if (trace_wait)
 		start = ktime_get_ns();
-	zstrm = zcomp_stream_get(zram->comps[prio]);
+	zstrm = zcomp_stream_get(zram->comps[prio], ZCOMP_DECOMPRESS);
 	if (trace_wait)
 		trace_zram_stream_wait(zram->comps[prio]->ops->name, index,
 			false, ktime_get_ns() - start);
-	src = zs_obj_read_begin(zram->mem_pool, handle, size,
-				zstrm->local_copy);
+	src = zs_obj_read_begin(zram->mem_pool, handle, size, zstrm->buffer);
 	dst = kmap(page);
 	trace_decode = trace_zram_decompress_enabled();
 	if (trace_decode)
@@ -1898,7 +1897,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	trace_wait = trace_zram_stream_wait_enabled();
 	if (trace_wait)
 		start = ktime_get_ns();
-	zstrm = zcomp_stream_get(comp);
+	zstrm = zcomp_stream_get(comp, ZCOMP_COMPRESS);
 	if (trace_wait)
 		trace_zram_stream_wait(comp->ops->name, index, true,
 				       ktime_get_ns() - start);
@@ -2091,7 +2090,7 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		if (!zram->comps[prio])
 			continue;
 
-		zstrm = zcomp_stream_get(zram->comps[prio]);
+		zstrm = zcomp_stream_get(zram->comps[prio], ZCOMP_COMPRESS);
 		src = kmap(page);
 		ret = zcomp_compress(zram->comps[prio], zstrm,
 				     src, &comp_len_new);
