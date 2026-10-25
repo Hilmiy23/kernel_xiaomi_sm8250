@@ -3941,8 +3941,6 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
 		if (mm)
 			walk_mm(lruvec, mm, walk);
 	} while (mm);
-
-	clear_mm_walk();
 done:
 	if (success)
 		inc_max_seq(lruvec, can_swap, force_scan);
