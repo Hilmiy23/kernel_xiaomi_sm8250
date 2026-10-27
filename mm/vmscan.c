@@ -4809,8 +4809,11 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		if (nr_to_scan <= 0)
 			break;
 	}
-	if (sc->nr.unqueued_dirty && sc->nr.unqueued_dirty == sc->nr.file_taken)
+	if (sc->nr.unqueued_dirty && sc->nr.unqueued_dirty == sc->nr.file_taken) {
 		wakeup_flusher_threads(WB_REASON_VMSCAN);
+		if (!sane_reclaim(sc))
+			congestion_wait(BLK_RW_ASYNC, HZ / 10);
+	}
 
 	return nr_to_scan < 0;
 }
