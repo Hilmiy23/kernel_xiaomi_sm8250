@@ -3193,12 +3193,11 @@ static int page_update_gen(struct page *page, int gen, int *type,
 	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
-static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaiming)
+static int __page_inc_gen(struct page *page, int old_gen, bool reclaiming,
+			  bool *increased)
 {
 	unsigned long new_flags, old_flags;
-	int type = page_is_file_cache(page);
-	struct lru_gen_struct *lrugen = &lruvec->lrugen;
-	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+	int new_gen;
 
 	do {
 		old_flags = READ_ONCE(page->flags);
@@ -3207,8 +3206,11 @@ static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaimin
 
 		new_gen = ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 		/* page_update_gen() has promoted this page? */
-		if (new_gen >= 0 && new_gen != old_gen)
+		if (new_gen >= 0 && new_gen != old_gen) {
+			if (increased)
+				*increased = false;
 			return new_gen;
+		}
 
 		new_gen = (old_gen + 1) % MAX_NR_GENS;
 
@@ -3219,8 +3221,21 @@ static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaimin
 			new_flags |= BIT(PG_reclaim);
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 
-	lru_gen_update_size(lruvec, page, old_gen, new_gen);
+	if (increased)
+		*increased = true;
+	return new_gen;
+}
 
+static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaiming)
+{
+	int type = page_is_file_cache(page);
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+	bool gen_increased;
+
+	new_gen = __page_inc_gen(page, old_gen, reclaiming, &gen_increased);
+	if (gen_increased)
+		lru_gen_update_size(lruvec, page, old_gen, new_gen);
 	return new_gen;
 }
 
@@ -3761,6 +3776,19 @@ static void clear_mm_walk(void)
 		kfree(walk);
 }
 
+static inline void flush_lru_batch(struct list_head *head, struct list_head **batch_end,
+				   struct list_head *dst)
+{
+	LIST_HEAD(movable);
+
+	if (!*batch_end)
+		return;
+
+	list_cut_position(&movable, head, *batch_end);
+	list_splice_tail_init(&movable, dst);
+	*batch_end = NULL;
+}
+
 static bool inc_min_seq(struct lruvec *lruvec, int type, bool can_swap)
 {
 	int zone;
@@ -3773,22 +3801,51 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, bool can_swap)
 
 	/* prevent cold/hot inversion if force_scan is true */
 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
+		int target_gen = (old_gen + 1) % MAX_NR_GENS;
+		struct list_head *target_list = &lrugen->lists[target_gen][type][zone];
 		struct list_head *head = &lrugen->lists[old_gen][type][zone];
+		struct list_head *pos = head->next;
+		struct list_head *batch_end = NULL;
+		long delta = 0;
 
-		while (!list_empty(head)) {
-			struct page *page = lru_to_page(head);
+		while (pos != head) {
+			struct page *page = list_entry(pos, struct page, lru);
+			bool gen_increased = false;
 
 			VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
 			VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
 			VM_WARN_ON_ONCE_PAGE(page_is_file_cache(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
-			new_gen = page_inc_gen(lruvec, page, false);
-			list_move_tail(&page->lru, &lrugen->lists[new_gen][type][zone]);
+			pos = pos->next;
+
+			new_gen = __page_inc_gen(page, old_gen, false, &gen_increased);
+			/*
+			 * If gen_increased is false, this is a promotion. Put pages
+			 * at the head of the promoted gen. Otherwise, batch them and
+			 * move them to the tail of the second-oldest gen.
+			 */
+			if (gen_increased) {
+				delta += hpage_nr_pages(page);
+				batch_end = &page->lru;
+			} else {
+				flush_lru_batch(head, &batch_end, target_list);
+				list_move(&page->lru, &lrugen->lists[new_gen][type][zone]);
+			}
 
 			if (!--remaining)
-				return false;
+				break;
 		}
+
+		flush_lru_batch(head, &batch_end, target_list);
+
+		WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
+			   lrugen->nr_pages[old_gen][type][zone] - delta);
+		WRITE_ONCE(lrugen->nr_pages[target_gen][type][zone],
+			   lrugen->nr_pages[target_gen][type][zone] + delta);
+
+		if (!remaining)
+			return false;
 	}
 done:
 	reset_ctrl_pos(lruvec, type, true);
@@ -4339,7 +4396,8 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 }
 
 static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
-		      int type, int tier, struct list_head *list)
+		      int type, int tier, unsigned long nr_to_scan,
+		      struct list_head *list, int *isolatedp)
 {
 	int i;
 	int gen;
@@ -4347,7 +4405,8 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	int sorted = 0;
 	int scanned = 0;
 	int isolated = 0;
-	int remaining = MAX_LRU_BATCH;
+	unsigned long remaining = nr_to_scan ? min(nr_to_scan, MAX_LRU_BATCH) :
+					      MAX_LRU_BATCH;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
@@ -4400,6 +4459,9 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 		if (!remaining || isolated >= MIN_LRU_BATCH)
 			break;
 	}
+
+	if (isolatedp)
+		*isolatedp = isolated;
 
 	item = current_is_kswapd() ? PGSCAN_KSWAPD : PGSCAN_DIRECT;
 	if (global_reclaim(sc)) {
@@ -4466,12 +4528,14 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness, int *tier_idx
 }
 
 static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-			 int *type_scanned, struct list_head *list)
+			 unsigned long nr_to_scan, int *type_scanned,
+			 int *nr_isolated, struct list_head *list)
 {
 	int i;
 	int type;
 	int scanned;
 	int tier = -1;
+	int isolated = 0;
 	DEFINE_MIN_SEQ(lruvec);
 
 	VM_WARN_ON_ONCE(!seq_is_valid(lruvec));
@@ -4493,10 +4557,14 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 		type = get_type_to_scan(lruvec, swappiness, &tier);
 
 	for (i = !swappiness; i < ANON_AND_FILE; i++) {
+		int isolated_this = 0;
+
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
-		scanned = scan_pages(lruvec, sc, type, tier, list);
+		scanned = scan_pages(lruvec, sc, type, tier, nr_to_scan, list,
+				     &isolated_this);
+		isolated += isolated_this;
 		if (scanned)
 			break;
 
@@ -4505,16 +4573,19 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 	}
 
 	*type_scanned = type;
+	if (nr_isolated)
+		*nr_isolated = isolated;
 
 	return scanned;
 }
 
 static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-		       bool *swapped)
+		       unsigned long nr_to_scan, bool *swapped)
 {
 	int type;
 	int scanned;
 	int reclaimed;
+	int isolated = 0;
 	LIST_HEAD(list);
 	LIST_HEAD(clean);
 	struct page *page;
@@ -4527,13 +4598,22 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	spin_lock_irq(&pgdat->lru_lock);
 
-	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list);
+	scanned = isolate_pages(lruvec, sc, swappiness, nr_to_scan, &type,
+				&isolated, &list);
 
 	if (try_to_inc_min_seq(lruvec, swappiness))
 		scanned++;
 
 	if (get_nr_gens(lruvec, !swappiness) == MIN_NR_GENS)
 		scanned = 0;
+
+	if (isolated)
+		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, isolated);
+
+	if (list_empty(&list) && isolated) {
+		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, -isolated);
+		isolated = 0;
+	}
 
 	spin_unlock_irq(&pgdat->lru_lock);
 
@@ -4594,6 +4674,9 @@ retry:
 		skip_retry = true;
 		goto retry;
 	}
+
+	if (isolated)
+		mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, -isolated);
 
 	if (swapped && type == LRU_GEN_ANON)
 		*swapped = true;
@@ -4709,11 +4792,17 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 		else
 			swappiness = 0;
 
+		/* clean file pages are more likely to exist under NOIO */
+		if (swappiness && !(sc->gfp_mask & __GFP_IO))
+			swappiness = 1;
+
 		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
 		if (!nr_to_scan)
 			goto done;
 
-		delta = evict_pages(lruvec, sc, swappiness, &need_swapping);
+		delta = evict_pages(lruvec, sc, swappiness,
+				    min(nr_to_scan, MIN_LRU_BATCH),
+				    &need_swapping);
 		if (!delta)
 			goto done;
 
@@ -5179,7 +5268,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		if (!evict_pages(lruvec, sc, swappiness, NULL))
+		if (!evict_pages(lruvec, sc, swappiness, MIN_LRU_BATCH, NULL))
 			return 0;
 
 		cond_resched();
