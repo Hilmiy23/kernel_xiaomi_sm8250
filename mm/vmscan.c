@@ -4954,8 +4954,12 @@ void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
 	int old, new;
 	unsigned long flags;
 	int bin = prandom_u32() % MEMCG_NR_BINS;
-	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+	struct pglist_data *pgdat;
 
+	/* An unlinked lruvec can cache a provisional hotplug pgdat. */
+	if (hlist_nulls_unhashed(&lruvec->lrugen.list))
+		return;
+	pgdat = lruvec_pgdat(lruvec);
 	if (!pgdat || !smp_load_acquire(&pgdat->memcg_lru.fifo[0][0].first))
 		return;
 	spin_lock_irqsave(&pgdat->memcg_lru.lock, flags);
@@ -5014,10 +5018,10 @@ void lru_gen_online_memcg(struct mem_cgroup *memcg)
 {
 	int nid;
 
-	for_each_node(nid) {
+	for_each_node_state(nid, N_MEMORY) {
 		struct pglist_data *pgdat = NODE_DATA(nid);
 
-		/* Possible nodes can lack pgdat until memory is hot-added. */
+		/* Provisional hotplug nodes can still be rolled back and freed. */
 		if (pgdat && smp_load_acquire(&pgdat->memcg_lru.fifo[0][0].first))
 			lru_gen_online_memcg_node(memcg, pgdat);
 	}
@@ -5041,9 +5045,13 @@ void lru_gen_release_memcg(struct mem_cgroup *memcg)
 	for_each_node(nid) {
 		int gen;
 		unsigned long flags;
-		struct pglist_data *pgdat = NODE_DATA(nid);
-		struct lruvec *lruvec = get_lruvec(memcg, nid);
+		struct pglist_data *pgdat;
+		struct lruvec *lruvec = &memcg->nodeinfo[nid]->lruvec;
 
+		/* Never dereference an unlinked provisional node's descriptor. */
+		if (hlist_nulls_unhashed(&lruvec->lrugen.list))
+			continue;
+		pgdat = NODE_DATA(nid);
 		if (!pgdat || !smp_load_acquire(&pgdat->memcg_lru.fifo[0][0].first))
 			continue;
 		spin_lock_irqsave(&pgdat->memcg_lru.lock, flags);
