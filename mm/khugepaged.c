@@ -1103,8 +1103,8 @@ static void collapse_huge_page(struct mm_struct *mm,
 
 	spin_lock(pmd_ptl);
 	BUG_ON(!pmd_none(*pmd));
+	mem_cgroup_commit_charge(new_page, memcg, true);
 	page_add_new_anon_rmap(new_page, vma, address, true);
-	mem_cgroup_commit_charge(new_page, memcg, false, true);
 	lru_cache_add_active_or_unevictable(new_page, vma);
 	pgtable_trans_huge_deposit(mm, pmd, pgtable);
 	set_pmd_at(mm, address, pmd, _pmd);
@@ -1519,18 +1519,16 @@ out_unlock:
 	}
 
 	__inc_node_page_state(new_page, NR_SHMEM_THPS);
-	if (nr_none) {
-		struct zone *zone = page_zone(new_page);
-
-		__mod_node_page_state(zone->zone_pgdat, NR_FILE_PAGES, nr_none);
-		__mod_node_page_state(zone->zone_pgdat, NR_SHMEM, nr_none);
-	}
 
 tree_locked:
 	xa_unlock_irq(&mapping->i_pages);
 tree_unlocked:
 
 	if (result == SCAN_SUCCEED) {
+		/* Set the new owner before dirty accounting. */
+		mem_cgroup_commit_charge(new_page, memcg, true);
+		mod_lruvec_page_state(new_page, NR_FILE_PAGES, HPAGE_PMD_NR);
+		mod_lruvec_page_state(new_page, NR_SHMEM, HPAGE_PMD_NR);
 		/*
 		 * Replacing old pages with new one has succeed, now we need to
 		 * copy the content and free old pages.
@@ -1544,6 +1542,9 @@ tree_unlocked:
 			copy_highpage(new_page + (page->index % HPAGE_PMD_NR),
 					page);
 			list_del(&page->lru);
+			/* Debit each old page's memcg and node. */
+			dec_lruvec_page_state(page, NR_FILE_PAGES);
+			dec_lruvec_page_state(page, NR_SHMEM);
 			page->mapping = NULL;
 			page_ref_unfreeze(page, 1);
 			ClearPageActive(page);
@@ -1560,7 +1561,6 @@ tree_unlocked:
 		SetPageUptodate(new_page);
 		page_ref_add(new_page, HPAGE_PMD_NR - 1);
 		set_page_dirty(new_page);
-		mem_cgroup_commit_charge(new_page, memcg, false, true);
 		lru_cache_add_anon(new_page);
 
 		/*

@@ -462,6 +462,12 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 		err = add_to_swap_cache(new_page, entry,
 				gfp_mask & GFP_RECLAIM_MASK, &shadow);
 		if (likely(!err)) {
+			if (mem_cgroup_charge(new_page, NULL, gfp_mask)) {
+				delete_from_swap_cache(new_page);
+				unlock_page(new_page);
+				put_page(new_page);
+				return NULL;
+			}
 			/*
 			 * Initiate read into locked page and return.
 			 */

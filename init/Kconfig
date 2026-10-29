@@ -953,10 +953,9 @@ config MEMCG
 	  Provides control over the memory footprint of tasks in a cgroup.
 
 config MEMCG_SWAP
-	bool "Swap controller"
+	bool
 	depends on MEMCG && SWAP
-	help
-	  Provides control over the swap space consumed by tasks in a cgroup.
+	default y
 
 config MEMCG_SWAP_ENABLED
 	bool "Swap controller enabled by default"

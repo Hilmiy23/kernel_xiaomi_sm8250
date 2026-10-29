@@ -549,17 +549,35 @@ int migrate_page_move_mapping(struct address_space *mapping,
 	 * are mapped to swap space.
 	 */
 	if (newzone != oldzone) {
-		__dec_node_state(oldzone->zone_pgdat, NR_FILE_PAGES);
-		__inc_node_state(newzone->zone_pgdat, NR_FILE_PAGES);
-		if (PageSwapBacked(page) && !PageSwapCache(page)) {
-			__dec_node_state(oldzone->zone_pgdat, NR_SHMEM);
-			__inc_node_state(newzone->zone_pgdat, NR_SHMEM);
+		unsigned int nr = hpage_nr_pages(page);
+		struct mem_cgroup *memcg = NULL;
+		struct lruvec *old_lruvec, *new_lruvec;
+#ifdef CONFIG_MEMCG
+		memcg = page->mem_cgroup ? : root_mem_cgroup;
+#endif
+		old_lruvec = mem_cgroup_lruvec(oldzone->zone_pgdat, memcg);
+		new_lruvec = mem_cgroup_lruvec(newzone->zone_pgdat, memcg);
+		/* Swapcache contributes to the node's file count only. */
+		if (PageSwapCache(page)) {
+			__mod_node_page_state(oldzone->zone_pgdat,
+					      NR_FILE_PAGES, -nr);
+			__mod_node_page_state(newzone->zone_pgdat,
+					      NR_FILE_PAGES, nr);
+		} else {
+			__mod_lruvec_state(old_lruvec, NR_FILE_PAGES, -nr);
+			__mod_lruvec_state(new_lruvec, NR_FILE_PAGES, nr);
+			if (PageSwapBacked(page)) {
+				__mod_lruvec_state(old_lruvec, NR_SHMEM, -nr);
+				__mod_lruvec_state(new_lruvec, NR_SHMEM, nr);
+			}
 		}
 		if (dirty && mapping_cap_account_dirty(mapping)) {
-			__dec_node_state(oldzone->zone_pgdat, NR_FILE_DIRTY);
-			__dec_zone_state(oldzone, NR_ZONE_WRITE_PENDING);
-			__inc_node_state(newzone->zone_pgdat, NR_FILE_DIRTY);
-			__inc_zone_state(newzone, NR_ZONE_WRITE_PENDING);
+			__mod_lruvec_state(old_lruvec, NR_FILE_DIRTY, -nr);
+			__mod_zone_page_state(oldzone,
+					      NR_ZONE_WRITE_PENDING, -nr);
+			__mod_lruvec_state(new_lruvec, NR_FILE_DIRTY, nr);
+			__mod_zone_page_state(newzone,
+					      NR_ZONE_WRITE_PENDING, nr);
 		}
 	}
 	local_irq_enable();
@@ -2719,8 +2737,8 @@ static void migrate_vma_insert_page(struct migrate_vma *migrate,
 	}
 
 	inc_mm_counter(mm, MM_ANONPAGES);
+	mem_cgroup_commit_charge(page, memcg, false);
 	page_add_new_anon_rmap(page, vma, addr, false);
-	mem_cgroup_commit_charge(page, memcg, false, false);
 	if (!is_zone_device_page(page))
 		lru_cache_add_active_or_unevictable(page, vma);
 	get_page(page);
