@@ -44,10 +44,12 @@
 #include <linux/kthread.h>
 #include <linux/freezer.h>
 #include <linux/memcontrol.h>
+#include <linux/rculist_nulls.h>
 #include <linux/delayacct.h>
 #include <linux/sysctl.h>
 #include <linux/oom.h>
 #include <linux/prefetch.h>
+#include <linux/prandom.h>
 #include <linux/printk.h>
 #include <linux/dax.h>
 #include <linux/psi.h>
