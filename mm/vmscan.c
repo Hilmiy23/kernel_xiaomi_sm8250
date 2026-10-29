@@ -4405,12 +4405,15 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	int sorted = 0;
 	int scanned = 0;
 	int isolated = 0;
-	unsigned long remaining = nr_to_scan ? min(nr_to_scan, MAX_LRU_BATCH) :
-					      MAX_LRU_BATCH;
+	unsigned long remaining = min_t(unsigned long, nr_to_scan, MAX_LRU_BATCH);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
 	VM_WARN_ON_ONCE(!list_empty(list));
+
+	*isolatedp = 0;
+	if (!remaining)
+		return 0;
 
 	if (get_nr_gens(lruvec, type) == MIN_NR_GENS)
 		return 0;
@@ -4460,8 +4463,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 			break;
 	}
 
-	if (isolatedp)
-		*isolatedp = isolated;
+	*isolatedp = isolated;
 
 	item = current_is_kswapd() ? PGSCAN_KSWAPD : PGSCAN_DIRECT;
 	if (global_reclaim(sc)) {
@@ -4471,12 +4473,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	__count_memcg_events(memcg, item, isolated);
 	__count_memcg_events(memcg, PGREFILL, sorted);
 
-	/*
-	 * There might not be eligible pages due to reclaim_idx, may_unmap and
-	 * may_writepage. Check the remaining to prevent livelock if there is no
-	 * progress.
-	 */
-	return isolated || !remaining ? scanned : 0;
+	return scanned;
 }
 
 static int get_tier_idx(struct lruvec *lruvec, int type)
@@ -4536,6 +4533,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 	int scanned;
 	int tier = -1;
 	int isolated = 0;
+	int total_scanned = 0;
 	DEFINE_MIN_SEQ(lruvec);
 
 	VM_WARN_ON_ONCE(!seq_is_valid(lruvec));
@@ -4564,8 +4562,10 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 
 		scanned = scan_pages(lruvec, sc, type, tier, nr_to_scan, list,
 				     &isolated_this);
+		total_scanned += scanned;
 		isolated += isolated_this;
-		if (scanned)
+		/* A skipped-only batch must not suppress alternate-type reclaim. */
+		if (isolated_this)
 			break;
 
 		type = !type;
@@ -4576,7 +4576,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 	if (nr_isolated)
 		*nr_isolated = isolated;
 
-	return scanned;
+	return total_scanned;
 }
 
 static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
@@ -4598,22 +4598,17 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	spin_lock_irq(&pgdat->lru_lock);
 
+	/* Flush empty generations without counting them as examined pages. */
+	try_to_inc_min_seq(lruvec, swappiness);
+
 	scanned = isolate_pages(lruvec, sc, swappiness, nr_to_scan, &type,
 				&isolated, &list);
 
-	if (try_to_inc_min_seq(lruvec, swappiness))
-		scanned++;
-
-	if (get_nr_gens(lruvec, !swappiness) == MIN_NR_GENS)
-		scanned = 0;
+	if (scanned)
+		try_to_inc_min_seq(lruvec, swappiness);
 
 	if (isolated)
 		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, isolated);
-
-	if (list_empty(&list) && isolated) {
-		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, -isolated);
-		isolated = 0;
-	}
 
 	spin_unlock_irq(&pgdat->lru_lock);
 
@@ -4770,7 +4765,8 @@ static bool should_abort_scan(struct lruvec *lruvec, unsigned long seq,
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct blk_plug plug;
-	long scanned = 0;
+	long nr_to_scan;
+	int swappiness;
 	bool need_aging = false;
 	bool need_swapping = false;
 	unsigned long reclaimed = sc->nr_reclaimed;
@@ -4780,34 +4776,30 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	set_mm_walk(lruvec_pgdat(lruvec));
 
-	while (true) {
+	if (sc->may_swap)
+		swappiness = get_swappiness(lruvec, sc);
+	else if (global_reclaim(sc) && get_swappiness(lruvec, sc))
+		swappiness = 1;
+	else
+		swappiness = 0;
+
+	/* clean file pages are more likely to exist under NOIO */
+	if (swappiness && !(sc->gfp_mask & __GFP_IO))
+		swappiness = 1;
+
+	/* Pin this pass's target instead of recomputing the whole budget. */
+	nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
+	while (nr_to_scan > 0) {
 		int delta;
-		int swappiness;
-		long nr_to_scan;
-
-		if (sc->may_swap)
-			swappiness = get_swappiness(lruvec, sc);
-		else if (global_reclaim(sc) && get_swappiness(lruvec, sc))
-			swappiness = 1;
-		else
-			swappiness = 0;
-
-		/* clean file pages are more likely to exist under NOIO */
-		if (swappiness && !(sc->gfp_mask & __GFP_IO))
-			swappiness = 1;
-
-		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
-		if (!nr_to_scan)
-			goto done;
 
 		delta = evict_pages(lruvec, sc, swappiness,
-				    min(nr_to_scan, MIN_LRU_BATCH),
+				    min_t(long, nr_to_scan, MIN_LRU_BATCH),
 				    &need_swapping);
 		if (!delta)
 			goto done;
 
-		scanned += delta;
-		if (scanned >= nr_to_scan)
+		nr_to_scan -= delta;
+		if (nr_to_scan <= 0)
 			break;
 
 		if (should_abort_scan(lruvec, max_seq, sc, need_swapping))
@@ -5268,7 +5260,9 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		if (!evict_pages(lruvec, sc, swappiness, MIN_LRU_BATCH, NULL))
+		if (!evict_pages(lruvec, sc, swappiness,
+				min_t(unsigned long, nr_to_reclaim - sc->nr_reclaimed,
+				      MIN_LRU_BATCH), NULL))
 			return 0;
 
 		cond_resched();
