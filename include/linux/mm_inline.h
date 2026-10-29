@@ -124,6 +124,15 @@ static inline bool lru_gen_in_fault(void)
 	return current->in_lru_fault;
 }
 
+static inline int lru_gen_memcg_seg(struct lruvec *lruvec)
+{
+#ifdef CONFIG_MEMCG
+	return READ_ONCE(lruvec->lrugen.seg);
+#else
+	return MEMCG_LRU_NOP;
+#endif
+}
+
 static inline int lru_gen_from_seq(unsigned long seq)
 {
 	return seq % MAX_NR_GENS;
@@ -304,6 +313,11 @@ static inline bool lru_gen_enabled(void)
 static inline bool lru_gen_in_fault(void)
 {
 	return false;
+}
+
+static inline int lru_gen_memcg_seg(struct lruvec *lruvec)
+{
+	return MEMCG_LRU_NOP;
 }
 
 static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bool reclaiming)

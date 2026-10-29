@@ -109,10 +109,10 @@ struct scan_control {
 	/* One of the zones is ready for compaction */
 	unsigned int compaction_ready:1;
 
+
 #ifdef CONFIG_LRU_GEN
-	/* help kswapd make better choices among multiple memcgs */
-	unsigned int memcgs_need_aging:1;
-	unsigned long last_reclaimed;
+	/* Pages freed by shrinkers, excluded from LRU efficiency reports. */
+	unsigned long nr_reclaimed_slab;
 #endif
 
 	/* Allocation order */
@@ -2654,6 +2654,9 @@ DEFINE_STATIC_KEY_ARRAY_FALSE(lru_gen_caps, NR_LRU_GEN_CAPS);
 		for ((type) = 0; (type) < ANON_AND_FILE; (type)++)	\
 			for ((zone) = 0; (zone) < MAX_NR_ZONES; (zone)++)
 
+#define get_memcg_gen(seq)	((seq) % MEMCG_NR_GENS)
+#define get_memcg_bin(bin)	((bin) % MEMCG_NR_BINS)
+
 static bool get_cap(int cap)
 {
 #ifdef CONFIG_LRU_GEN_ENABLED
@@ -2672,7 +2675,7 @@ static struct lruvec *get_lruvec(struct mem_cgroup *memcg, int nid)
 		struct lruvec *lruvec = &memcg->nodeinfo[nid]->lruvec;
 
 		/* for hotadd_new_pgdat() */
-		if (!lruvec->pgdat)
+		if (lruvec->pgdat != pgdat)
 			lruvec->pgdat = pgdat;
 
 		return lruvec;
@@ -2681,6 +2684,15 @@ static struct lruvec *get_lruvec(struct mem_cgroup *memcg, int nid)
 	VM_WARN_ON_ONCE(!mem_cgroup_disabled());
 
 	return pgdat ? &pgdat->lruvec : NULL;
+}
+
+static struct lruvec *get_root_lruvec(struct pglist_data *pgdat)
+{
+#ifdef CONFIG_MEMCG
+	if (!mem_cgroup_disabled())
+		return get_lruvec(root_mem_cgroup, pgdat->node_id);
+#endif
+	return &pgdat->lruvec;
 }
 
 static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
@@ -4065,86 +4077,111 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 	return false;
 }
 
-static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
-		       unsigned long min_ttl)
+/*
+ * mem_cgroup_protected() calculates effective protection using its parent's
+ * cached values. The memcg LRU is unordered, so refresh the ancestor path
+ * top-down first. Walk the path without recursion or a depth-sized stack.
+ */
+static enum mem_cgroup_protection lru_gen_protected(struct mem_cgroup *root,
+						  struct mem_cgroup *memcg)
 {
-	bool need_aging;
-	long nr_to_scan;
-	int swappiness = get_swappiness(lruvec, sc);
+#ifdef CONFIG_MEMCG
+	struct mem_cgroup *ancestor;
+	unsigned int depth = 0;
+
+	if (mem_cgroup_disabled())
+		return MEMCG_PROT_NONE;
+	if (!root)
+		root = root_mem_cgroup;
+
+	for (ancestor = memcg; ancestor && ancestor != root;
+	     ancestor = parent_mem_cgroup(ancestor))
+		depth++;
+
+	while (depth > 1) {
+		unsigned int i;
+
+		ancestor = memcg;
+		for (i = 1; i < depth; i++)
+			ancestor = parent_mem_cgroup(ancestor);
+		mem_cgroup_protected(root, ancestor);
+		depth--;
+	}
+#endif
+	return mem_cgroup_protected(root, memcg);
+}
+
+static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc)
+{
+	int gen, type, zone;
+	unsigned long total = 0;
+	bool can_swap = get_swappiness(lruvec, sc);
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	enum mem_cgroup_protection prot = mem_cgroup_protected(NULL, memcg);
 	DEFINE_MAX_SEQ(lruvec);
 	DEFINE_MIN_SEQ(lruvec);
 
-	VM_WARN_ON_ONCE(sc->memcg_low_reclaim);
+	for (type = !can_swap; type < ANON_AND_FILE; type++) {
+		unsigned long seq;
 
-	if (prot == MEMCG_PROT_MIN)
-		return false;
-
-	need_aging = should_run_aging(lruvec, max_seq, min_seq, sc, swappiness,
-				     &nr_to_scan);
-
-	if (min_ttl) {
-		int gen = lru_gen_from_seq(min_seq[LRU_GEN_FILE]);
-		unsigned long birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
-
-		if (time_is_after_jiffies(birth + min_ttl))
-			return false;
-
-		/* The size is likely too small to be helpful. */
-		if (!nr_to_scan && sc->priority != DEF_PRIORITY)
-			return false;
+		for (seq = min_seq[type]; seq <= max_seq; seq++) {
+			gen = lru_gen_from_seq(seq);
+			for (zone = 0; zone < MAX_NR_ZONES; zone++)
+				total += max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
+		}
 	}
 
-	if (need_aging)
-		try_to_inc_max_seq(lruvec, max_seq, swappiness, false);
-
-	return true;
+	return mem_cgroup_online(memcg) ? (total >> sc->priority) : total;
 }
 
 /* to protect the working set of the last N jiffies */
 static unsigned long lru_gen_min_ttl __read_mostly;
 
+static void set_initial_priority(struct pglist_data *pgdat, struct scan_control *sc)
+{
+	int priority;
+	unsigned long reclaimable;
+	struct lruvec *lruvec = get_root_lruvec(pgdat);
+
+	if (sc->priority != DEF_PRIORITY || sc->nr_to_reclaim < MIN_LRU_BATCH)
+		return;
+
+	/* (total >> priority) * (inactive / total) = nr_to_reclaim */
+	reclaimable = node_page_state(pgdat, NR_INACTIVE_FILE);
+	if (get_swappiness(lruvec, sc))
+		reclaimable += node_page_state(pgdat, NR_INACTIVE_ANON);
+
+	priority = fls_long(reclaimable) - 1 - fls_long(sc->nr_to_reclaim - 1);
+	/* Bound the initial pressure on shrinker objects too. */
+	sc->priority = clamp(priority, DEF_PRIORITY / 2, DEF_PRIORITY);
+}
+
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
-	bool success = false;
 	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
+	bool reclaimable = !min_ttl;
 
 	VM_WARN_ON_ONCE(!current_is_kswapd());
-	sc->last_reclaimed = sc->nr_reclaimed;
 
-	/*
-	 * To reduce the chance of going into the aging path, which can be costly,
-	 * optimistically skip it if the flag below was cleared in the eviction
-	 * path. This improves the overall performance when multiple memcgs are
-	 * available.
-	 */
-	if (!sc->memcgs_need_aging) {
-		sc->memcgs_need_aging = true;
-		return;
-	}
+	set_initial_priority(pgdat, sc);
 
-	set_mm_walk(pgdat);
-
+	/* Aging is performed by eviction; this pass checks TTL eligibility. */
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
 		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
+		enum mem_cgroup_protection prot = mem_cgroup_protected(NULL, memcg);
 
-		if (age_lruvec(lruvec, sc, min_ttl))
-			success = true;
+		if (!reclaimable && prot != MEMCG_PROT_MIN && lruvec_is_sizable(lruvec, sc)) {
+			int gen = lru_gen_from_seq(READ_ONCE(lruvec->lrugen.min_seq[LRU_GEN_FILE]));
+			unsigned long birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
 
+			reclaimable = !time_is_after_jiffies(birth + min_ttl);
+		}
 		cond_resched();
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
 
-	clear_mm_walk();
-
-	/*
-	 * The main goal is to OOM kill if every generation from all memcgs is
-	 * younger than min_ttl. Another possibility is all memcgs are either
-	 * below min or empty.
-	 */
-	if (success || !min_ttl || sc->order)
+	if (reclaimable || sc->order)
 		return;
 
 	if (mutex_trylock(&oom_lock)) {
@@ -4154,7 +4191,6 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 		};
 
 		out_of_memory(&oc);
-
 		mutex_unlock(&oom_lock);
 	}
 }
@@ -4680,101 +4716,72 @@ retry:
 }
 
 static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
-			   bool can_swap, bool *need_aging)
+			   bool can_swap)
 {
 	long nr_to_scan;
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MAX_SEQ(lruvec);
 	DEFINE_MIN_SEQ(lruvec);
 
-	*need_aging = should_run_aging(lruvec, max_seq, min_seq, sc, can_swap,
-					 &nr_to_scan);
-	if (!*need_aging)
+	if (lru_gen_protected(sc->target_mem_cgroup, memcg) == MEMCG_PROT_MIN)
+		return -1;
+
+	if (!should_run_aging(lruvec, max_seq, min_seq, sc, can_swap, &nr_to_scan))
 		return nr_to_scan;
 
-	/* skip the aging path at the default priority */
+	/* Skip the aging path at the default priority. */
 	if (sc->priority == DEF_PRIORITY)
-		goto done;
-
-	/* leave the work to lru_gen_age_node() */
-	if (current_is_kswapd())
-		return 0;
-
-	if (try_to_inc_max_seq(lruvec, max_seq, can_swap, false))
 		return nr_to_scan;
 
-done:
-	return min_seq[!can_swap] + MIN_NR_GENS <= max_seq ? nr_to_scan : 0;
+	/* Rotate after aging so another memcg gets a turn. */
+	return try_to_inc_max_seq(lruvec, max_seq, can_swap, false) ? -1 : 0;
 }
 
-static bool should_abort_scan(struct lruvec *lruvec, unsigned long seq,
-			      struct scan_control *sc, bool need_swapping)
+static unsigned long get_nr_to_reclaim(struct scan_control *sc)
+{
+	if (!global_reclaim(sc))
+		return ULONG_MAX;
+	return max(sc->nr_to_reclaim, compact_gap(sc->order));
+}
+
+static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc,
+			      bool need_swapping)
 {
 	int i;
-	DEFINE_MAX_SEQ(lruvec);
 
 	if (!current_is_kswapd()) {
-		/* Age each memcg once to ensure fairness. */
-		if (max_seq - seq > 1)
-			return true;
-
-		/* Over-swapping can increase allocation latency. */
 		if (sc->nr_reclaimed >= sc->nr_to_reclaim && need_swapping)
 			return true;
-
-		/* Give this thread a chance to exit and free its memory. */
-		if (fatal_signal_pending(current)) {
-			sc->nr_reclaimed += MIN_LRU_BATCH;
+		if (fatal_signal_pending(current))
 			return true;
-		}
-
 		if (!global_reclaim(sc))
 			return false;
-	} else if (sc->nr_reclaimed - sc->last_reclaimed < sc->nr_to_reclaim) {
+	} else if (sc->nr_reclaimed < get_nr_to_reclaim(sc)) {
 		return false;
 	}
 
-	/* Keep scanning at low priorities to ensure fairness. */
 	if (sc->priority > DEF_PRIORITY - 2)
 		return false;
 
-	/*
-	 * A minimum amount of work was done under global memory pressure. For
-	 * kswapd, it may be overshooting. For direct reclaim, the target isn't
-	 * met, and yet the allocation may still succeed, since kswapd may have
-	 * caught up. In either case, it's better to stop now and restart if
-	 * necessary.
-	 */
 	for (i = 0; i <= sc->reclaim_idx; i++) {
 		unsigned long wmark;
 		struct zone *zone = lruvec_pgdat(lruvec)->node_zones + i;
 
 		if (!managed_zone(zone))
 			continue;
-
-		wmark = current_is_kswapd() ? high_wmark_pages(zone) :
-						 low_wmark_pages(zone);
+		wmark = current_is_kswapd() ? high_wmark_pages(zone) : low_wmark_pages(zone);
 		if (wmark > zone_page_state(zone, NR_FREE_PAGES))
 			return false;
 	}
-
-	sc->nr_reclaimed += MIN_LRU_BATCH;
-
 	return true;
 }
 
-static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
-	struct blk_plug plug;
 	long nr_to_scan;
-	int swappiness;
-	bool need_aging = false;
+	long remaining;
 	bool need_swapping = false;
-	unsigned long reclaimed = sc->nr_reclaimed;
-	DEFINE_MAX_SEQ(lruvec);
-
-	blk_start_plug(&plug);
-
-	set_mm_walk(lruvec_pgdat(lruvec));
+	int swappiness;
 
 	if (sc->may_swap)
 		swappiness = get_swappiness(lruvec, sc);
@@ -4783,37 +4790,352 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	else
 		swappiness = 0;
 
-	/* clean file pages are more likely to exist under NOIO */
+	/* Clean file pages are more likely to exist under NOIO. */
 	if (swappiness && !(sc->gfp_mask & __GFP_IO))
 		swappiness = 1;
 
-	/* Pin this pass's target instead of recomputing the whole budget. */
-	nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
-	while (nr_to_scan > 0) {
-		int delta;
+	nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
+	if (nr_to_scan <= 0)
+		return nr_to_scan < 0;
 
-		delta = evict_pages(lruvec, sc, swappiness,
-				    min_t(long, nr_to_scan, MIN_LRU_BATCH),
-				    &need_swapping);
+	/* Pin this pass's budget even if aging or concurrent additions grow it. */
+	remaining = nr_to_scan;
+	while (remaining > 0) {
+		int delta = evict_pages(lruvec, sc, swappiness,
+				       min_t(long, remaining, MIN_LRU_BATCH),
+				       &need_swapping);
+
 		if (!delta)
-			goto done;
-
-		nr_to_scan -= delta;
-		if (nr_to_scan <= 0)
 			break;
-
-		if (should_abort_scan(lruvec, max_seq, sc, need_swapping))
+		remaining -= delta;
+		if (remaining <= 0 || sc->nr_reclaimed >= get_nr_to_reclaim(sc) ||
+		    should_abort_scan(lruvec, sc, need_swapping))
 			break;
 
 		cond_resched();
+		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
+		if (nr_to_scan <= 0)
+			break;
+	}
+	return nr_to_scan < 0;
+}
+
+static void account_reclaimed_slab(struct scan_control *sc)
+{
+	struct reclaim_state *reclaim_state = current->reclaim_state;
+
+	if (reclaim_state) {
+		sc->nr_reclaimed += reclaim_state->reclaimed_slab;
+		sc->nr_reclaimed_slab += reclaim_state->reclaimed_slab;
+		reclaim_state->reclaimed_slab = 0;
+	}
+}
+
+static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
+{
+	bool success;
+	unsigned long scanned = sc->nr_scanned;
+	unsigned long reclaimed = sc->nr_reclaimed;
+	int seg = lru_gen_memcg_seg(lruvec);
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+	enum mem_cgroup_protection prot = lru_gen_protected(NULL, memcg);
+
+	if (prot == MEMCG_PROT_MIN)
+		return MEMCG_LRU_YOUNG;
+	if (!lruvec_is_sizable(lruvec, sc))
+		return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
+	if (prot == MEMCG_PROT_LOW) {
+		if (seg != MEMCG_LRU_TAIL)
+			return MEMCG_LRU_TAIL;
+		memcg_memory_event(memcg, MEMCG_LOW);
 	}
 
-	if (sc->nr_reclaimed - reclaimed >= MIN_LRU_BATCH && !need_aging)
-		sc->memcgs_need_aging = false;
-done:
-	clear_mm_walk();
+	success = try_to_shrink_lruvec(lruvec, sc);
+	if (sc->may_shrinkslab && !mem_cgroup_disabled() &&
+	    !mem_cgroup_is_root(memcg))
+		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
 
+	vmpressure(sc->gfp_mask, memcg, false, sc->nr_scanned - scanned,
+		   sc->nr_reclaimed - reclaimed, sc->order);
+	account_reclaimed_slab(sc);
+	return success ? MEMCG_LRU_YOUNG : MEMCG_LRU_NOP;
+}
+
+#ifdef CONFIG_MEMCG
+
+static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
+{
+	int op;
+	int gen;
+	int bin;
+	int first_bin;
+	struct lruvec *lruvec = NULL;
+	struct lru_gen_struct *lrugen;
+	struct mem_cgroup *memcg;
+	struct hlist_nulls_node *pos;
+	unsigned long nr_to_reclaim = get_nr_to_reclaim(sc);
+
+	/* Keep this generation across restarts; never age the young one. */
+	gen = get_memcg_gen(READ_ONCE(pgdat->memcg_lru.seq));
+	bin = first_bin = prandom_u32() % MEMCG_NR_BINS;
+restart:
+	op = MEMCG_LRU_NOP;
+	lruvec = NULL;
+	memcg = NULL;
+	rcu_read_lock();
+
+	hlist_nulls_for_each_entry_rcu(lrugen, pos, &pgdat->memcg_lru.fifo[gen][bin], list) {
+		/* Obtain the next RCU cursor before moving the previous node. */
+		if (op) {
+			lru_gen_rotate_memcg(lruvec, op);
+			op = MEMCG_LRU_NOP;
+		}
+		mem_cgroup_put(memcg);
+		memcg = NULL;
+
+		if (gen != READ_ONCE(lrugen->gen))
+			continue;
+		lruvec = container_of(lrugen, struct lruvec, lrugen);
+		memcg = lruvec_memcg(lruvec);
+		if (!mem_cgroup_tryget(memcg)) {
+			/* Do not spin waiting for css_released work to run. */
+			lru_gen_release_memcg(memcg);
+			memcg = NULL;
+			continue;
+		}
+
+		rcu_read_unlock();
+		op = shrink_one(lruvec, sc);
+		cond_resched();
+		rcu_read_lock();
+		if (sc->nr_reclaimed >= nr_to_reclaim || fatal_signal_pending(current))
+			break;
+	}
+	rcu_read_unlock();
+
+	if (op)
+		lru_gen_rotate_memcg(lruvec, op);
+	/* Watermark checks still need the reference that pins this lruvec. */
+	if (sc->nr_reclaimed >= nr_to_reclaim || fatal_signal_pending(current) ||
+	    (memcg && should_abort_scan(lruvec, sc, false))) {
+		mem_cgroup_put(memcg);
+		return;
+	}
+	mem_cgroup_put(memcg);
+
+	/* Restart only this generation if an RCU cursor crossed lists. */
+	if (gen != get_nulls_value(pos))
+		goto restart;
+	bin = get_memcg_bin(bin + 1);
+	if (bin != first_bin)
+		goto restart;
+}
+
+static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+{
+	struct blk_plug plug;
+
+	VM_WARN_ON_ONCE(global_reclaim(sc));
+	lru_add_drain();
+	blk_start_plug(&plug);
+	set_mm_walk(lruvec_pgdat(lruvec));
+	if (try_to_shrink_lruvec(lruvec, sc))
+		lru_gen_rotate_memcg(lruvec, MEMCG_LRU_YOUNG);
+	clear_mm_walk();
 	blk_finish_plug(&plug);
+}
+
+void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
+{
+	int seg = MEMCG_LRU_NOP;
+	int old, new;
+	unsigned long flags;
+	int bin = prandom_u32() % MEMCG_NR_BINS;
+	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+
+	if (!pgdat || !smp_load_acquire(&pgdat->memcg_lru.fifo[0][0].first))
+		return;
+	spin_lock_irqsave(&pgdat->memcg_lru.lock, flags);
+	if (hlist_nulls_unhashed(&lruvec->lrugen.list))
+		goto unlock;
+
+	new = old = lruvec->lrugen.gen;
+	if (op == MEMCG_LRU_HEAD || op == MEMCG_LRU_TAIL)
+		seg = op;
+	else if (op == MEMCG_LRU_OLD)
+		new = get_memcg_gen(pgdat->memcg_lru.seq);
+	else if (op == MEMCG_LRU_YOUNG)
+		new = get_memcg_gen(pgdat->memcg_lru.seq + 1);
+	else {
+		VM_WARN_ON_ONCE(true);
+		goto unlock;
+	}
+
+	/* Readers reject moved entries before trying to pin them. */
+	WRITE_ONCE(lruvec->lrugen.seg, seg);
+	WRITE_ONCE(lruvec->lrugen.gen, new);
+	hlist_nulls_del_rcu(&lruvec->lrugen.list);
+	if (op == MEMCG_LRU_HEAD || op == MEMCG_LRU_OLD)
+		hlist_nulls_add_head_rcu(&lruvec->lrugen.list, &pgdat->memcg_lru.fifo[new][bin]);
+	else
+		hlist_nulls_add_tail_rcu(&lruvec->lrugen.list, &pgdat->memcg_lru.fifo[new][bin]);
+
+	pgdat->memcg_lru.nr_memcgs[old]--;
+	pgdat->memcg_lru.nr_memcgs[new]++;
+	if (!pgdat->memcg_lru.nr_memcgs[old] && old == get_memcg_gen(pgdat->memcg_lru.seq))
+		WRITE_ONCE(pgdat->memcg_lru.seq, pgdat->memcg_lru.seq + 1);
+unlock:
+	spin_unlock_irqrestore(&pgdat->memcg_lru.lock, flags);
+}
+
+static void lru_gen_online_memcg_node(struct mem_cgroup *memcg, struct pglist_data *pgdat)
+{
+	int gen;
+	int bin = prandom_u32() % MEMCG_NR_BINS;
+	unsigned long flags;
+	struct lruvec *lruvec = get_lruvec(memcg, pgdat->node_id);
+
+	spin_lock_irqsave(&pgdat->memcg_lru.lock, flags);
+	if (!hlist_nulls_unhashed(&lruvec->lrugen.list))
+		goto unlock;
+	gen = get_memcg_gen(pgdat->memcg_lru.seq);
+	WRITE_ONCE(lruvec->lrugen.gen, gen);
+	WRITE_ONCE(lruvec->lrugen.seg, MEMCG_LRU_NOP);
+	hlist_nulls_add_tail_rcu(&lruvec->lrugen.list, &pgdat->memcg_lru.fifo[gen][bin]);
+	pgdat->memcg_lru.nr_memcgs[gen]++;
+unlock:
+	spin_unlock_irqrestore(&pgdat->memcg_lru.lock, flags);
+}
+
+void lru_gen_online_memcg(struct mem_cgroup *memcg)
+{
+	int nid;
+
+	for_each_node(nid) {
+		struct pglist_data *pgdat = NODE_DATA(nid);
+
+		/* Possible nodes can lack pgdat until memory is hot-added. */
+		if (pgdat && smp_load_acquire(&pgdat->memcg_lru.fifo[0][0].first))
+			lru_gen_online_memcg_node(memcg, pgdat);
+	}
+}
+
+void lru_gen_offline_memcg(struct mem_cgroup *memcg)
+{
+	int nid;
+
+	for_each_node(nid) {
+		struct lruvec *lruvec = get_lruvec(memcg, nid);
+
+		lru_gen_rotate_memcg(lruvec, MEMCG_LRU_OLD);
+	}
+}
+
+void lru_gen_release_memcg(struct mem_cgroup *memcg)
+{
+	int nid;
+
+	for_each_node(nid) {
+		int gen;
+		unsigned long flags;
+		struct pglist_data *pgdat = NODE_DATA(nid);
+		struct lruvec *lruvec = get_lruvec(memcg, nid);
+
+		if (!pgdat || !smp_load_acquire(&pgdat->memcg_lru.fifo[0][0].first))
+			continue;
+		spin_lock_irqsave(&pgdat->memcg_lru.lock, flags);
+		if (hlist_nulls_unhashed(&lruvec->lrugen.list))
+			goto unlock;
+		gen = lruvec->lrugen.gen;
+		hlist_nulls_del_init_rcu(&lruvec->lrugen.list);
+		pgdat->memcg_lru.nr_memcgs[gen]--;
+		if (!pgdat->memcg_lru.nr_memcgs[gen] && gen == get_memcg_gen(pgdat->memcg_lru.seq))
+			WRITE_ONCE(pgdat->memcg_lru.seq, pgdat->memcg_lru.seq + 1);
+unlock:
+		spin_unlock_irqrestore(&pgdat->memcg_lru.lock, flags);
+	}
+}
+
+static void lru_gen_online_node(struct pglist_data *pgdat)
+{
+	struct mem_cgroup *memcg;
+	struct lruvec *root = get_lruvec(root_mem_cgroup, pgdat->node_id);
+
+	/* A newly hot-added pgdat was absent when existing memcgs came online. */
+	if (!hlist_nulls_unhashed(&root->lrugen.list))
+		return;
+	memcg = mem_cgroup_iter(NULL, NULL, NULL);
+	do {
+		lru_gen_online_memcg_node(memcg, pgdat);
+		cond_resched();
+	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
+}
+
+#else /* !CONFIG_MEMCG */
+
+static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
+{
+	BUILD_BUG();
+}
+
+static void lru_gen_online_node(struct pglist_data *pgdat)
+{
+	BUILD_BUG();
+}
+
+static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+{
+	BUILD_BUG();
+}
+
+#endif /* CONFIG_MEMCG */
+
+static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *sc)
+{
+	struct blk_plug plug;
+	unsigned long reclaimed = sc->nr_reclaimed;
+	unsigned long scanned = sc->nr_scanned;
+	unsigned long reclaimed_slab = sc->nr_reclaimed_slab;
+
+	VM_WARN_ON_ONCE(!global_reclaim(sc));
+	lru_add_drain();
+	blk_start_plug(&plug);
+	set_mm_walk(pgdat);
+	set_initial_priority(pgdat, sc);
+	memset(&sc->nr, 0, sizeof(sc->nr));
+
+	if (current_is_kswapd())
+		sc->nr_reclaimed = 0;
+
+	/* Global shrinkers may release driver pools before page eviction. */
+	if (sc->may_shrinkslab)
+		shrink_slab(sc->gfp_mask, pgdat->node_id,
+			    lruvec_memcg(get_root_lruvec(pgdat)), sc->priority);
+	account_reclaimed_slab(sc);
+	if (sc->nr_reclaimed < get_nr_to_reclaim(sc)) {
+		if (mem_cgroup_disabled()) {
+			shrink_one(&pgdat->lruvec, sc);
+		} else {
+			lru_gen_online_node(pgdat);
+			shrink_many(pgdat, sc);
+		}
+	}
+
+	vmpressure(sc->gfp_mask, NULL, true, sc->nr_scanned - scanned,
+		   sc->nr_reclaimed - (current_is_kswapd() ? 0 : reclaimed) -
+		   (sc->nr_reclaimed_slab - reclaimed_slab), sc->order);
+	if (current_is_kswapd())
+		sc->nr_reclaimed += reclaimed;
+	clear_mm_walk();
+	blk_finish_plug(&plug);
+
+	if (sc->nr_reclaimed > reclaimed)
+		pgdat->kswapd_failures = 0;
+#ifdef CONFIG_ANDROID_SIMPLE_LMK
+	if (!current_is_kswapd() && sc->priority <= DEF_PRIORITY - 2)
+		simple_lmk_reclaim_needed(sc->order, true, false);
+#endif
 }
 
 /******************************************************************************
@@ -5433,6 +5755,26 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
 }
 
 #ifdef CONFIG_MEMCG
+void lru_gen_init_pgdat(struct pglist_data *pgdat)
+{
+	int gen, bin;
+
+	/* A reused hotplug pgdat retains its memcg list membership. */
+	if (pgdat->memcg_lru.fifo[0][0].first)
+		return;
+	spin_lock_init(&pgdat->memcg_lru.lock);
+	for (gen = 0; gen < MEMCG_NR_GENS; gen++) {
+		for (bin = 0; bin < MEMCG_NR_BINS; bin++) {
+			if (!gen && !bin)
+				continue;
+			INIT_HLIST_NULLS_HEAD(&pgdat->memcg_lru.fifo[gen][bin], gen);
+		}
+	}
+	/* Publish readiness after every bin and the membership lock are ready. */
+	smp_store_release(&pgdat->memcg_lru.fifo[0][0].first,
+			  (struct hlist_nulls_node *)NULLS_MARKER(0));
+}
+
 void lru_gen_init_memcg(struct mem_cgroup *memcg)
 {
 	INIT_LIST_HEAD(&memcg->mm_list.fifo);
@@ -5478,6 +5820,10 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 }
 
+static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *sc)
+{
+}
+
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 }
@@ -5501,6 +5847,7 @@ static void shrink_node_memcg(struct pglist_data *pgdat, struct mem_cgroup *memc
 	bool proportional_reclaim;
 
 	if (lru_gen_enabled()) {
+		*lru_pages = 0;
 		lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
@@ -5702,6 +6049,12 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	struct reclaim_state *reclaim_state = current->reclaim_state;
 	unsigned long nr_reclaimed, nr_scanned;
 	bool reclaimable = false;
+
+	if (lru_gen_enabled() && global_reclaim(sc)) {
+		nr_reclaimed = sc->nr_reclaimed;
+		lru_gen_shrink_node(pgdat, sc);
+		return sc->nr_reclaimed > nr_reclaimed;
+	}
 
 	do {
 		struct mem_cgroup *root = sc->target_mem_cgroup;
@@ -6598,6 +6951,7 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		.gfp_mask = GFP_KERNEL,
 		.order = order,
 		.may_unmap = 1,
+		.may_shrinkslab = 1,
 	};
 
 	psi_memstall_enter(&pflags);
@@ -6685,6 +7039,7 @@ restart:
 		 */
 		sc.may_writepage = !laptop_mode && !nr_boost_reclaim;
 		sc.may_swap = !nr_boost_reclaim;
+		sc.may_shrinkslab = !nr_boost_reclaim;
 
 		/*
 		 * Do some background aging of the anon list, to give
@@ -6754,8 +7109,7 @@ restart:
 
 	if (!sc.nr_reclaimed) {
 		count_vm_event(LRU_KSWAPD_NO_PROGRESS);
-		if (!lru_gen_enabled())
-			pgdat->kswapd_failures++;
+		pgdat->kswapd_failures++;
 	}
 
 out:
@@ -7058,6 +7412,7 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
 		.may_unmap = 1,
 		.may_swap = 1,
 		.hibernation_mode = 1,
+		.may_shrinkslab = 1,
 	};
 	struct zonelist *zonelist = node_zonelist(numa_node_id(), sc.gfp_mask);
 	struct task_struct *p = current;
@@ -7243,6 +7598,7 @@ static int __node_reclaim(struct pglist_data *pgdat, gfp_t gfp_mask, unsigned in
 		.gfp_mask = current_gfp_context(gfp_mask),
 		.order = order,
 		.priority = NODE_RECLAIM_PRIORITY,
+		.may_shrinkslab = 1,
 		.may_writepage = !!(node_reclaim_mode & RECLAIM_WRITE),
 		.may_unmap = !!(node_reclaim_mode & RECLAIM_UNMAP),
 		.may_swap = 1,

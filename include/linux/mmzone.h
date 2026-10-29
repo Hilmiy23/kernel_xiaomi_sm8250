@@ -7,6 +7,7 @@
 
 #include <linux/spinlock.h>
 #include <linux/list.h>
+#include <linux/list_nulls.h>
 #include <linux/wait.h>
 #include <linux/bitops.h>
 #include <linux/cache.h>
@@ -308,6 +309,15 @@ struct page_vma_mapped_walk;
 #define LRU_REFS_MASK		((BIT(LRU_REFS_WIDTH) - 1) << LRU_REFS_PGOFF)
 #define LRU_REFS_FLAGS		(BIT(PG_referenced) | BIT(PG_workingset))
 
+/* see the comment on MEMCG_NR_GENS */
+enum {
+	MEMCG_LRU_NOP,
+	MEMCG_LRU_HEAD,
+	MEMCG_LRU_TAIL,
+	MEMCG_LRU_OLD,
+	MEMCG_LRU_YOUNG,
+};
+
 #ifdef CONFIG_LRU_GEN
 
 enum {
@@ -367,6 +377,13 @@ struct lru_gen_struct {
 	atomic_long_t refaulted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
 	/* whether the multi-gen LRU is enabled */
 	bool enabled;
+#ifdef CONFIG_MEMCG
+	/* memcg generation and segment, protected by memcg_lru.lock */
+	u8 gen;
+	u8 seg;
+	/* per-node memcg LRU membership for global reclaim */
+	struct hlist_nulls_node list;
+#endif
 };
 
 enum {
@@ -422,11 +439,60 @@ void lru_gen_refault(struct page *page, void *shadow);
 void lru_gen_look_around(struct page_vma_mapped_walk *pvmw);
 
 #ifdef CONFIG_MEMCG
+
+/*
+ * The per-node memcg LRU contains an old (seq) and a young (seq+1)
+ * generation, each sharded into bins. A third slot prevents a stale seq-1
+ * reader from wrapping around into the young generation.
+ *
+ * Online memcgs join the tail of an old bin; reclaim starts at the head of
+ * a random old bin. Emptying the old generation advances seq. HEAD and TAIL
+ * move a memcg within its current generation; OLD and YOUNG move it to the
+ * corresponding generation and reset its segment.
+ *
+ * Soft-limit excess moves a memcg to HEAD. The first reclaim attempt below
+ * low or the size threshold moves it to TAIL; the second size-threshold
+ * attempt moves it to YOUNG. Below-min protection and successful aging also
+ * move it to YOUNG. Offlining moves it to OLD to reclaim remaining pages.
+ *
+ * This LRU only schedules global reclaim. Memcg reclaim still walks the
+ * hierarchy, while successful aging rotates its memcgs to preserve fairness.
+ */
+#define MEMCG_NR_GENS	3
+#define MEMCG_NR_BINS	8
+
+struct lru_gen_memcg {
+	unsigned long seq;
+	unsigned long nr_memcgs[MEMCG_NR_GENS];
+	struct hlist_nulls_head fifo[MEMCG_NR_GENS][MEMCG_NR_BINS];
+	/* protects generation counts and list membership */
+	spinlock_t lock;
+};
+
+void lru_gen_init_pgdat(struct pglist_data *pgdat);
 void lru_gen_init_memcg(struct mem_cgroup *memcg);
 void lru_gen_exit_memcg(struct mem_cgroup *memcg);
-#endif
+void lru_gen_online_memcg(struct mem_cgroup *memcg);
+void lru_gen_offline_memcg(struct mem_cgroup *memcg);
+void lru_gen_release_memcg(struct mem_cgroup *memcg);
+void lru_gen_rotate_memcg(struct lruvec *lruvec, int op);
+
+#else /* !CONFIG_MEMCG */
+
+struct lru_gen_memcg {
+};
+
+static inline void lru_gen_init_pgdat(struct pglist_data *pgdat)
+{
+}
+
+#endif /* CONFIG_MEMCG */
 
 #else /* !CONFIG_LRU_GEN */
+
+static inline void lru_gen_init_pgdat(struct pglist_data *pgdat)
+{
+}
 
 static inline void lru_gen_init_lruvec(struct lruvec *lruvec)
 {
@@ -453,6 +519,23 @@ static inline void lru_gen_init_memcg(struct mem_cgroup *memcg)
 static inline void lru_gen_exit_memcg(struct mem_cgroup *memcg)
 {
 }
+
+static inline void lru_gen_online_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_offline_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_release_memcg(struct mem_cgroup *memcg)
+{
+}
+
+static inline void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
+{
+}
+
 #endif
 
 #endif /* CONFIG_LRU_GEN */
@@ -962,6 +1045,8 @@ typedef struct pglist_data {
 #ifdef CONFIG_LRU_GEN
 	/* kswap mm walk data */
 	struct lru_gen_mm_walk	mm_walk;
+	/* per-node memcg LRU for global reclaim */
+	struct lru_gen_memcg	memcg_lru;
 #endif
 
 	ZONE_PADDING(_pad2_)
