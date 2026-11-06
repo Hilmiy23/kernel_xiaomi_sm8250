@@ -521,6 +521,9 @@ void cal_utils_destroy_cal_types(int num_cal_types,
 	}
 
 	for (i = 0; i < num_cal_types; i++) {
+		if (cal_type[i] == NULL)
+			continue;
+
 		audio_cal_deregister(1, &cal_type[i]->info.reg);
 		destroy_cal_type_data(cal_type[i]);
 		cal_type[i] = NULL;
