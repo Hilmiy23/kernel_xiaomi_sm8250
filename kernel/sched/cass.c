@@ -98,7 +98,11 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		     const struct cass_cpu_cand *b, unsigned long p_util,
 		     int this_cpu, int prev_cpu, int prev_llc_id, bool sync)
 {
-#define cass_cmp(a, b) ({ res = (a) - (b); })
+#define cass_cmp(a, b) ({				\
+	typeof(a) _a = (a);			\
+	typeof(b) _b = (b);			\
+	res = (_a > _b) - (_a < _b);		\
+})
 #define cass_eq(a, b) ({ res = (a) == (b); })
 	long res;
 
