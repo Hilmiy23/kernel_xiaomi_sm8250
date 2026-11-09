@@ -598,6 +598,10 @@ static void lru_lazyfree_fn(struct page *page, struct lruvec *lruvec,
 {
 	if (PageAnon(page) && PageSwapBacked(page) &&
 	    !PageSwapCache(page) && !PageUnevictable(page)) {
+#ifdef CONFIG_LRU_GEN
+		if (page_lru_gen(page) >= 0)
+			page_clear_lru_refs(page);
+#endif
 		del_page_from_lru_list(page, lruvec);
 		ClearPageActive(page);
 		ClearPageReferenced(page);
