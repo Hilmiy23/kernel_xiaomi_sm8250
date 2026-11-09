@@ -29,6 +29,7 @@ struct cass_cpu_cand {
 	int cpu;
 	bool fits;
 	unsigned int exit_lat;
+	unsigned int nr_running;
 	unsigned long cap;
 	unsigned long cap_max;
 	unsigned long cap_no_therm;
@@ -135,6 +136,10 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (cass_cmp(b->util, a->util))
 		goto done;
 
+	/* PELT may not distinguish CPUs during a burst of wakeups. */
+	if (cass_cmp(b->nr_running, a->nr_running))
+		goto done;
+
 	/* Prefer the CPU that is idle (only relevant for uclamped tasks) */
 	if (cass_cmp(!!a->exit_lat, !!b->exit_lat))
 		goto done;
@@ -223,6 +228,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
+
+		/* RT and DL load is accounted for separately. */
+		curr->nr_running = READ_ONCE(rq->cfs.h_nr_runnable);
 
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
