@@ -27,6 +27,7 @@
 
 struct cass_cpu_cand {
 	int cpu;
+	bool fits;
 	unsigned int exit_lat;
 	unsigned long cap;
 	unsigned long cap_max;
@@ -101,7 +102,7 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
 /* Returns true if @a is a better CPU than @b */
 static __always_inline
 bool cass_cpu_better(const struct cass_cpu_cand *a,
-		     const struct cass_cpu_cand *b, unsigned long p_util,
+		     const struct cass_cpu_cand *b,
 		     int this_cpu, int prev_cpu, int prev_llc_id, bool sync)
 {
 #define cass_cmp(a, b) ({				\
@@ -123,8 +124,7 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		goto done;
 
 	/* Prefer the CPU that fits the task */
-	if (cass_cmp(fits_capacity(p_util, a->cap_max),
-		     fits_capacity(p_util, b->cap_max)))
+	if (cass_cmp(a->fits, b->fits))
 		goto done;
 
 	/* Prefer the CPU that isn't the single fastest one in the system */
@@ -180,7 +180,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	struct cass_cpu_cand cands[2], *best = NULL;
 	int this_cpu = raw_smp_processor_id();
 	int p_cpu = task_cpu(p);
-	unsigned long p_util, p_util_avg, p_util_est, uc_min;
+	unsigned long p_util, p_util_avg, p_util_est, uc_min, uc_max;
 	bool has_idle = false;
 	int cidx = 0, cpu, prev_llc_id;
 
@@ -192,6 +192,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	p_util_avg = rt ? 0 : task_util(p);
 	p_util_est = rt ? 0 : _task_util_est(p);
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
+	uc_max = uclamp_eff_value(p, UCLAMP_MAX);
+	uc_min = min(uc_min, uc_max);
 
 	/*
 	 * When the LLC spans all CPUs (e.g. DynamIQ), every candidate shares
@@ -229,6 +231,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		curr->cap_max = max(capacity_limit_of(cpu, thermal_load_avg(rq)),
 				    1UL);
 
+		/* Use the same task fitness rules as the idle load balancer. */
+		curr->fits = util_fits_cpu(p_util, uc_min, uc_max, cpu) > 0;
+
 		/* Prefer the CPU that more closely meets the uclamp minimum */
 		if (best && curr->cap_max < uc_min &&
 		    curr->cap_max < best->cap_max)
@@ -249,7 +254,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			 * found so far is the prime CPU. Otherwise, prefer idle
 			 * candidates.
 			 */
-			if (!has_idle &&
+			if (!has_idle && curr->fits &&
 			    uc_min <= arch_scale_min_freq_capacity(cpu) &&
 			    !cass_prime_cpu(curr)) {
 				/* Discard any previous non-idle candidate */
@@ -272,6 +277,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			/* Zero exit latency indicates this CPU isn't idle */
 			curr->exit_lat = 0;
 		}
+
+		/* Keep an unfit idle CPU from replacing a fitting one. */
+		if (has_idle && !curr->fits)
+			continue;
 
 		/* Get this CPU's capacity and utilization */
 		cass_cpu_util(curr, this_cpu, sync, p_cpu, p_util_avg,
@@ -312,7 +321,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 * cidx still needs to be changed to the other candidate slot.
 		 */
 		if (!best || best == curr ||
-		    cass_cpu_better(curr, best, p_util, this_cpu, prev_cpu,
+		    cass_cpu_better(curr, best, this_cpu, prev_cpu,
 				    prev_llc_id, sync)) {
 			best = curr;
 			cidx ^= 1;
