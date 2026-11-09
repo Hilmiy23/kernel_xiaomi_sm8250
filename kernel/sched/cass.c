@@ -168,7 +168,8 @@ done:
 	return res > 0;
 }
 
-static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt)
+static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
+			 bool rt, const struct cpumask *cpus)
 {
 	struct cass_cpu_cand cands[2], *best = NULL;
 	int this_cpu = raw_smp_processor_id();
@@ -206,7 +207,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	 * non-preemptible contexts are implicitly RCU-safe.
 
 	 */
-	for_each_cpu_and(cpu, &p->cpus_allowed, cpu_active_mask) {
+	for_each_cpu_and(cpu, cpus, cpu_active_mask) {
 		/* Use the free candidate slot for @curr */
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
@@ -322,7 +323,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 }
 
 static int cass_select_task_rq(struct task_struct *p, int prev_cpu,
-			       int wake_flags, bool rt)
+			       int wake_flags, bool rt,
+			       const struct cpumask *cpus)
 {
 	bool sync;
 
@@ -335,7 +337,7 @@ static int cass_select_task_rq(struct task_struct *p, int prev_cpu,
 	 * first valid CPU since it's possible for certain types of tasks to run
 	 * on inactive CPUs.
 	 */
-	if (unlikely(!cpumask_intersects(&p->cpus_allowed, cpu_active_mask)))
+	if (unlikely(!cpumask_intersects(cpus, cpu_active_mask)))
 		return cpumask_first(&p->cpus_allowed);
 
 	/* cass_best_cpu() needs the CFS task's utilization, so sync it up */
@@ -343,16 +345,18 @@ static int cass_select_task_rq(struct task_struct *p, int prev_cpu,
 		sync_entity_load_avg(&p->se);
 
 	sync = (wake_flags & WF_SYNC) && !(current->flags & PF_EXITING);
-	return cass_best_cpu(p, prev_cpu, sync, rt);
+	return cass_best_cpu(p, prev_cpu, sync, rt, cpus);
 }
 
 static int cass_select_task_rq_fair(struct task_struct *p, int prev_cpu,
 				    int wake_flags)
 {
-	return cass_select_task_rq(p, prev_cpu, wake_flags, false);
+	return cass_select_task_rq(p, prev_cpu, wake_flags, false,
+				   &p->cpus_allowed);
 }
 
-int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags)
+int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags,
+			   const struct cpumask *cpus)
 {
-	return cass_select_task_rq(p, prev_cpu, wake_flags, true);
+	return cass_select_task_rq(p, prev_cpu, wake_flags, true, cpus);
 }

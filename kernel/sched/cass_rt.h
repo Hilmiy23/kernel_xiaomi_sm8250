@@ -4,12 +4,39 @@
  */
 
 #ifdef CONFIG_SCHED_CASS
-int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags);
+int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags,
+			   const struct cpumask *cpus);
 
-/* Use CASS. A dummy wrapper ensures the replaced function is still "used". */
-static inline void *select_task_rq_rt_dummy(void)
+static int
+cass_select_task_rq_rt_filtered(struct task_struct *p, int cpu, int wake_flags)
 {
-	return (void *)select_task_rq_rt;
+	struct cpumask *lowest_mask = this_cpu_cpumask_var_ptr(local_cpu_mask);
+	int this_cpu = raw_smp_processor_id();
+	bool sync = !!(wake_flags & WF_SYNC);
+	int target;
+
+	if (!(wake_flags & (WF_TTWU | WF_FORK)) ||
+	    p->nr_cpus_allowed == 1 || unlikely(!lowest_mask))
+		return select_task_rq_rt(p, cpu, wake_flags);
+
+	rcu_read_lock();
+	/* Keep RT priority and softirq admission ahead of load balancing. */
+	if (!cpupri_find_fitness(&task_rq(p)->rd->cpupri, p, lowest_mask,
+				 rt_task_fits_capacity)) {
+		rcu_read_unlock();
+		return select_task_rq_rt(p, cpu, wake_flags);
+	}
+
+	if (should_honor_rt_sync(cpu_rq(this_cpu), p, sync) &&
+	    cpumask_test_cpu(this_cpu, lowest_mask))
+		target = this_cpu;
+	else
+		target = cass_select_task_rq_rt(p, cpu, wake_flags,
+						lowest_mask);
+	rcu_read_unlock();
+
+	return target;
 }
-#define select_task_rq_rt cass_select_task_rq_rt
+
+#define select_task_rq_rt cass_select_task_rq_rt_filtered
 #endif /* CONFIG_SCHED_CASS */
