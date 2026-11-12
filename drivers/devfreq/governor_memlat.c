@@ -268,7 +268,7 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	struct memlat_node *node = df->data;
 	struct memlat_hwmon *hw = node->hw;
 	unsigned long max_freq = 0;
-	unsigned int ratio;
+	unsigned long ratio;
 
 	/*
 	 * node->resume_freq is set to 0 at the end of resume (after the update)
@@ -299,7 +299,8 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 					hw->core_stats[i].mem_count,
 					hw->core_stats[i].freq,
 					hw->core_stats[i].stall_pct,
-					hw->core_stats[i].wb_pct, ratio);
+					hw->core_stats[i].wb_pct,
+					min_t(unsigned long, ratio, UINT_MAX));
 
 		if (((ratio <= node->ratio_ceil
 		      && hw->core_stats[i].stall_pct >= node->stall_floor) ||
