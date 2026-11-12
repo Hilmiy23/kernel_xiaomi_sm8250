@@ -170,12 +170,19 @@ struct memlat_mon_spec {
 	enum mon_type type;
 };
 
+/* Arrays contain one entry per CPU in the mask, including sparse masks. */
+static inline unsigned int memlat_cpu_index(const cpumask_t *cpus,
+					    unsigned int cpu)
+{
+	return bitmap_weight(cpumask_bits(cpus), cpu);
+}
+
 #define to_cpu_data(cpu_grp, cpu) \
-	(&cpu_grp->cpus_data[cpu - cpumask_first(&cpu_grp->cpus)])
+	(&cpu_grp->cpus_data[memlat_cpu_index(&cpu_grp->cpus, cpu)])
 #define to_common_evs(cpu_grp, cpu) \
-	(cpu_grp->cpus_data[cpu - cpumask_first(&cpu_grp->cpus)].common_evs)
+	(to_cpu_data(cpu_grp, cpu)->common_evs)
 #define to_devstats(mon, cpu) \
-	(&mon->hw.core_stats[cpu - cpumask_first(&mon->cpus)])
+	(&mon->hw.core_stats[memlat_cpu_index(&mon->cpus, cpu)])
 #define to_mon(hwmon) container_of(hwmon, struct memlat_mon, hw)
 
 static int memlat_hp_state;
@@ -230,7 +237,7 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 
 		for_each_cpu(cpu, &mon->cpus) {
 			unsigned int mon_idx =
-				cpu - cpumask_first(&mon->cpus);
+				memlat_cpu_index(&mon->cpus, cpu);
 			read_event(&mon->miss_ev[mon_idx]);
 
 			if (mon->wb_ev_id && mon->access_ev_id) {
@@ -251,7 +258,7 @@ static unsigned long get_cnt(struct memlat_hwmon *hw)
 		struct cpu_data *cpu_data = to_cpu_data(cpu_grp, cpu);
 		struct event_data *common_evs = cpu_data->common_evs;
 		unsigned int mon_idx =
-			cpu - cpumask_first(&mon->cpus);
+			memlat_cpu_index(&mon->cpus, cpu);
 		struct dev_stats *devstats = to_devstats(mon, cpu);
 
 		devstats->freq = cpu_data->freq;
@@ -359,7 +366,7 @@ static void free_mon_evs(struct memlat_mon *mon)
 	unsigned int cpu;
 
 	for_each_cpu(cpu, &mon->cpus) {
-		unsigned int idx = cpu - cpumask_first(&mon->cpus);
+		unsigned int idx = memlat_cpu_index(&mon->cpus, cpu);
 
 		if (mon->miss_ev)
 			delete_event(&mon->miss_ev[idx]);
@@ -515,7 +522,7 @@ static int start_hwmon(struct memlat_hwmon *hw)
 
 	if (mon->miss_ev) {
 		for_each_cpu(cpu, &mon->cpus) {
-			unsigned int idx = cpu - cpumask_first(&mon->cpus);
+			unsigned int idx = memlat_cpu_index(&mon->cpus, cpu);
 
 			ret = set_event(&mon->miss_ev[idx], cpu,
 					mon->miss_ev_id, attr);
