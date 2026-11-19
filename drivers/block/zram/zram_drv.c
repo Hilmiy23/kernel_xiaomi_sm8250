@@ -1634,9 +1634,9 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 
 	zstrm = zcomp_stream_get(zram->comps[prio]);
 	src = zs_obj_read_begin(zram->mem_pool, handle, zstrm->local_copy);
-	dst = kmap_atomic(page);
+	dst = kmap(page);
 	ret = zcomp_decompress(zram->comps[prio], zstrm, src, size, dst);
-	kunmap_atomic(dst);
+	kunmap(page);
 	zs_obj_read_end(zram->mem_pool, handle, src);
 	zcomp_stream_put(zstrm);
 
@@ -1788,10 +1788,10 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 		return write_same_filled_page(zram, element, index);
 
 	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
-	mem = kmap_atomic(page);
+	mem = kmap(page);
 	ret = zcomp_compress(zram->comps[ZRAM_PRIMARY_COMP], zstrm,
 			     mem, &comp_len);
-	kunmap_atomic(mem);
+	kunmap(page);
 
 	if (unlikely(ret)) {
 		zcomp_stream_put(zstrm);
@@ -1970,10 +1970,10 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 			continue;
 
 		zstrm = zcomp_stream_get(zram->comps[prio]);
-		src = kmap_atomic(page);
+		src = kmap(page);
 		ret = zcomp_compress(zram->comps[prio], zstrm,
 				     src, &comp_len_new);
-		kunmap_atomic(src);
+		kunmap(page);
 
 		if (ret) {
 			zcomp_stream_put(zstrm);

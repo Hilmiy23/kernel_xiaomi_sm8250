@@ -1163,7 +1163,12 @@ void *zs_obj_read_begin(struct zs_pool *pool, unsigned long handle,
 
 	if (off + class->size <= PAGE_SIZE) {
 		/* this object is contained entirely within a page */
+#ifdef CONFIG_HIGHMEM
 		addr = kmap_atomic(page);
+#else
+		/* Keep the permanent lowmem mapping preemptible for readers. */
+		addr = page_address(page);
+#endif
 		addr += off;
 	} else {
 		size_t sizes[2];
@@ -1192,13 +1197,17 @@ void zs_obj_read_end(struct zs_pool *pool, unsigned long handle,
 {
 	struct zspage *zspage;
 	struct page *page;
-	unsigned long obj, off;
+	unsigned long obj;
 	unsigned int obj_idx;
+#ifdef CONFIG_HIGHMEM
+	unsigned long off;
 	struct size_class *class;
+#endif
 
 	obj = handle_to_obj(handle);
 	obj_to_location(obj, &page, &obj_idx);
 	zspage = get_zspage(page);
+#ifdef CONFIG_HIGHMEM
 	class = zspage_class(pool, zspage);
 	off = offset_in_page(class->size * obj_idx);
 
@@ -1208,6 +1217,7 @@ void zs_obj_read_end(struct zs_pool *pool, unsigned long handle,
 		handle_mem -= off;
 		kunmap_atomic(handle_mem);
 	}
+#endif
 
 	zspage_read_unlock(zspage);
 }
