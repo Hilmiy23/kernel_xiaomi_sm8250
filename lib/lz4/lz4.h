@@ -257,13 +257,21 @@ LZ4LIB_API ssize_t LZ4_arm64_decompress_safe_partial(const void *source,
 */
 LZ4LIB_API int LZ4_compressBound(int inputSize);
 
+/*! LZ4_ACCELERATION_DEFAULT, LZ4_ACCELERATION_MAX :
+ *  "acceleration" values <= 0 are replaced by LZ4_ACCELERATION_DEFAULT.
+ *  Values > LZ4_ACCELERATION_MAX are replaced by LZ4_ACCELERATION_MAX :
+ *  higher values make no difference (fix #876).
+ */
+#define LZ4_ACCELERATION_DEFAULT 1
+#define LZ4_ACCELERATION_MAX 65537
+
 /*! LZ4_compress_fast() :
     Same as LZ4_compress_default(), but allows selection of "acceleration" factor.
     The larger the acceleration value, the faster the algorithm, but also the lesser the compression.
     It's a trade-off. It can be fine tuned, with each successive value providing roughly +~3% to speed.
     An acceleration value of "1" is the same as regular LZ4_compress_default()
-    Values <= 0 will be replaced by LZ4_ACCELERATION_DEFAULT (currently == 1, see LZ4_STATIC_LINKING_ONLY section).
-    Values > LZ4_ACCELERATION_MAX will be replaced by LZ4_ACCELERATION_MAX (currently == 65537, see LZ4_STATIC_LINKING_ONLY section).
+    Values <= 0 will be replaced by LZ4_ACCELERATION_DEFAULT (currently == 1, see above).
+    Values > LZ4_ACCELERATION_MAX will be replaced by LZ4_ACCELERATION_MAX (currently == 65537, see above).
 */
 LZ4LIB_API int LZ4_compress_fast(const char *src, char *dst, int srcSize,
 				 int dstCapacity, int acceleration,
@@ -290,6 +298,7 @@ LZ4LIB_API int LZ4_compress_fast_extState(void *state, const char *src,
  * *srcSizePtr : in+out parameter. Initially contains size of input.
  *               Will be modified to indicate how many bytes where read from 'src' to fill 'dst'.
  *               New value is necessarily <= input value.
+ * wrkmem must provide LZ4_MEM_COMPRESS bytes of caller-owned workspace.
  * @return : Nb bytes written into 'dst' (necessarily <= dstCapacity)
  *           or 0 if compression fails.
  *
@@ -307,7 +316,8 @@ LZ4LIB_API int LZ4_compress_fast_extState(void *state, const char *src,
  *        See https://github.com/lz4/lz4/issues/859 for details
  */
 LZ4LIB_API int LZ4_compress_destSize(const char *src, char *dst,
-				     int *srcSizePtr, int targetDstSize);
+				     int *srcSizePtr, int targetDstSize,
+				     void *wrkmem);
 
 /*! LZ4_decompress_safe_partial() :
  *  Decompress an LZ4 compressed block, of size 'srcSize' at position 'src',
@@ -641,13 +651,6 @@ LZ4LIB_API int LZ4_decompress_safe_partial_usingDict(
 #define LZ4LIB_STATIC_API
 #endif
 
-/*! LZ4_ACCELERATION_DEFAULT, LZ4_ACCELERATION_MAX :
- *  "acceleration" values <= 0 are replaced by LZ4_ACCELERATION_DEFAULT.
- *  Values > LZ4_ACCELERATION_MAX are replaced by LZ4_ACCELERATION_MAX :
- *  higher values make no difference (fix #876).
- */
-#define LZ4_ACCELERATION_DEFAULT 1
-#define LZ4_ACCELERATION_MAX 65537
 
 /*! LZ4_compress_fast_extState_fastReset() :
  *  A variant of LZ4_compress_fast_extState().

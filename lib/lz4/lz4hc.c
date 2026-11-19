@@ -1975,8 +1975,10 @@ int LZ4_compress_HC_extStateHC(void *state, const char *src, char *dst,
 int LZ4_compress_HC(const char *src, char *dst, int srcSize, int dstCapacity,
 		    int compressionLevel, void *wrkmem)
 {
-	return LZ4_compress_HC_extStateHC(wrkmem, src, dst, srcSize,
-					  dstCapacity, compressionLevel);
+	if (!LZ4_initStreamHC(wrkmem, LZ4_STREAMHC_EXTSIZE))
+		return 0;
+	return LZ4_compress_HC_extStateHC_fastReset(
+		wrkmem, src, dst, srcSize, dstCapacity, compressionLevel);
 }
 EXPORT_SYMBOL(LZ4_compress_HC);
 
@@ -2656,6 +2658,10 @@ static int LZ4HC_compress_optimal(LZ4HC_CCtx_internal *ctx,
 			nbSearchesSeq, targetLength, limit, dict, favorDecSpeed,
 			opt);
 	}
+#ifdef __KERNEL__
+	/* Optimal parsing requires the caller-owned extended workspace. */
+	return 0;
+#else
 	{ /* plain state */
 #if defined(LZ4HC_HEAPMODE) && LZ4HC_HEAPMODE == 1
 		LZ4HC_optimal_t *const opt = (LZ4HC_optimal_t *)ALLOC(
@@ -2680,6 +2686,7 @@ static int LZ4HC_compress_optimal(LZ4HC_CCtx_internal *ctx,
 			opt);
 #endif
 	}
+#endif
 }
 
 /***************************************************

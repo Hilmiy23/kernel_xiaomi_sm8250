@@ -32,7 +32,7 @@ static void lz4hc_destroy(struct zcomp_ctx *ctx)
 		return;
 
 	kfree(zctx->dstrm);
-	kfree(zctx->cstrm);
+	vfree(zctx->cstrm);
 	vfree(zctx->mem);
 	kfree(zctx);
 }
@@ -55,9 +55,10 @@ static int lz4hc_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 		if (!zctx->dstrm)
 			goto error;
 
-		zctx->cstrm = kzalloc(sizeof(*zctx->cstrm), GFP_KERNEL);
+		zctx->cstrm = vzalloc(LZ4HC_MEM_COMPRESS);
 		if (!zctx->cstrm)
 			goto error;
+		LZ4_initStreamHC(zctx->cstrm, LZ4HC_MEM_COMPRESS);
 	}
 
 	return 0;
@@ -79,7 +80,7 @@ static int lz4hc_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 				      zctx->mem);
 	} else {
 		/* Cstrm needs to be reset */
-		LZ4_resetStreamHC(zctx->cstrm, params->level);
+		LZ4_resetStreamHC_fast(zctx->cstrm, params->level);
 		ret = LZ4_loadDictHC(zctx->cstrm, params->dict,
 				     params->dict_sz);
 		if (ret != params->dict_sz)

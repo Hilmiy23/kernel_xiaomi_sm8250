@@ -260,6 +260,9 @@ struct LZ4HC_CCtx_internal {
 
 #define LZ4_STREAMHC_MINSIZE                                                   \
 	262200 /* static size, for inter-version compatibility */
+/* Caller storage for the optimal parser used at levels 10 through 12. */
+#define LZ4_STREAMHC_EXTSIZE (LZ4_STREAMHC_MINSIZE + 65584)
+
 union LZ4_streamHC_u {
 	char minStateSize[LZ4_STREAMHC_MINSIZE];
 	LZ4HC_CCtx_internal internal_donotuse;
@@ -372,10 +375,11 @@ LZ4LIB_STATIC_API void LZ4_resetStreamHC_fast(LZ4_streamHC_t *LZ4_streamHCPtr,
  *  (or on stack, when lz4hc.c is compiled with LZ4HC_HEAPMODE=0).
  *  A state initialized by LZ4_initStreamHC() on a buffer of LZ4_STREAMHC_EXTSIZE bytes includes this buffer :
  *  its compressions allocate nothing. States created by LZ4_createStreamHC() include it.
+ *  The kernel port requires this workspace at levels >= LZ4HC_CLEVEL_OPT_MIN;
+ *  compression with a plain state returns 0 instead of using the kernel stack.
  *  It is preserved by LZ4_resetStreamHC_fast() and LZ4_loadDictHC(), but not by LZ4_compress_HC_extStateHC(),
  *  which initializes @state as a state of LZ4_sizeofStateHC() bytes : use LZ4_compress_HC_extStateHC_fastReset() instead.
  */
-#define LZ4_STREAMHC_EXTSIZE (LZ4_STREAMHC_MINSIZE + 65584)
 
 /*! LZ4_compress_HC_extStateHC_fastReset() :
  *  A variant of LZ4_compress_HC_extStateHC().
