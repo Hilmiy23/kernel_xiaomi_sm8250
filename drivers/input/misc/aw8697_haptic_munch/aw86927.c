@@ -4339,8 +4339,6 @@ irqreturn_t aw86927_irq(int irq, void *data)
 
 	aw86927_i2c_read(aw86927, AW86927_REG_SYSINT, &reg_val);
 	aw_dbg("%s: reg SYSINT=0x%x\n", __func__, reg_val);
-	aw86927_i2c_read(aw86927, AW86927_REG_SYSST, &reg_val);
-	aw_dbg("%s: reg SYSST=0x%x\n", __func__, reg_val);
 	atomic_set(&aw86927->is_in_rtp_loop, 0);
 	wake_up_interruptible(&aw86927->wait_q);
 	aw_info("%s exit\n", __func__);

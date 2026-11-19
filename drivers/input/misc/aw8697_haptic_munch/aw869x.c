@@ -2500,16 +2500,12 @@ irqreturn_t aw869x_irq(int irq, void *data)
 {
 	struct aw869x *aw869x = data;
 	unsigned char reg_val = 0;
-	unsigned char dbg_val = 0;
 	unsigned int buf_len = 0;
 	unsigned int period_size =  aw869x->ram.base_addr >> 2;
 
 
 	atomic_set(&aw869x->is_in_rtp_loop, 1);
 	aw869x_i2c_read(aw869x, AW869X_REG_SYSINT, &reg_val);
-	/* aw_info("%s: reg SYSINT=0x%x\n", __func__, reg_val); */
-	aw869x_i2c_read(aw869x, AW869X_REG_DBGSTAT, &dbg_val);
-	/* aw_info("%s: reg DBGSTAT=0x%x\n", __func__, dbg_val); */
 
 	if (reg_val & AW869X_BIT_SYSINT_OVI)
 		aw_err("%s chip ov int error\n", __func__);
@@ -2600,8 +2596,6 @@ irqreturn_t aw869x_irq(int irq, void *data)
 
 	aw869x_i2c_read(aw869x, AW869X_REG_SYSINT, &reg_val);
 	aw_dbg("%s: reg SYSINT=0x%x\n", __func__, reg_val);
-	aw869x_i2c_read(aw869x, AW869X_REG_SYSST, &reg_val);
-	aw_dbg("%s: reg SYSST=0x%x\n", __func__, reg_val);
 	atomic_set(&aw869x->is_in_rtp_loop, 0);
 	wake_up_interruptible(&aw869x->wait_q);
 	aw_dbg("%s exit\n", __func__);
