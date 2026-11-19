@@ -16,10 +16,10 @@
 			pr_err("[haptic_hv]" format, ##__VA_ARGS__)
 
 #define aw_info(format, ...) \
-			pr_info("[haptic_hv]" format, ##__VA_ARGS__)
+	do { if (0) pr_info("[haptic_hv]" format, ##__VA_ARGS__); } while (0)
 
 #define aw_dbg(format, ...) \
-			pr_debug("[haptic_hv]" format, ##__VA_ARGS__)
+	do { if (0) pr_debug("[haptic_hv]" format, ##__VA_ARGS__); } while (0)
 
 /*********************************************************
 *
@@ -65,7 +65,6 @@
 *
 ********************************************************/
 #define INPUT_DEV
-#define DEBUG
 /* #define TEST_RTP */
 #define AW_RAM_UPDATE_DELAY
 #define ENABLE_PIN_CONTROL

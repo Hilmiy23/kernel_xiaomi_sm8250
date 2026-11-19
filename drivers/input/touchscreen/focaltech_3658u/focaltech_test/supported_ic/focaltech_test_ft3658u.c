@@ -79,11 +79,6 @@ static int short_test_ch_to_all(
 		print_buffer(adc, ch_num + 1, ch_num + 1);
 		print_buffer(short_res, ch_num, ch_num);
 		ab_ch[0] = ab_ch_num;
-		printk("[FTS_TS]ab_ch:");
-		for (i = 0; i < ab_ch_num + 1; i++) {
-			printk("%2d ", ab_ch[i]);
-		}
-		printk("\n");
 		*result = false;
 	} else {
 		*result = true;
