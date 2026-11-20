@@ -10764,7 +10764,7 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 				      struct sg_lb_stats *sgs,
 				      int *sg_status)
 {
-	int i, nr_running, local_group;
+	int i, local_group;
 	bool balancing_at_rd = !env->sd->parent;
 
 	memset(sgs, 0, sizeof(*sgs));
@@ -10774,13 +10774,18 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 	for_each_cpu_and(i, sched_group_span(group), env->cpus) {
 		struct rq *rq = cpu_rq(i);
 		unsigned long load = cpu_load(rq);
+		unsigned int nr_running = READ_ONCE(rq->nr_running);
+		unsigned int h_nr_runnable = READ_ONCE(rq->cfs.h_nr_runnable);
+		unsigned int nr_delayed = READ_ONCE(rq->cfs.h_nr_queued);
 
                 sgs->group_load += load;
 		sgs->group_util += cpu_util(i);
 		sgs->group_runnable += cpu_runnable(rq);
-		sgs->sum_h_nr_running += rq->cfs.h_nr_runnable;
+		sgs->sum_h_nr_running += h_nr_runnable;
 
-		nr_running = rq->nr_running;
+		/* The remote runqueue counts can change between reads. */
+		lsub_positive(&nr_delayed, h_nr_runnable);
+		lsub_positive(&nr_running, nr_delayed);
 		sgs->sum_nr_running += nr_running;
 
 		if (cpu_overutilized(i)) {
