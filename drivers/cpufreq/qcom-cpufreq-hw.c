@@ -297,11 +297,9 @@ u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 }
 EXPORT_SYMBOL_GPL(qcom_cpufreq_get_cpu_cycle_counter);
 
-static int
-qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
-			     unsigned int index)
+static void qcom_cpufreq_hw_set_index(struct cpufreq_qcom *c,
+				    unsigned int index)
 {
-	struct cpufreq_qcom *c = policy->driver_data;
 	unsigned long flags;
 
 	if (c->skip_data.skip && index == c->skip_data.high_temp_index) {
@@ -312,8 +310,13 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 	} else {
 		writel_relaxed(index, c->reg_bases[REG_PERF_STATE]);
 	}
+}
 
-
+static int
+qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
+			     unsigned int index)
+{
+	qcom_cpufreq_hw_set_index(policy->driver_data, index);
 	return 0;
 }
 
@@ -464,7 +467,7 @@ static int cpuhp_qcom_online(unsigned int cpu)
 	struct cpufreq_qcom *c = b->c;
 
 	/* Set the max frequency by default before the governor takes over */
-	writel_relaxed(b->max_index, c->reg_bases[REG_PERF_STATE]);
+	qcom_cpufreq_hw_set_index(c, b->max_index);
 	return 0;
 }
 
@@ -492,7 +495,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	u32 data, src, lval, i, core_count, prev_cc, prev_freq, cur_freq, volt;
 	u32 vc;
 	unsigned long cpu;
-	int ret, of_len, max_index;
+	int ret, of_len = 0, max_index = -1;
 	u32 *of_table = NULL;
 	char tbl_name[] = "qcom,cpufreq-table-##";
 	bool invalidate_freq;
@@ -559,10 +562,12 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 					c->skip_data.cc = core_count;
 					c->skip_data.final_index = i + 1;
 					c->skip_data.low_temp_index = i + 1;
-					c->skip_data.prev_freq =
-							c->table[i-1].frequency;
-					c->skip_data.prev_index = i - 1;
-					c->skip_data.prev_cc = prev_cc;
+					if (i) {
+						c->skip_data.prev_freq =
+							c->table[i - 1].frequency;
+						c->skip_data.prev_index = i - 1;
+						c->skip_data.prev_cc = prev_cc;
+					}
 				} else {
 					cur_freq = CPUFREQ_ENTRY_INVALID;
 					c->table[i].flags = CPUFREQ_BOOST_FREQ;
@@ -583,7 +588,6 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 				break;
 			}
 			invalidate_freq = false;
-			max_index = i;
 		}
 
 		prev_cc = core_count;
@@ -601,9 +605,21 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 
 	c->lut_max_entries = i;
 	c->table[i].frequency = CPUFREQ_TABLE_END;
+	/* CPU online must not depend on boost being enabled. */
+	for (i = 0; i < c->lut_max_entries; i++) {
+		if (c->table[i].frequency != CPUFREQ_ENTRY_INVALID &&
+		    !(c->table[i].flags & CPUFREQ_BOOST_FREQ))
+			max_index = i;
+	}
+	if (max_index < 0) {
+		dev_err(dev, "Domain-%d has no non-boost frequencies\n", domain_index);
+		ret = -ENODEV;
+		goto err_of_table;
+	}
+
 	for_each_cpu(cpu, &c->related_cpus) {
 		per_cpu(cpufreq_boost_pcpu, cpu).c = c;
-		per_cpu(cpufreq_boost_pcpu, cpu).max_index = max_index - 1;
+		per_cpu(cpufreq_boost_pcpu, cpu).max_index = max_index;
 	}
 
 	if (of_table)
