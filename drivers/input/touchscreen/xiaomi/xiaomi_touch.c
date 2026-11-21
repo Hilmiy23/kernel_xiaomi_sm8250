@@ -225,7 +225,7 @@ struct device_attribute *attr, const char *buf, size_t count)
 	unsigned int input;
 	struct xiaomi_touch_pdata *pdata = dev_get_drvdata(dev);
 
-	if (kstrtou8(buf, 10, &input))
+	if (kstrtouint(buf, 10, &input))
 			return -EINVAL;
 
 	if (pdata->touch_data->palm_sensor_write)
@@ -343,7 +343,7 @@ struct device_attribute *attr, const char *buf, size_t count)
 	unsigned int input;
 	struct xiaomi_touch_pdata *pdata = dev_get_drvdata(dev);
 
-	if (kstrtou8(buf, 10, &input))
+	if (kstrtouint(buf, 10, &input))
 			return -EINVAL;
 
 	if (pdata->touch_data->p_sensor_write)
