@@ -43,6 +43,7 @@ static int zram_major;
 static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
 
 #define ZRAM_MAX_ALGO_NAME_SZ	128
+#define ZRAM_FIXED_DISKSIZE	(6ULL << 30)
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
@@ -2465,7 +2466,7 @@ static ssize_t disksize_store(struct device *dev,
 		goto out_unlock;
 	}
 
-	disksize = PAGE_ALIGN(disksize);
+	disksize = ZRAM_FIXED_DISKSIZE;
 	if (!zram_meta_alloc(zram, disksize)) {
 		err = -ENOMEM;
 		goto out_unlock;
