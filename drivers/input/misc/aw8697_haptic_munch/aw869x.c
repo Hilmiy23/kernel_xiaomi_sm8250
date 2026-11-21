@@ -2842,6 +2842,7 @@ int aw869x_parse_dt(struct device *dev, struct aw869x *aw869x,
 		if (tmp > HAP_BRAKE_PATTERN_MAX) {
 			aw_info("%s wf-brake-pattern shouldn't be more than %d bytes\n",
 				__func__, HAP_BRAKE_PATTERN_MAX);
+			continue;
 		}
 
 		rc = of_property_read_u8_array(child_node,
@@ -2850,6 +2851,7 @@ int aw869x_parse_dt(struct device *dev, struct aw869x *aw869x,
 		if (rc < 0) {
 			aw_info("%s Failed to get wf-brake-pattern !\n",
 			       __func__);
+			continue;
 		}
 
 		effect->brake_pattern_length = tmp;
