@@ -954,31 +954,9 @@ out:
  */
 int elevator_init_mq(struct request_queue *q)
 {
-	struct elevator_type *e;
-	int err = 0;
-
-	if (q->nr_hw_queues != 1)
-		return 0;
-
+	/* Leave mq queues without an elevator: "none" is the default. */
 	WARN_ON_ONCE(test_bit(QUEUE_FLAG_REGISTERED, &q->queue_flags));
-
-	if (unlikely(q->elevator))
-		goto out;
-
-	if (IS_ENABLED(CONFIG_IOSCHED_BFQ)) {
-		e = elevator_get(q, "bfq", false);
-		if (!e)
-			goto out;
-	} else {
-		e = elevator_get(q, "mq-deadline", false);
-		if (!e)
-			goto out;
-	}
-	err = blk_mq_init_sched(q, e);
-	if (err)
-		elevator_put(e);
-out:
-	return err;
+	return 0;
 }
 
 
