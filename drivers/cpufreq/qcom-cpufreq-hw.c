@@ -564,7 +564,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 					c->skip_data.low_temp_index = i + 1;
 					if (i) {
 						c->skip_data.prev_freq =
-							c->table[i - 1].frequency;
+						c->table[i - 1].frequency;
 						c->skip_data.prev_index = i - 1;
 						c->skip_data.prev_cc = prev_cc;
 					}
@@ -612,7 +612,8 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 			max_index = i;
 	}
 	if (max_index < 0) {
-		dev_err(dev, "Domain-%d has no non-boost frequencies\n", domain_index);
+		dev_err(dev, "Domain-%d has no non-boost frequencies\n",
+			domain_index);
 		ret = -ENODEV;
 		goto err_of_table;
 	}
