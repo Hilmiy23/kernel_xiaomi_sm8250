@@ -1,0 +1,9 @@
+diff --git a/kernel/throne_tracker.c b/kernel/throne_tracker.c
+--- a/kernel/throne_tracker.c
++++ b/kernel/throne_tracker.c
+@@ -9,4 +9,5 @@
+ #include "allowlist.h"
++#include "apk_sign.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
+ #include "manager.h"

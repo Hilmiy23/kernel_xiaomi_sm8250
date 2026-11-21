@@ -161,9 +161,17 @@ fi
 
 cleanup_kernelsu() {
     local setup="$KERNEL_ROOT/KernelSU/kernel/setup.sh"
+    local compat_patch="$KERNEL_ROOT/scripts/patches/sukisu-throne-apk-sign.patch"
     if [[ -d "$KERNEL_ROOT/KernelSU/.git" ]]; then
-        [[ -z "$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain)" ]] ||
-            die 'KernelSU has local changes; save them before rebuilding.'
+        if [[ -n "$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain)" ]]; then
+            git -C "$KERNEL_ROOT/KernelSU" apply --reverse --check "$compat_patch" 2>/dev/null ||
+                die 'KernelSU has local changes; save them before rebuilding.'
+            git -C "$KERNEL_ROOT/KernelSU" apply --reverse "$compat_patch"
+            if [[ -n "$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain)" ]]; then
+                git -C "$KERNEL_ROOT/KernelSU" apply "$compat_patch"
+                die 'KernelSU has local changes; save them before rebuilding.'
+            fi
+        fi
     fi
     if [[ -f "$setup" ]]; then
         bash "$setup" --cleanup
@@ -174,6 +182,7 @@ cleanup_kernelsu() {
 
 prepare_kernelsu() {
     local repo ref
+    local compat_patch="$KERNEL_ROOT/scripts/patches/sukisu-throne-apk-sign.patch"
     case "$KSU_FLAVOR" in
         sukisu)
             repo=https://github.com/liyafe1997/SukiSU-Ultra.git
@@ -201,6 +210,11 @@ prepare_kernelsu() {
         git clone --depth=1 --single-branch --branch "$ref" "$repo" "$KERNEL_ROOT/KernelSU"
     fi
     bash "$KERNEL_ROOT/KernelSU/kernel/setup.sh" "$ref"
+    if [[ "$KSU_FLAVOR" = sukisu ]] &&
+        ! grep -q '^#include "apk_sign\.h"' "$KERNEL_ROOT/KernelSU/kernel/throne_tracker.c"; then
+        git -C "$KERNEL_ROOT/KernelSU" apply --check "$compat_patch"
+        git -C "$KERNEL_ROOT/KernelSU" apply "$compat_patch"
+    fi
 }
 
 prepare_kernelsu
