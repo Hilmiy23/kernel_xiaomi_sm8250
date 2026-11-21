@@ -5,6 +5,7 @@
  * Written by Martin Mares <mj@atrey.karlin.mff.cuni.cz>
  */
 
+#define RO_DATA_SECTION_PHDR :rodata
 #include <asm-generic/vmlinux.lds.h>
 #include <asm/cache.h>
 #include <asm/kernel-pgtable.h>
@@ -21,6 +22,15 @@
 
 OUTPUT_ARCH(aarch64)
 ENTRY(_text)
+
+PHDRS
+{
+	text PT_LOAD FLAGS(5);
+	rodata PT_LOAD FLAGS(4);
+	inittext PT_LOAD FLAGS(5);
+	data PT_LOAD FLAGS(6);
+	note PT_NOTE FLAGS(4);
+}
 
 jiffies = jiffies_64;
 
@@ -116,7 +126,7 @@ SECTIONS
 	.head.text : {
 		_text = .;
 		HEAD_TEXT
-	}
+	} :text
 	.text : {			/* Real text segment		*/
 		_stext = .;		/* Text and read-only data	*/
 			__exception_text_start = .;
@@ -145,13 +155,13 @@ SECTIONS
 
 	RO_DATA(PAGE_SIZE)		/* everything from this point to     */
 	EXCEPTION_TABLE(8)		/* __init_begin will be marked RO NX */
-	NOTES
+	NOTES :rodata :note
 
 	. = ALIGN(SEGMENT_ALIGN);
 	__init_begin = .;
 	__inittext_begin = .;
 
-	INIT_TEXT_SECTION(8)
+	INIT_TEXT_SECTION(8) :inittext
 	.exit.text : {
 		ARM_EXIT_KEEP(EXIT_TEXT)
 	}
@@ -177,7 +187,7 @@ SECTIONS
 		CON_INITCALL
 		INIT_RAM_FS
 		*(.init.rodata.* .init.bss)	/* from the EFI stub */
-	}
+	} :data
 	.exit.data : {
 		ARM_EXIT_KEEP(EXIT_DATA)
 	}

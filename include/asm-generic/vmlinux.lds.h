@@ -327,6 +327,10 @@
 /*
  * Read only Data
  */
+#ifndef RO_DATA_SECTION_PHDR
+#define RO_DATA_SECTION_PHDR
+#endif
+
 #define RO_DATA_SECTION(align)						\
 	. = ALIGN((align));						\
 	.rodata           : AT(ADDR(.rodata) - LOAD_OFFSET) {		\
@@ -343,7 +347,7 @@
 		__start___srcu_struct = .;				\
 		*(___srcu_struct_ptrs)					\
 		__end___srcu_struct = .;				\
-	}								\
+	} RO_DATA_SECTION_PHDR						\
 									\
 	.rodata1          : AT(ADDR(.rodata1) - LOAD_OFFSET) {		\
 		*(.rodata1)						\
