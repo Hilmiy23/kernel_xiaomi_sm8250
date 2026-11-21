@@ -751,7 +751,7 @@ static int __read_queue(struct vidc_iface_q_info *qinfo, u8 *packet,
 	u32 sid;
 
 	if (!qinfo || !packet || !pb_tx_req_is_set) {
-		d_vpr_e("%s: invalid params %pK %pK %pK\n",
+		d_vpr_e("%s: invalid params %pK %pK %u\n",
 			__func__, qinfo, packet, pb_tx_req_is_set);
 		return -EINVAL;
 	} else if (!qinfo->q_array.align_virtual_addr) {
@@ -871,7 +871,7 @@ static int __smem_alloc(struct venus_hfi_device *dev,
 	int rc = 0;
 
 	if (!dev || !mem || !size) {
-		d_vpr_e("%s: invalid params %pK %pK %pK\n",
+		d_vpr_e("%s: invalid params %pK %pK %u\n",
 			__func__, dev, mem, size);
 		return -EINVAL;
 	}
@@ -1054,7 +1054,7 @@ static int __vote_buses(struct venus_hfi_device *device,
 				bus->range[0], bus->range[1]);
 
 			if (TRIVIAL_BW_CHANGE(ab_kbps, bw_prev) && bw_prev) {
-				s_vpr_l(sid, "Skip voting bus %s to %llu bps",
+				s_vpr_l(sid, "Skip voting bus %s to %lu bps",
 					bus->name, ab_kbps * 1000);
 				continue;
 			}
@@ -1099,7 +1099,7 @@ static int __core_set_resource(struct venus_hfi_device *device,
 	int rc = 0;
 
 	if (!device || !resource_hdr || !resource_value) {
-		d_vpr_e("%s: invalid params %pK %pK %pK\n", __func__,
+		d_vpr_e("%s: invalid params %pK %pK %u\n", __func__,
 			device, resource_hdr, resource_value);
 		return -EINVAL;
 	}
@@ -1277,7 +1277,7 @@ static int __set_clk_rate(struct venus_hfi_device *device,
 			return rc;
 		}
 		s_vpr_p(sid,
-			"cx_ipeak_update: up, clk freq = %lu rate = %lu threshold_freq = %lu\n",
+			"cx_ipeak_update: up, clk freq = %u rate = %llu threshold_freq = %llu\n",
 			device->clk_freq, rate, threshold_freq);
 	}
 
@@ -1298,7 +1298,7 @@ static int __set_clk_rate(struct venus_hfi_device *device,
 			return rc;
 		}
 		s_vpr_p(sid,
-			"cx_ipeak_update: up, clk freq = %lu rate = %lu threshold_freq = %lu\n",
+			"cx_ipeak_update: up, clk freq = %u rate = %llu threshold_freq = %llu\n",
 			device->clk_freq, rate, threshold_freq);
 	}
 

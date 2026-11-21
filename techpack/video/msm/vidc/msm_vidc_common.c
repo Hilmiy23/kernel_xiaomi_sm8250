@@ -1453,7 +1453,7 @@ static int msm_vidc_comm_update_ctrl(struct msm_vidc_inst *inst,
 			cap->default_value);
 	if (rc) {
 		s_vpr_e(inst->sid,
-			"%s: failed: control name %s, min %d, max %d, %s %x, default_value %d\n",
+			"%s: failed: control name %s, min %d, max %d, %s %llx, default_value %d\n",
 			__func__, ctrl->name, cap->min, cap->max,
 			is_menu ? "menu_skip_mask" : "step",
 			is_menu ? ctrl->menu_skip_mask : cap->step_size,
@@ -1462,7 +1462,7 @@ static int msm_vidc_comm_update_ctrl(struct msm_vidc_inst *inst,
 	}
 
 	s_vpr_h(inst->sid,
-		"Updated control: %s: min %lld, max %lld, %s %x, default value = %lld\n",
+		"Updated control: %s: min %lld, max %lld, %s %llx, default value = %lld\n",
 		ctrl->name, ctrl->minimum, ctrl->maximum,
 		is_menu ? "menu_skip_mask" : "step",
 		is_menu ? ctrl->menu_skip_mask : ctrl->step,
@@ -3366,10 +3366,9 @@ static void msm_comm_print_mem_usage(struct msm_vidc_core *core)
 
 	d_vpr_e("Running instances - mem breakup:\n");
 	d_vpr_e(
-	    "%.5s|%.5s|%.7s|%.7s|%.7s|%.7s|%.7s|%.5s|%.5s|%.5s|%.8s|%.8s|%.8s|%.5s\n",
+	    "%.5s|%.5s|%.7s|%.7s|%.7s|%.7s|%.7s|%.8s\n",
 	    "w", "h", "in", "extra_in", "out", "extra_out",
-	    "out2", "scratch", "scratch_1", "scratch_2",
- 	    "persist", "persist_1", "recon", "total_kb");
+	    "out2", "total_kb");
 
 	mutex_lock(&core->lock);
 	list_for_each_entry(inst, &core->instances, list) {
@@ -3443,7 +3442,7 @@ static void msm_comm_print_mem_usage(struct msm_vidc_core *core)
 			sz_p1 * cnt_p1 + sz_r * cnt_r;
 		total = total >> 10;
 
-		s_vpr_e(inst->sid, "%4d|%4d|%7u(%5ux%2u)|%7u(%5ux%2u)|%7u(%5ux%2u)|%7u(%5ux%2u)|%llu\n",
+		s_vpr_e(inst->sid, "%4u|%4u|%7u|%7u|%7u|%7u|%7u|%llu\n",
 		        max(iplane->width, oplane->width), max(iplane->height, oplane->height),
 		        sz_i * cnt_i, sz_i_e * cnt_i, sz_o * cnt_o, sz_o_e * cnt_o,
 		        dpb_size * dpb_cnt, total);
@@ -5912,7 +5911,7 @@ int msm_comm_check_memory_supported(struct msm_vidc_inst *vidc_inst)
 
 	if ((total_mem_size >> 20) > memory_limit_mbytes) {
 		s_vpr_e(vidc_inst->sid,
-			"%s: video mem overshoot - reached %llu MB, max_limit %llu MB\n",
+			"%s: video mem overshoot - reached %llu MB, max_limit %u MB\n",
 			__func__, total_mem_size >> 20, memory_limit_mbytes);
 		msm_comm_print_insts_info(core);
 		return -EBUSY;
@@ -5927,7 +5926,7 @@ int msm_comm_check_memory_supported(struct msm_vidc_inst *vidc_inst)
 
 		if (non_sec_mem_size > non_sec_cb_size) {
 			s_vpr_e(vidc_inst->sid,
-				"%s: insufficient device addr space, required %llu, available %llu\n",
+				"%s: insufficient device addr space, required %llu, available %u\n",
 				__func__, non_sec_mem_size, non_sec_cb_size);
 			msm_comm_print_insts_info(core);
 			return -EINVAL;
