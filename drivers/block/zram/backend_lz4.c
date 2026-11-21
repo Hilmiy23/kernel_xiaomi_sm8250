@@ -143,7 +143,7 @@ static int lz4_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 						   req->dst, req->src_len,
 						   req->dst_len);
 	}
-	if (ret < 0)
+	if (ret != req->dst_len)
 		return -EINVAL;
 	return 0;
 }
