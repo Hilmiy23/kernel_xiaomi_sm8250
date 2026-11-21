@@ -2355,7 +2355,7 @@ int usb_bam_connect_ipa(enum usb_ctrl cur_bam,
 	spin_lock(&ctx->usb_bam_lock);
 	if (ctx->usb_bam_data->reset_on_connect &&
 		!ctx->pipes_enabled_per_bam) {
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 		if (cur_bam == CI_CTRL)
 			msm_hw_bam_disable(1);
 
@@ -2367,7 +2367,7 @@ int usb_bam_connect_ipa(enum usb_ctrl cur_bam,
 		/* On re-connect assume out from lpm for all BAMs */
 		info[cur_bam].in_lpm = false;
 	} else {
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 		if (!ctx->pipes_enabled_per_bam)
 			log_event_dbg("No BAM reset on connect, just pipe reset\n");
 	}
@@ -2526,7 +2526,7 @@ static void usb_bam_work(struct work_struct *w)
 					false);
 			}
 		}
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 
 		/* Notify about the inactivity to the USB class driver */
 		if (callback)
@@ -2842,7 +2842,7 @@ static void usb_bam_sps_events(enum sps_callback_case sps_cb_case, void *user)
 			}
 		}
 
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 
 		break;
 	default:
