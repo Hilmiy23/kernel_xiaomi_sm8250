@@ -65,7 +65,7 @@ static bool sugov_should_rate_limit(struct sugov_policy *sg_policy, u64 time)
 {
 	s64 delta_ns = time - sg_policy->last_freq_update_time;
 
-	return delta_ns < sg_policy->freq_update_delay_ns;
+	return delta_ns < READ_ONCE(sg_policy->freq_update_delay_ns);
 }
 
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
@@ -254,6 +254,9 @@ unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 				 unsigned long min,
 				 unsigned long max)
 {
+	if (min >= max)
+		return min;
+
 	/* Add dvfs headroom to actual utilization */
 	actual = apply_dvfs_headroom(actual, cpu);
 	/* Actually we don't need to target the max performance */
@@ -583,7 +586,7 @@ static ssize_t rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	return sprintf(buf, "%u\n", tunables->rate_limit_us);
+	return sprintf(buf, "%u\n", READ_ONCE(tunables->rate_limit_us));
 }
 
 static ssize_t
@@ -596,10 +599,11 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->rate_limit_us = rate_limit_us;
+	WRITE_ONCE(tunables->rate_limit_us, rate_limit_us);
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
-		sg_policy->freq_update_delay_ns = rate_limit_us * NSEC_PER_USEC;
+		WRITE_ONCE(sg_policy->freq_update_delay_ns,
+			   (s64)rate_limit_us * NSEC_PER_USEC);
 
 	return count;
 }
@@ -831,7 +835,9 @@ static int sugov_start(struct cpufreq_policy *policy)
 
 	/* Serialize with rate_limit_us_store(). */
 	mutex_lock(&sg_policy->tunables->attr_set.update_lock);
-	sg_policy->freq_update_delay_ns	= sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
+	WRITE_ONCE(sg_policy->freq_update_delay_ns,
+		   (s64)READ_ONCE(sg_policy->tunables->rate_limit_us) *
+		   NSEC_PER_USEC);
 	mutex_unlock(&sg_policy->tunables->attr_set.update_lock);
 	sg_policy->last_freq_update_time	= 0;
 	sg_policy->next_freq			= 0;
