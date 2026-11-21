@@ -960,15 +960,19 @@ CC_FLAGS_LTO	:= -flto=jobserver -fno-fat-lto-objects \
 		   -fuse-linker-plugin -fwhole-program -fipa-pta
 LTO_LDFLAGS	:= $(CC_FLAGS_LTO) $(GCC_OPTIMIZATION_FLAGS) $(GRAPHITE_FLAGS) \
 		   -flinker-output=nolto-rel
+LD_PARTIAL	:= $(CONFIG_SHELL) $(srctree)/scripts/gcc-ld \
+		   $(filter-out -fwhole-program,$(CC_FLAGS_LTO)) \
+		   -fno-whole-program -flinker-output=rel
 LDFINAL		:= $(CONFIG_SHELL) $(srctree)/scripts/gcc-ld $(LTO_LDFLAGS)
 AR		:= $(CROSS_COMPILE)gcc-ar
 NM		:= $(CROSS_COMPILE)gcc-nm
 DISABLE_LTO	:= -fno-lto
 export DISABLE_LTO
 else
+LD_PARTIAL	:= $(LD)
 LDFINAL		:= $(LD)
 endif
-export LDFINAL
+export LD_PARTIAL LDFINAL
 
 ifdef CONFIG_LTO_CLANG
 ifdef CONFIG_LTO_CLANG_THIN
