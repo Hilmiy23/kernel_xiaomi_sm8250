@@ -235,9 +235,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
 
-		/* Honor frequency ceilings without counting thermal limits twice. */
-		curr->cap_max = max(capacity_limit_of(cpu, thermal_load_avg(rq)),
-				    1UL);
+		/* Count overlapping policy and thermal ceilings only once. */
+		curr->cap_max =
+			max(capacity_limit_of(cpu, thermal_load_avg(rq)), 1UL);
 
 		/* Use the same task fitness rules as the idle load balancer. */
 		curr->fits = util_fits_cpu(p_util, uc_min, uc_max, cpu) > 0;
