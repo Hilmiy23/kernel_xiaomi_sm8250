@@ -1136,7 +1136,7 @@ static int usb_bam_disconnect_ipa_prod(
 				__func__, pipe_connect->bam_type);
 		else
 			ctx->pipes_enabled_per_bam -= 1;
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 	}
 
 	return 0;
@@ -1257,7 +1257,7 @@ retry:
 				 __func__, pipe_connect->bam_type);
 		else
 			ctx->pipes_enabled_per_bam -= 1;
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 	}
 
 	pipe_connect->ipa_clnt_hdl = -1;
@@ -2331,7 +2331,7 @@ int usb_bam_connect_ipa(enum usb_ctrl cur_bam,
 
 		spin_lock(&ctx->usb_bam_lock);
 		if (ctx->pipes_enabled_per_bam == 0) {
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 			spin_lock(&usb_bam_ipa_handshake_info_lock);
 			info[cur_bam].connect_complete = 0;
 			info[cur_bam].disconnected = 0;
@@ -2341,7 +2341,7 @@ int usb_bam_connect_ipa(enum usb_ctrl cur_bam,
 			info[cur_bam].pipes_resumed = 0;
 			spin_unlock(&usb_bam_ipa_handshake_info_lock);
 		} else {
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 		}
 		pipe_connect->cons_stopped = 0;
 		pipe_connect->prod_stopped = 0;
