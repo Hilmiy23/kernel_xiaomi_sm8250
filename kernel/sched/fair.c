@@ -9049,7 +9049,7 @@ static inline bool set_short_buddy(struct cfs_rq *cfs_rq, struct sched_entity *p
 			return false;
 	}
 
-	set_next_buddy(cfs_rq, pse);
+	set_next_buddy(pse);
 	return true;
 }
 
