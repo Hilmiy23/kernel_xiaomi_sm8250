@@ -1215,7 +1215,6 @@ int shmem_unuse(swp_entry_t swap, struct page *page)
 {
 	struct list_head *this, *next;
 	struct shmem_inode_info *info;
-	struct mem_cgroup *memcg;
 	int error = 0;
 
 	/*
@@ -1230,8 +1229,7 @@ int shmem_unuse(swp_entry_t swap, struct page *page)
 	 * the shmem_swaplist_mutex which might hold up shmem_writepage().
 	 * Charged back to the user (not to caller) when swap account is used.
 	 */
-	error = mem_cgroup_try_charge_delay(page, current->mm, GFP_KERNEL,
-					    &memcg, false);
+	error = mem_cgroup_charge(page, current->mm, GFP_KERNEL);
 	if (error)
 		goto out;
 	/* No memory allocation: swap entry occupies the slot for the page */
@@ -1251,12 +1249,8 @@ int shmem_unuse(swp_entry_t swap, struct page *page)
 	}
 	mutex_unlock(&shmem_swaplist_mutex);
 
-	if (error) {
-		if (error != -ENOMEM)
-			error = 0;
-		mem_cgroup_cancel_charge(page, memcg, false);
-	} else
-		mem_cgroup_commit_charge(page, memcg, false);
+	if (error && error != -ENOMEM)
+		error = 0;
 out:
 	unlock_page(page);
 	put_page(page);
