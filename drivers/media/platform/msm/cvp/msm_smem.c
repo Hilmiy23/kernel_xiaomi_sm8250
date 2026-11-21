@@ -49,7 +49,7 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 		if (dbuf->size < *buffer_size) {
 			rc = -EINVAL;
 			dprintk(CVP_ERR,
-				"Size mismatch: Dmabuf size: %zu Expected Size: %lu",
+				"Size mismatch: Dmabuf size: %zu Expected Size: %u",
 				dbuf->size, *buffer_size);
 			msm_cvp_res_handle_fatal_hw_error(res,
 					true);
@@ -352,7 +352,7 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags, int map_kernel,
 	dbuf = ion_alloc(size, heap_mask, ion_flags);
 	if (IS_ERR_OR_NULL(dbuf)) {
 		dprintk(CVP_ERR,
-		"Failed to allocate shared memory = %x bytes, %llx, %x\n",
+		"Failed to allocate shared memory = %zx bytes, %llx, %x\n",
 		size, heap_mask, ion_flags);
 		rc = -ENOMEM;
 		goto fail_shared_mem_alloc;
