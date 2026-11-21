@@ -813,6 +813,7 @@ static int32_t cam_cci_data_queue(struct cci_device *cci_dev,
 {
 	uint16_t i = 0, j = 0, k = 0, h = 0, len = 0;
 	int32_t rc = 0, free_size = 0, en_seq_write = 0;
+	int32_t data_len;
 	uint8_t data[12];
 	struct cam_sensor_i2c_reg_setting *i2c_msg =
 		&c_ctrl->cfg.cci_i2c_write_cfg;
@@ -845,11 +846,9 @@ static int32_t cam_cci_data_queue(struct cci_device *cci_dev,
 			i2c_msg->addr_type);
 		return -EINVAL;
 	}
-	if (i2c_msg->data_type >= CAMERA_SENSOR_I2C_TYPE_MAX) {
-		CAM_ERR(CAM_CCI, "failed: invalid data_type 0x%X",
-			i2c_msg->data_type);
+	data_len = cam_cci_convert_type_to_num_bytes(i2c_msg->data_type);
+	if (!data_len)
 		return -EINVAL;
-	}
 	reg_offset = master * 0x200 + queue * 0x100;
 
 	cam_io_w_mb(cci_dev->cci_wait_sync_cfg.cid,
@@ -956,44 +955,16 @@ static int32_t cam_cci_data_queue(struct cci_device *cci_dev,
 				data[i++] = reg_addr & 0x00FF;
 			}
 		}
-		/* max of 10 data bytes */
+		/* Keep each register value in one packet. */
 		do {
-			if (i2c_msg->data_type == CAMERA_SENSOR_I2C_TYPE_BYTE) {
-				data[i++] = i2c_cmd->reg_data;
-				if (c_ctrl->cmd == MSM_CCI_I2C_WRITE_SEQ)
-					reg_addr++;
-			} else {
-				if ((i + 1) <= cci_dev->payload_size) {
-					switch (i2c_msg->data_type) {
-					case CAMERA_SENSOR_I2C_TYPE_DWORD:
-						data[i++] = (i2c_cmd->reg_data &
-							0xFF000000) >> 24;
-						/* fallthrough */
-					case CAMERA_SENSOR_I2C_TYPE_3B:
-						data[i++] = (i2c_cmd->reg_data &
-							0x00FF0000) >> 16;
-						/* fallthrough */
-					case CAMERA_SENSOR_I2C_TYPE_WORD:
-						data[i++] = (i2c_cmd->reg_data &
-							0x0000FF00) >> 8;
-						/* fallthrough */
-					case CAMERA_SENSOR_I2C_TYPE_BYTE:
-						data[i++] = i2c_cmd->reg_data &
-							0x000000FF;
-						break;
-					default:
-						CAM_ERR(CAM_CCI,
-							"invalid data type: %d",
-							i2c_msg->data_type);
-						return -EINVAL;
-					}
+			if (i + data_len > sizeof(data) ||
+				i + data_len > cci_dev->payload_size + 1)
+				break;
 
-					if (c_ctrl->cmd ==
-						MSM_CCI_I2C_WRITE_SEQ)
-						reg_addr++;
-				} else
-					break;
-			}
+			for (j = data_len; j > 0; j--)
+				data[i++] = i2c_cmd->reg_data >> ((j - 1) * 8);
+			if (c_ctrl->cmd == MSM_CCI_I2C_WRITE_SEQ)
+				reg_addr++;
 			i2c_cmd++;
 			--cmd_size;
 		} while (((c_ctrl->cmd == MSM_CCI_I2C_WRITE_SEQ ||
