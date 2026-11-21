@@ -1440,6 +1440,7 @@ static void geni_spi_handle_tx(struct spi_geni_master *mas)
 		if ((mas->tx_fifo_width % mas->cur_word_len))
 			bytes_per_fifo =
 				(mas->cur_word_len / BITS_PER_BYTE) + 1;
+		bytes_per_fifo = min_t(int, bytes_per_fifo, sizeof(fifo_word));
 		bytes_to_write = min_t(int, (max_bytes - i), bytes_per_fifo);
 		fifo_byte = (u8 *)&fifo_word;
 		for (j = 0; j < bytes_to_write; j++)
@@ -1496,6 +1497,7 @@ static void geni_spi_handle_rx(struct spi_geni_master *mas)
 		if ((mas->tx_fifo_width % mas->cur_word_len))
 			bytes_per_fifo =
 				(mas->cur_word_len / BITS_PER_BYTE) + 1;
+		bytes_per_fifo = min_t(int, bytes_per_fifo, sizeof(fifo_word));
 		read_bytes = min_t(int, (rx_bytes - i), bytes_per_fifo);
 		fifo_word = geni_read_reg(mas->base, SE_GENI_RX_FIFOn);
 		fifo_byte = (u8 *)&fifo_word;
