@@ -1219,7 +1219,8 @@ static ssize_t aw22xxx_frq_store(struct device* dev, struct device_attribute *at
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw22xxx *aw22xxx = container_of(led_cdev, struct aw22xxx, cdev);
 
-	sscanf(buf,"%d",&databuf[0]);
+	if (kstrtou16(buf, 10, &databuf[0]))
+		return -EINVAL;
 	frq_value = find_closest_value(databuf[0]);
 	pr_info ("%s: enter, frq value is %d , frq_index is %d\n", __func__, databuf[0], frq_value);
 
@@ -1401,7 +1402,7 @@ static int aw22xxx_blink_set(struct led_classdev *cdv, unsigned long *delay_on, 
 	unsigned char i;
 	struct aw22xxx *aw22xxx = NULL;
 
-	pr_info ("%s: enter, delay_on value is %d, delay_off value is %d \n", __func__, *delay_on, *delay_off);
+	pr_info ("%s: enter, delay_on value is %lu, delay_off value is %lu \n", __func__, *delay_on, *delay_off);
 
 	aw22xxx_led_blink_code[AW22XXX_DELAY_ON_LOW]   = (unsigned char) *delay_on&0xff;
 	aw22xxx_led_blink_code[AW22XXX_DELAY_ON_HIGH]  = (unsigned char) (*delay_on>>8)&0xff;

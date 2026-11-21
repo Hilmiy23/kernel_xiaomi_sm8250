@@ -118,7 +118,7 @@ static int __init perf_helper_init(void)
 
 	entry = proc_create("perflock_records", 0664, NULL, &perflock_records_ops);
 	if (!entry)
-		printk(KERN_ERR "%s: create perflock_records node failed\n");
+		printk(KERN_ERR "%s: create perflock_records node failed\n", __func__);
 
 	return 0;
 }

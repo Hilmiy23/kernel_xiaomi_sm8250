@@ -1311,7 +1311,8 @@ static ssize_t store_mask_and_match(struct device *dev,
 		return -EINVAL;
 
 	while ((token = strsep(&temp, " "))) {
-		kstrtoul(token, 0, &value);
+		if (kstrtoul(token, 0, &value))
+			return -EINVAL;
 		if (i == 0)
 			mask = value;
 		else if (i == 1)
@@ -4752,7 +4753,7 @@ static ssize_t sdhci_msm_pm_qos_group_show(struct device *dev,
 			"Group #%d PM QoS: enabled=%d, counter=%d, latency=%d\n",
 			i,
 			msm_host->pm_qos_group_enable,
-			group->counter,
+			atomic_read(&group->counter),
 			group->latency);
 	}
 
