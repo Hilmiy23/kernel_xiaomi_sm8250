@@ -1947,7 +1947,8 @@ static struct rq *find_lock_lowest_rq(struct task_struct *task, struct rq *rq)
 			 * therefore check if the task is still at the
 			 * head of the pushable tasks list.
 			 */
-			if (unlikely(!cpumask_test_cpu(lowest_rq->cpu, &task->cpus_allowed) ||
+			if (unlikely(!cpumask_test_cpu(lowest_rq->cpu,
+					       &task->cpus_allowed) ||
 				     task != pick_next_pushable_task(rq))) {
 
 				double_unlock_balance(rq, lowest_rq);

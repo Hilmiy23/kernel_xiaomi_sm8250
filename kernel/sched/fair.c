@@ -4609,7 +4609,8 @@ done:
 #define UPDATE_UTIL_EST	0x10
 
 /* Update task and its cfs_rq load average */
-static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
+static inline void
+update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 {
 	u64 now = cfs_rq_clock_pelt(cfs_rq);
 	int decayed;
@@ -5082,7 +5083,8 @@ static inline bool cfs_rq_is_decayed(struct cfs_rq *cfs_rq)
 #define DO_DETACH	0x0
 #define UPDATE_UTIL_EST	0x0
 
-static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int not_used1)
+static inline void
+update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int not_used1)
 {
 	cfs_rq_util_change(cfs_rq, 0);
 }
@@ -9229,7 +9231,8 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	}
 
 pick:
-	nse = pick_next_entity(rq, cfs_rq, preempt_action != PREEMPT_WAKEUP_SHORT);
+	nse = pick_next_entity(rq, cfs_rq,
+			       preempt_action != PREEMPT_WAKEUP_SHORT);
 	/* If @p has become the most eligible task, force preemption. */
 	if (nse == pse)
 		goto preempt;
@@ -9245,7 +9248,8 @@ pick:
 	 * If @p is eligible but not the next task to run then cancel protection
 	 * to prevent large scheduling latency.
 	 */
-	if (preempt_action == PREEMPT_WAKEUP_SHORT && entity_eligible(cfs_rq, pse))
+	if (preempt_action == PREEMPT_WAKEUP_SHORT &&
+	    entity_eligible(cfs_rq, pse))
 		goto preempt;
 
 update:
@@ -10875,7 +10879,7 @@ static bool update_sd_pick_busiest(struct lb_env *env,
 	 */
 	if ((env->sd->flags & SD_ASYM_CPUCAPACITY) &&
 	    (sgs->group_type <= group_fully_busy) &&
-	    (capacity_greater(sg->sgc->min_capacity, capacity_of(env->dst_cpu))))
+	    capacity_greater(sg->sgc->min_capacity, capacity_of(env->dst_cpu)))
 		return false;
 
 	if (sgs->group_type > busiest->group_type)
