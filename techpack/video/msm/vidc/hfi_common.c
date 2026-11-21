@@ -751,7 +751,7 @@ static int __read_queue(struct vidc_iface_q_info *qinfo, u8 *packet,
 	u32 sid;
 
 	if (!qinfo || !packet || !pb_tx_req_is_set) {
-		d_vpr_e("%s: invalid params %pK %pK %u\n",
+		d_vpr_e("%s: invalid params %pK %pK %pK\n",
 			__func__, qinfo, packet, pb_tx_req_is_set);
 		return -EINVAL;
 	} else if (!qinfo->q_array.align_virtual_addr) {
@@ -1099,7 +1099,7 @@ static int __core_set_resource(struct venus_hfi_device *device,
 	int rc = 0;
 
 	if (!device || !resource_hdr || !resource_value) {
-		d_vpr_e("%s: invalid params %pK %pK %u\n", __func__,
+		d_vpr_e("%s: invalid params %pK %pK %pK\n", __func__,
 			device, resource_hdr, resource_value);
 		return -EINVAL;
 	}
