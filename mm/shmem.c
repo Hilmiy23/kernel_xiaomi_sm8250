@@ -609,13 +609,8 @@ static int shmem_add_to_page_cache(struct page *page,
 	page->index = index;
 
 	error = mem_cgroup_charge(page, charge_mm, gfp);
-	if (error) {
-		if (!PageSwapCache(page) && PageTransHuge(page)) {
-			count_vm_event(THP_FILE_FALLBACK);
-			count_vm_event(THP_FILE_FALLBACK_CHARGE);
-		}
+	if (error)
 		goto error;
-	}
 
 	do {
 		void *entry;
@@ -1195,7 +1190,7 @@ static int shmem_unuse_inode(struct shmem_inode_info *info,
 	 */
 	if (!error)
 		error = shmem_add_to_page_cache(*pagep, mapping, index,
-						radswap, gfp);
+						radswap, gfp, current->mm);
 	if (error != -ENOMEM) {
 		/*
 		 * Truncation and eviction use free_swap_and_cache(), which
