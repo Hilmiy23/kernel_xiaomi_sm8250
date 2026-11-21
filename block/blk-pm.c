@@ -90,7 +90,8 @@ int blk_pre_runtime_suspend(struct request_queue *q)
 	percpu_ref_switch_to_atomic_sync(&q->q_usage_counter);
 	if (percpu_ref_is_zero(&q->q_usage_counter))
 		ret = 0;
-	/* Switch q_usage_counter back to per-cpu mode. */
+	/* Clear the sticky atomic mode before resurrecting the counter. */
+	percpu_ref_switch_to_percpu(&q->q_usage_counter);
 	blk_mq_unfreeze_queue(q);
 
 	if (ret < 0) {
