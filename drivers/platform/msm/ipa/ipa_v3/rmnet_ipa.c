@@ -1159,6 +1159,7 @@ static int __ipa_wwan_close(struct net_device *dev)
 {
 	struct ipa3_wwan_private *wwan_ptr = netdev_priv(dev);
 	int rc = 0;
+	char intf_name[IPA_RESOURCE_NAME_MAX] = {0};
 
 	if (wwan_ptr->device_status == WWAN_DEVICE_ACTIVE) {
 		wwan_ptr->device_status = WWAN_DEVICE_INACTIVE;
@@ -1166,7 +1167,8 @@ static int __ipa_wwan_close(struct net_device *dev)
 		 * remote side to hang if tried to open again
 		 */
 		reinit_completion(&wwan_ptr->resource_granted_completion);
-		rc = ipa3_deregister_intf(dev->name);
+		strlcpy(intf_name, dev->name, sizeof(intf_name));
+		rc = ipa3_deregister_intf(intf_name);
 		if (rc) {
 			IPAWANERR("[%s]: ipa3_deregister_intf failed %d\n",
 			       dev->name, rc);

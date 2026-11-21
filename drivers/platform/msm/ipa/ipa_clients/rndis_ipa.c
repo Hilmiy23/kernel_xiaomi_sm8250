@@ -1819,10 +1819,12 @@ static int rndis_ipa_register_properties(char *netdev_name, bool is_vlan_mode)
 static int  rndis_ipa_deregister_properties(char *netdev_name)
 {
 	int result;
+	char intf_name[IPA_RESOURCE_NAME_MAX] = {0};
 
 	RNDIS_IPA_LOG_ENTRY();
 
-	result = ipa_deregister_intf(netdev_name);
+	strlcpy(intf_name, netdev_name, sizeof(intf_name));
+	result = ipa_deregister_intf(intf_name);
 	if (result) {
 		RNDIS_IPA_DEBUG("Fail on Tx prop deregister\n");
 		return result;
