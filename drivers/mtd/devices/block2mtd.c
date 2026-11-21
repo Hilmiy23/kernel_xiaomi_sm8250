@@ -94,6 +94,7 @@ static int _block2mtd_erase(struct block2mtd_dev *dev, loff_t to, size_t len)
 	int pages = len >> PAGE_SHIFT;
 	u_long *p;
 	u_long *max;
+	int ret;
 
 	while (pages) {
 		page = page_read(mapping, index);
@@ -106,7 +107,11 @@ static int _block2mtd_erase(struct block2mtd_dev *dev, loff_t to, size_t len)
 				lock_page(page);
 				memset(page_address(page), 0xff, PAGE_SIZE);
 				set_page_dirty(page);
-				write_one_page(page);
+				ret = write_one_page(page);
+				if (ret) {
+					put_page(page);
+					return ret;
+				}
 				/* write_one_page will unlock page on return */
 				//unlock_page(page);
 				balance_dirty_pages_ratelimited(mapping);
@@ -144,6 +149,7 @@ static int block2mtd_read(struct mtd_info *mtd, loff_t from, size_t len,
 	int index = from >> PAGE_SHIFT;
 	int offset = from & (PAGE_SIZE-1);
 	int cpylen;
+	int ret;
 
 	while (len) {
 		if ((offset + len) > PAGE_SIZE)
@@ -178,6 +184,7 @@ static int _block2mtd_write(struct block2mtd_dev *dev, const u_char *buf,
 	int index = to >> PAGE_SHIFT;	// page index
 	int offset = to & ~PAGE_MASK;	// page offset
 	int cpylen;
+	int ret;
 
 	while (len) {
 		if ((offset+len) > PAGE_SIZE)
@@ -194,7 +201,11 @@ static int _block2mtd_write(struct block2mtd_dev *dev, const u_char *buf,
 			lock_page(page);
 			memcpy(page_address(page) + offset, buf, cpylen);
 			set_page_dirty(page);
-			write_one_page(page);
+			ret = write_one_page(page);
+			if (ret) {
+				put_page(page);
+				return ret;
+			}
 			/* write_one_page will unlock page on return */
 			//unlock_page(page);
 			balance_dirty_pages_ratelimited(mapping);
@@ -407,7 +418,7 @@ static int _block2mtd_panic_write(struct block2mtd_dev *dev, const u_char *buf,
 	sdev = get_scsi_device(bdev);
 	lba = sectors_to_logical(sdev, dev->blkdev->bd_part->start_sect);
 
-	pr_info("block2mtd_panic_write start sect:%d,lba is: 0x%x\n", dev->blkdev->bd_part->start_sect, lba);
+	pr_info("block2mtd_panic_write start sect:%lu,lba is: 0x%lx\n", dev->blkdev->bd_part->start_sect, lba);
 
 	offset += (lba + index); //(bd_part->start_sect+ index);if oops address in lun0 is 32M, lba = 32*1024/4
 	ret = do_io(DISK_WRITE, dev->blkdev, buf, len, offset, 1);
