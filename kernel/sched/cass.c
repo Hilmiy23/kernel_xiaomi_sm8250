@@ -158,6 +158,7 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		goto done;
 
 	/* @a isn't a better CPU than @b. @res must be <=0 to indicate such. */
+	res = 0;
 done:
 	/* @a is a better CPU than @b if @res is positive */
 	return res > 0;
