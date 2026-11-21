@@ -219,7 +219,7 @@ static inline void wlan_crypto_put_be64(u8 *a, u64 val)
 #define	WLAN_CRYPTO_ADDSELECTOR(frm, sel) \
 	do { \
 		uint32_t value = sel;\
-		qdf_mem_copy(frm, (uint8_t *)&value, OUI_SIZE); \
+		memcpy(frm, &value, sizeof(value)); \
 	frm += OUI_SIZE; } while (0)
 
 #define WLAN_CRYPTO_SELECTOR(a, b, c, d) \
