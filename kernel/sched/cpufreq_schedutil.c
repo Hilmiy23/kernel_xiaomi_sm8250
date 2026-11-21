@@ -434,28 +434,26 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	unsigned long max_cap;
 	unsigned int next_f;
 
+	/* Serialize with fast-switch updates from sugov_limits(). */
+	raw_spin_lock(&sg_policy->update_lock);
+
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
 
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
-		return;
+		goto unlock;
 
 	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
 
 	if (!sugov_update_next_freq(sg_policy, time, next_f))
-		return;
+		goto unlock;
 
-	/*
-	 * This code runs under rq->lock for the target CPU, so it won't run
-	 * concurrently on two different CPUs for the same target and it is not
-	 * necessary to acquire the lock in the fast switch case.
-	 */
-	if (sg_policy->policy->fast_switch_enabled) {
+	if (sg_policy->policy->fast_switch_enabled)
 		cpufreq_driver_fast_switch(sg_policy->policy, next_f);
-	} else {
-		raw_spin_lock(&sg_policy->update_lock);
+	else
 		sugov_deferred_update(sg_policy);
-		raw_spin_unlock(&sg_policy->update_lock);
-	}
+
+unlock:
+	raw_spin_unlock(&sg_policy->update_lock);
 }
 
 static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
