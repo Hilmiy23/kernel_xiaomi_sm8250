@@ -133,7 +133,8 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 		 * specifically wants that to happen on every update of the
 		 * policy limits.
 		 */
-		if (cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
+		if (next_freq != sg_policy->next_freq ||
+		    cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			goto must_update;
 	}
 
@@ -153,7 +154,7 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 
 	if (next_freq < sg_policy->next_freq &&
 	    sugov_should_rate_limit(sg_policy, time)) {
-		/* The cached raw target must describe the committed frequency. */
+		/* Retry this raw target after the downscale delay. */
 		sg_policy->cached_raw_freq = UINT_MAX;
 		return false;
 	}
@@ -902,6 +903,8 @@ static void sugov_limits(struct cpufreq_policy *policy)
 		 */
 		freq = cpufreq_driver_resolve_freq(policy, freq);
 
+		/* Policy limits must be applied without the downscale delay. */
+		sg_policy->need_freq_update = true;
 		if (sugov_update_next_freq(sg_policy, now, freq)) {
 			sg_policy->cached_raw_freq = freq;
 			cpufreq_driver_fast_switch(sg_policy->policy, freq);
