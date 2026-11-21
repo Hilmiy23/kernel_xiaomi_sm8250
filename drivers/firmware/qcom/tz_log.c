@@ -466,12 +466,13 @@ static uint64_t qseelog_shmbridge_handle;
 static struct encrypted_log_info enc_qseelog_info;
 static struct encrypted_log_info enc_tzlog_info;
 
-static int tzdbg_request_encrypted_log(dma_addr_t buf_paddr,
-				       size_t len, uint32_t log_id);
 /*
  * Debugfs data structure and functions
  */
 #ifdef CONFIG_DEBUG_FS
+static int tzdbg_request_encrypted_log(dma_addr_t buf_paddr,
+				       size_t len, uint32_t log_id);
+
 static int _disp_tz_general_stats(void)
 {
 	int len = 0;
@@ -1525,7 +1526,7 @@ static int tzdbg_get_tz_version(void)
 
 	version = desc.ret[0];
 
-	pr_warn("tz diag version is %x\n", version);
+	pr_warn("tz diag version is %llx\n", version);
 	if (
 	(((version >> TZBSP_FVER_MAJOR_SHIFT) & TZBSP_FVER_MAJOR_MINOR_MASK)
 			== TZBSP_DIAG_MAJOR_VERSION_V9) &&
@@ -1552,7 +1553,7 @@ static void tzdbg_encrypted_log_init(void)
 		pr_err("scm_call QUERY_ENCR_LOG_FEATURE failed ret %d\n", ret);
 		tzdbg.is_encrypted_log_enabled = false;
 	} else {
-		pr_info("encrypted qseelog enabled is %d\n", desc.ret[0]);
+		pr_info("encrypted qseelog enabled is %llu\n", desc.ret[0]);
 		tzdbg.is_encrypted_log_enabled = desc.ret[0];
 	}
 }
@@ -1655,7 +1656,7 @@ static int tz_log_probe(struct platform_device *pdev)
 	ret = tzdbg_allocate_encrypted_log_buf(pdev);
 	if (ret) {
 		dev_err(&pdev->dev,
-			"Failed to allocate encrypted log buffer\n",
+			"%s: Failed to allocate encrypted log buffer\n",
 			__func__);
 		goto exit_free_qsee_log_buf;
 	}
