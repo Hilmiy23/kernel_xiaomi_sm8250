@@ -24,6 +24,7 @@
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  */
 #include <linux/module.h>
+#include <linux/arch_topology.h>
 #include <linux/thermal.h>
 #include <linux/cpufreq.h>
 #include <linux/err.h>
@@ -107,6 +108,20 @@ static LIST_HEAD(cpufreq_cdev_list);
 
 /* Below code defines functions to be used for cpufreq as cooling device */
 
+static void update_thermal_pressure(struct cpufreq_policy *policy,
+				   unsigned long clipped_freq)
+{
+	unsigned long max_capacity = arch_scale_cpu_capacity(policy->cpu);
+	unsigned long capacity;
+
+	clipped_freq = min_t(unsigned long, clipped_freq,
+			     policy->cpuinfo.max_freq);
+	capacity = clipped_freq * max_capacity / policy->cpuinfo.max_freq;
+	arch_set_thermal_pressure_source(policy->related_cpus,
+					 max_capacity - capacity,
+					 THERMAL_PRESSURE_SW);
+}
+
 /**
  * cpufreq_thermal_notifier - notifier callback for cpufreq policy change.
  * @nb:	struct notifier_block * with callback info.
@@ -156,6 +171,7 @@ static int cpufreq_thermal_notifier(struct notifier_block *nb,
 			clipped_freq = cpufreq_cdev->clipped_freq;
 	}
 	cpufreq_verify_within_limits(policy, floor_freq, clipped_freq);
+	update_thermal_pressure(policy, clipped_freq);
 	mutex_unlock(&cooling_list_lock);
 
 	return NOTIFY_OK;
@@ -423,8 +439,6 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
 	unsigned int clip_freq;
-	struct cpumask *cpus;
-	unsigned long max_capacity, capacity;
 
 	/* Request state should be less than max_level */
 	if (WARN_ON(state > cpufreq_cdev->max_level))
@@ -437,12 +451,6 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 	clip_freq = get_state_freq(cpufreq_cdev, state);
 	cpufreq_cdev->cpufreq_state = state;
 	cpufreq_cdev->clipped_freq = clip_freq;
-
-	cpus = cpufreq_cdev->policy->related_cpus;
-	max_capacity = arch_scale_cpu_capacity(cpumask_first(cpus));
-	capacity = clip_freq * max_capacity;
-	capacity /= cpufreq_cdev->policy->cpuinfo.max_freq;
-	arch_set_thermal_pressure(cpus, max_capacity - capacity);
 
 	/* Check if the device has a platform mitigation function that
 	 * can handle the CPU freq mitigation, if not, notify cpufreq
@@ -853,6 +861,8 @@ EXPORT_SYMBOL(cpufreq_platform_cooling_register);
 void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 {
 	struct cpufreq_cooling_device *cpufreq_cdev;
+	struct cpufreq_cooling_device *other;
+	unsigned long clipped_freq = ULONG_MAX;
 	bool last;
 
 	if (!cdev)
@@ -862,6 +872,12 @@ void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 
 	mutex_lock(&cooling_list_lock);
 	list_del(&cpufreq_cdev->node);
+	list_for_each_entry(other, &cpufreq_cdev_list, node) {
+		if (other->policy == cpufreq_cdev->policy)
+			clipped_freq = min_t(unsigned long, clipped_freq,
+						other->clipped_freq);
+	}
+	update_thermal_pressure(cpufreq_cdev->policy, clipped_freq);
 	/* Unregister the notifier for the last cpufreq cooling device */
 	last = list_empty(&cpufreq_cdev_list);
 	mutex_unlock(&cooling_list_lock);

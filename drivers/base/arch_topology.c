@@ -13,6 +13,7 @@
 #include <linux/device.h>
 #include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sched/topology.h>
 #include <linux/sched/sysctl.h>
@@ -88,14 +89,37 @@ void topology_set_cpu_scale(unsigned int cpu, unsigned long capacity)
 }
 
 DEFINE_PER_CPU(unsigned long, thermal_pressure);
+static DEFINE_PER_CPU(unsigned long[NR_THERMAL_PRESSURE_SOURCES], thermal_sources);
+static DEFINE_RAW_SPINLOCK(thermal_pressure_lock);
+
+void arch_set_thermal_pressure_source(const struct cpumask *cpus,
+				      unsigned long pressure,
+				      enum thermal_pressure_source source)
+{
+	unsigned long flags;
+	int cpu;
+
+	if (WARN_ON_ONCE((unsigned int)source >= NR_THERMAL_PRESSURE_SOURCES))
+		return;
+
+	/* Limits constrain the same capacity; keep the strongest one. */
+	raw_spin_lock_irqsave(&thermal_pressure_lock, flags);
+	for_each_cpu(cpu, cpus) {
+		unsigned long *sources = per_cpu(thermal_sources, cpu);
+
+		sources[source] = pressure;
+		WRITE_ONCE(per_cpu(thermal_pressure, cpu),
+			   max(sources[THERMAL_PRESSURE_HW],
+			       sources[THERMAL_PRESSURE_SW]));
+	}
+	raw_spin_unlock_irqrestore(&thermal_pressure_lock, flags);
+}
 
 void arch_set_thermal_pressure(struct cpumask *cpus,
 			       unsigned long th_pressure)
 {
-	int cpu;
-
-	for_each_cpu(cpu, cpus)
-		WRITE_ONCE(per_cpu(thermal_pressure, cpu), th_pressure);
+	arch_set_thermal_pressure_source(cpus, th_pressure,
+					 THERMAL_PRESSURE_HW);
 }
 
 static ssize_t cpu_capacity_show(struct device *dev,

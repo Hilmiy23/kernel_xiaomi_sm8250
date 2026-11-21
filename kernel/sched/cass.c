@@ -225,10 +225,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
 
-		/* Keep capacity positive even under full thermal pressure. */
-		curr->cap_max = curr->cap_orig -
-			min_t(unsigned long, thermal_load_avg(rq),
-			      curr->cap_orig - 1);
+		/* Honor frequency ceilings without counting thermal limits twice. */
+		curr->cap_max = max(capacity_limit_of(cpu, thermal_load_avg(rq)),
+				    1UL);
 
 		/* Prefer the CPU that more closely meets the uclamp minimum */
 		if (best && curr->cap_max < uc_min &&

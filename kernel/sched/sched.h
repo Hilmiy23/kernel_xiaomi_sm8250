@@ -2366,6 +2366,20 @@ static inline unsigned long capacity_orig_of(int cpu)
 	return cpu_rq(cpu)->cpu_capacity_orig;
 }
 
+static inline unsigned long capacity_limit_of(int cpu, unsigned long pressure)
+{
+	unsigned long capacity = arch_scale_cpu_capacity(cpu);
+	unsigned long policy_capacity;
+
+	policy_capacity = capacity *
+		min_t(unsigned long, arch_scale_max_freq_capacity(NULL, cpu),
+		      SCHED_CAPACITY_SCALE);
+	policy_capacity >>= SCHED_CAPACITY_SHIFT;
+
+	/* A cooling limit may already be reflected in the policy maximum. */
+	return min(policy_capacity, capacity - min(capacity, pressure));
+}
+
 static inline unsigned long task_util(struct task_struct *p)
 {
 #ifdef CONFIG_SCHED_WALT
