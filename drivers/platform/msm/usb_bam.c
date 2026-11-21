@@ -2476,7 +2476,7 @@ static void usb_bam_work(struct work_struct *w)
 		spin_lock(&ctx->usb_bam_lock);
 		if (ctx->inactivity_timer_ms)
 			usb_bam_set_inactivity_timer(pipe_connect->bam_type);
-			spin_unlock(&ctx->usb_bam_lock);
+		spin_unlock(&ctx->usb_bam_lock);
 
 		if (pipe_connect->bam_mode == USB_BAM_DEVICE) {
 			/* A2 wakeup not from LPM (CONS was up) */

@@ -149,7 +149,6 @@ static int block2mtd_read(struct mtd_info *mtd, loff_t from, size_t len,
 	int index = from >> PAGE_SHIFT;
 	int offset = from & (PAGE_SIZE-1);
 	int cpylen;
-	int ret;
 
 	while (len) {
 		if ((offset + len) > PAGE_SIZE)
