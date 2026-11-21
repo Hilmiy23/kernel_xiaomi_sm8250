@@ -140,7 +140,7 @@ kernel/configs/android-*.cfg
 # Tech package directories
 #techpack/
 out/
-build.sh
+/build/
 dtbo_build.sh
 
 # Installed by the selected KernelSU setup script
