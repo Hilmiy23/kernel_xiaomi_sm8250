@@ -151,12 +151,22 @@ config INLINE_OPTIMIZATION
 	  this option informs the compiler to optimize inlining. Whether to
 	  inline for performance or reduced size is controlled via the
 	  optimize for size (CC_OPTIMIZE_FOR_SIZE) or optimize for
-	  performance (CC_OPTIMIZE_FOR_PERFORMANCE) configs.
+	  performance (CC_OPTIMIZE_FOR_PERFORMANCE or
+	  CC_OPTIMIZE_FOR_PERFORMANCE_O3) configs.
+
+config GRAPHITE
+	bool "Use GCC Graphite loop optimizations"
+	depends on CC_IS_GCC
+	depends on $(cc-option,-O3 -fgraphite -fgraphite-identity -floop-nest-optimize)
+	help
+	  Enable GCC's Graphite polyhedral loop optimizer with
+	  -fgraphite, -fgraphite-identity and -floop-nest-optimize. This
+	  requires a GCC toolchain built with ISL support.
 
 config POLLY_CLANG
 	bool "Use Clang Polly optimizations"
 	default y
-#	depends on CC_IS_CLANG && $(cc-option, -mllvm -polly)
+	depends on CC_IS_CLANG
 #	depends on !COMPILE_TEST
 	help
 	  This option enables Clang's polyhedral loop optimizer known as
@@ -1466,15 +1476,21 @@ choice
 config CC_OPTIMIZE_FOR_PERFORMANCE
 	bool "Optimize for performance"
 	help
-	  This is the default optimization level for the kernel, building
-	  with the "-O2" compiler flag for best performance and most
-	  helpful compile-time warnings.
+	  This is the default optimization level for the kernel. GCC builds
+	  with "-O2", while Clang builds with "-O3".
+
+config CC_OPTIMIZE_FOR_PERFORMANCE_O3
+	bool "Optimize more aggressively for performance (-O3)"
+	help
+	  Build the kernel with the "-O3" compiler flag. This enables more
+	  aggressive optimizations than GCC's default "-O2" level and may
+	  increase the kernel image size.
 
 config CC_OPTIMIZE_FOR_SIZE
 	bool "Optimize for size"
 	help
-	  Enabling this option will pass "-Os" instead of "-O2" to
-	  your compiler resulting in a smaller kernel.
+	  Enabling this option will pass "-Os" to your compiler, resulting
+	  in a smaller kernel.
 
 	  If unsure, say N.
 

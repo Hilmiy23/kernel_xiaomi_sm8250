@@ -23,10 +23,16 @@
 #endif
 
 #ifndef cond_syscall
+#ifdef CONFIG_LTO_GCC
+/* GCC LTO must see weak syscall aliases rather than opaque assembler. */
+#define cond_syscall(x) \
+	long __attribute__((weak, alias("sys_ni_syscall"))) x(void);
+#else
 #define cond_syscall(x)	asm(				\
 	".weak " __stringify(x) "\n\t"			\
 	".set  " __stringify(x) ","			\
 		 __stringify(sys_ni_syscall))
+#endif
 #endif
 
 #ifndef SYSCALL_ALIAS

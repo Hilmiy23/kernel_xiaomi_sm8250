@@ -30,6 +30,12 @@ CFLAGS_atomic_ll_sc.o	:= -ffixed-x1 -ffixed-x2        		\
 		   -fcall-saved-x13 -fcall-saved-x14 -fcall-saved-x15	\
 		   -fcall-saved-x18 -fomit-frame-pointer
 CFLAGS_REMOVE_atomic_ll_sc.o := -pg
+# Assembly calls these helpers using their private callee-saved register ABI.
+# Keep this compilation unit native so GCC LTO cannot discard the helpers or
+# merge its per-file register flags with ordinary kernel code.
+ifdef CONFIG_LTO_GCC
+CFLAGS_REMOVE_atomic_ll_sc.o += $(CC_FLAGS_LTO)
+endif
 GCOV_PROFILE_atomic_ll_sc.o	:= n
 KASAN_SANITIZE_atomic_ll_sc.o	:= n
 KCOV_INSTRUMENT_atomic_ll_sc.o	:= n

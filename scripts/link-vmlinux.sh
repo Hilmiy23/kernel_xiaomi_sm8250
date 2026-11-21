@@ -70,10 +70,14 @@ modpost_link()
 {
 	local objects
 	local lds=""
+	local no_whole_archive="--no-whole-archive"
+
+	# GCC LTO must see all library objects, including references from asm.
+	[ -n "${CONFIG_LTO_GCC}" ] && no_whole_archive=""
 
 	objects="--whole-archive				\
 		${KBUILD_VMLINUX_OBJS}				\
-		--no-whole-archive					\
+		${no_whole_archive}				\
 		--start-group						\
 		${KBUILD_VMLINUX_LIBS}				\
 		--end-group"
@@ -90,11 +94,13 @@ modpost_link()
 		# This might take a while, so indicate that we're doing
 		# an LTO link
 		info LTO ${1}
+	elif [ -n "${CONFIG_LTO_GCC}" ]; then
+		info LTO ${1}
 	else
 		info LD ${1}
 	fi
 
-	${LD} ${KBUILD_LDFLAGS} -r -o ${1} ${lds} ${objects}
+	${LDFINAL} ${KBUILD_LDFLAGS} -r -o ${1} ${lds} ${objects}
 }
 
 # Link of vmlinux
@@ -104,25 +110,32 @@ vmlinux_link()
 {
 	local lds="${objtree}/${KBUILD_LDS}"
 	local objects
+	local no_whole_archive="--no-whole-archive"
+
+	[ -n "${CONFIG_LTO_GCC}" ] && no_whole_archive=""
 
 	if [ "${SRCARCH}" != "um" ]; then
-		if [ -n "${CONFIG_LTO_CLANG}" ]; then
+		if [ -n "${CONFIG_LTO}" ]; then
 			# Use vmlinux.o instead of performing the slow LTO
-			# link again.
+			# link again. GCC used -flinker-output=nolto-rel above,
+			# so this object already contains native code as well.
+			# RTIC data is generated after the relocatable link.
 			objects="--whole-archive	\
 				vmlinux.o 				\
 				--no-whole-archive		\
+				${RTIC_MP_O}			\
 				${1}"
 		else
 			objects="--whole-archive	\
 				${KBUILD_VMLINUX_OBJS}	\
-				--no-whole-archive		\
+				${no_whole_archive}		\
 				--start-group			\
 				${KBUILD_VMLINUX_LIBS}	\
 				--end-group
 				${1}"
 		fi
 
+		# LTO has already emitted native code into vmlinux.o.
 		${LD} ${KBUILD_LDFLAGS} ${LDFLAGS_vmlinux} -o ${2}	\
 			-T ${lds} ${objects}
 	else

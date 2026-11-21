@@ -19,10 +19,13 @@ obj-vdso := $(addprefix $(obj)/, $(obj-vdso))
 
 ldflags-y := -shared -nostdlib -soname=linux-vdso.so.1 --hash-style=sysv \
 		--build-id -n -T
-ccflags-y += $(DISABLE_LTO)
+# The vDSO is a standalone shared image, not part of the kernel's LTO unit.
+KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))
+LDFINAL := $(LD)
 
 ccflags-y := -fno-common -fno-builtin -fno-stack-protector -ffixed-x18
 ccflags-y += -DDISABLE_BRANCH_PROFILING
+ccflags-y += $(call cc-option,-fno-whole-program)
 
 VDSO_LDFLAGS := -Bsymbolic
 

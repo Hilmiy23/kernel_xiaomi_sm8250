@@ -67,9 +67,17 @@ ifeq ($(CONFIG_LD_IS_LLD), y)
 KBUILD_LDFLAGS  += -mllvm -mcpu=cortex-a55
 endif
 else
-KBUILD_CFLAGS   += -mcpu=cortex-a77.cortex-a55
-KBUILD_AFLAGS   += -mcpu=cortex-a77.cortex-a55
+# GCC has an A76/A55 scheduling model, but even GCC 17 does not provide
+# an A77/A55 model. Probe it first for toolchains which may add one.
+kona-gcc-cpu := $(call cc-option,-mcpu=cortex-a77.cortex-a55,$(call cc-option,-mcpu=cortex-a76.cortex-a55))
+KBUILD_CFLAGS   += $(kona-gcc-cpu)
+KBUILD_AFLAGS   += $(kona-gcc-cpu)
 endif
+endif
+
+# Outlined atomic helpers live in libgcc, which the kernel does not link.
+ifeq ($(cc-name),gcc)
+KBUILD_CFLAGS += $(call cc-option,-mno-outline-atomics)
 endif
 
 KBUILD_CFLAGS	+= -fno-asynchronous-unwind-tables

@@ -121,6 +121,11 @@
  */
 #define __visible	__attribute__((externally_visible))
 
+#if GCC_VERSION >= 50000
+/* Keep initcalls in source order, including across GCC LTO partitions. */
+#define __noreorder __attribute__((no_reorder))
+#endif
+
 /* gcc version specific checks */
 
 #if GCC_VERSION >= 40900 && !defined(__CHECKER__)

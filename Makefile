@@ -696,9 +696,15 @@ KBUILD_LDFLAGS  += -mllvm -enable-ml-inliner=release
 KBUILD_CFLAGS   += -mllvm -ml-inliner-model-selector=arm64-mixed
 KBUILD_LDFLAGS  += -mllvm -ml-inliner-model-selector=arm64-mixed
 else
+ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3
+KBUILD_CFLAGS   += -O3
+KBUILD_AFLAGS   += -O3
+KBUILD_LDFLAGS  += -O3
+else
 KBUILD_CFLAGS   += -O2
 KBUILD_AFLAGS   += -O2
 KBUILD_LDFLAGS  += -O2
+endif
 
 ifdef CONFIG_INLINE_OPTIMIZATION
 ifdef CONFIG_CC_IS_CLANG
@@ -751,6 +757,16 @@ stackp-flags-$(CONFIG_STACKPROTECTOR)             := -fstack-protector
 stackp-flags-$(CONFIG_STACKPROTECTOR_STRONG)      := -fstack-protector-strong
 
 KBUILD_CFLAGS += $(stackp-flags-y)
+
+ifdef CONFIG_CC_IS_GCC
+GCC_OPTIMIZATION_FLAGS := $(call cc-option,-fno-semantic-interposition)
+KBUILD_CFLAGS += $(GCC_OPTIMIZATION_FLAGS)
+endif
+
+ifdef CONFIG_GRAPHITE
+GRAPHITE_FLAGS := -fgraphite -fgraphite-identity -floop-nest-optimize
+KBUILD_CFLAGS += $(GRAPHITE_FLAGS)
+endif
 
 ifeq ($(cc-name),clang)
 ifdef CONFIG_POLLY_CLANG
@@ -806,8 +822,10 @@ KBUILD_CFLAGS += $(call cc-disable-warning, unused-but-set-variable)
 
 ifdef CONFIG_LTO_CLANG
 KBUILD_LDFLAGS += -O3 --lto-O3 --strip-debug
-else
+else ifeq ($(cc-name),clang)
 KBUILD_LDFLAGS += -O3 --strip-debug
+else
+KBUILD_LDFLAGS += --strip-debug
 endif
 
 KBUILD_CFLAGS += $(call cc-disable-warning, unused-const-variable)
@@ -934,6 +952,23 @@ CC_FLAGS_SCS	:= -fsanitize=shadow-call-stack
 KBUILD_CFLAGS	+= $(CC_FLAGS_SCS)
 export CC_FLAGS_SCS
 endif
+
+# GCC's linker plugin must run through the compiler driver. Keep its LTO
+# flags in CC_FLAGS_LTO so standalone images (EFI stub/vDSO) can remove them.
+ifdef CONFIG_LTO_GCC
+CC_FLAGS_LTO	:= -flto=jobserver -fno-fat-lto-objects \
+		   -fuse-linker-plugin -fwhole-program -fipa-pta
+LTO_LDFLAGS	:= $(CC_FLAGS_LTO) $(GCC_OPTIMIZATION_FLAGS) $(GRAPHITE_FLAGS) \
+		   -flinker-output=nolto-rel
+LDFINAL		:= $(CONFIG_SHELL) $(srctree)/scripts/gcc-ld $(LTO_LDFLAGS)
+AR		:= $(CROSS_COMPILE)gcc-ar
+NM		:= $(CROSS_COMPILE)gcc-nm
+DISABLE_LTO	:= -fno-lto
+export DISABLE_LTO
+else
+LDFINAL		:= $(LD)
+endif
+export LDFINAL
 
 ifdef CONFIG_LTO_CLANG
 ifdef CONFIG_LTO_CLANG_THIN

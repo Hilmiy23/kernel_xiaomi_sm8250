@@ -33,8 +33,9 @@ KASAN_SANITIZE_kcov.o := n
 CFLAGS_kcov.o := $(call cc-option, -fno-conserve-stack -fno-stack-protector)
 
 ifndef CONFIG_CFI_CLANG
-# cond_syscall is currently not gcc LTO compatible
+ifndef CONFIG_LTO_GCC
 CFLAGS_sys_ni.o = $(DISABLE_LTO)
+endif
 endif
 
 # Don't instrument error handlers
