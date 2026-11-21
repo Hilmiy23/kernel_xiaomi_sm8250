@@ -1880,6 +1880,7 @@ static int packet_sendmsg_spkt(struct socket *sock, struct msghdr *msg,
 	__be16 proto = 0;
 	int err;
 	int extra_len = 0;
+	char name[IFNAMSIZ] = {0};
 
 	/*
 	 *	Get and verify the address.
@@ -1897,10 +1898,10 @@ static int packet_sendmsg_spkt(struct socket *sock, struct msghdr *msg,
 	 *	Find the device first to size check it
 	 */
 
-	saddr->spkt_device[sizeof(saddr->spkt_device) - 1] = 0;
+	memcpy(name, saddr->spkt_device, sizeof(saddr->spkt_device) - 1);
 retry:
 	rcu_read_lock();
-	dev = dev_get_by_name_rcu(sock_net(sk), saddr->spkt_device);
+	dev = dev_get_by_name_rcu(sock_net(sk), name);
 	err = -ENODEV;
 	if (dev == NULL)
 		goto out_unlock;
