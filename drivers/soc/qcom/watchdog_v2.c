@@ -32,7 +32,7 @@
 #include <linux/cpumask.h>
 #include <uapi/linux/sched/types.h>
 #ifdef CONFIG_QCOM_INITIAL_LOGBUF
-#include <linux/kallsyms.h>
+#include <linux/printk.h>
 #include <linux/math64.h>
 #endif
 
@@ -64,7 +64,7 @@ typedef int (*compare_t) (const void *lhs, const void *rhs);
 
 static struct delayed_work log_buf_work;
 static char *init_log_buf;
-static unsigned int *log_buf_size;
+static unsigned int log_buf_size;
 static dma_addr_t log_buf_paddr;
 #endif
 
@@ -683,8 +683,9 @@ static struct notifier_block wdog_cpu_pm_nb = {
 static void log_buf_remove(void)
 {
 	flush_delayed_work(&log_buf_work);
-	dma_free_coherent(wdog_data->dev, *log_buf_size,
-			  init_log_buf, log_buf_paddr);
+	if (init_log_buf)
+		dma_free_coherent(wdog_data->dev, log_buf_size,
+				  init_log_buf, log_buf_paddr);
 }
 #else
 static void log_buf_remove(void) { return; }
@@ -801,7 +802,7 @@ static void minidump_reg_init_log_buf(void)
 	strlcpy(md_entry.name, "KBOOT_LOG", sizeof(md_entry.name));
 	md_entry.virt_addr = (uintptr_t)init_log_buf;
 	md_entry.phys_addr = log_buf_paddr;
-	md_entry.size = *log_buf_size;
+	md_entry.size = log_buf_size;
 	md_entry.id = MINIDUMP_DEFAULT_ID;
 	if (msm_minidump_add_region(&md_entry) < 0)
 		pr_err("Failed to add init_log_buf in Minidump\n");
@@ -809,21 +810,15 @@ static void minidump_reg_init_log_buf(void)
 
 static void log_buf_work_fn(struct work_struct *work)
 {
-	char **addr = NULL;
+	char *addr = log_buf_addr_get();
 
-	addr = (char **)kallsyms_lookup_name("log_buf");
-	if (!addr) {
-		dev_err(wdog_data->dev, "log_buf symbol not found\n");
+	log_buf_size = log_buf_len_get();
+	if (!addr || !log_buf_size) {
+		dev_err(wdog_data->dev, "printk buffer is unavailable\n");
 		goto out;
 	}
 
-	log_buf_size = (unsigned int *)kallsyms_lookup_name("log_buf_len");
-	if (!log_buf_size) {
-		dev_err(wdog_data->dev, "log_buf_len symbol not found\n");
-		goto out;
-	}
-
-	init_log_buf = dma_alloc_coherent(wdog_data->dev, *log_buf_size,
+	init_log_buf = dma_alloc_coherent(wdog_data->dev, log_buf_size,
 					  &log_buf_paddr, GFP_KERNEL);
 	if (!init_log_buf) {
 		dev_err(wdog_data->dev, "log_buf dma_alloc_coherent failed\n");
@@ -831,7 +826,7 @@ static void log_buf_work_fn(struct work_struct *work)
 	}
 
 	minidump_reg_init_log_buf();
-	memcpy(init_log_buf, *addr, (size_t)(*log_buf_size));
+	memcpy(init_log_buf, addr, log_buf_size);
 	pr_info("boot log copy done\n");
 out:
 	return;
