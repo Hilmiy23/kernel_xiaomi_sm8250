@@ -376,6 +376,17 @@
 		#size-cells = <2>;
 		ranges;
 
+		ramoops: ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xb0000000 0x0 0x400000>;
+			record-size = <0x100000>;
+			console-size = <0x100000>;
+			pmsg-size = <0x100000>;
+			ftrace-size = <0x0>;
+			ecc-size = <0x0>;
+			no-map;
+		};
+
 		hyp_mem: hyp_region@80000000 {
 			no-map;
 			reg = <0x0 0x80000000 0x0 0x600000>;
