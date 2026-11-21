@@ -5386,7 +5386,7 @@ int q6asm_enc_cfg_blk_pcm_v2(struct audio_client *ac,
 		bool use_default_chmap, bool use_back_flavor, u8 *channel_map)
 {
 	struct asm_multi_channel_pcm_enc_cfg_v2  enc_cfg;
-	u8 *channel_mapping;
+	u8 channel_mapping[PCM_FORMAT_MAX_NUM_CHANNEL_V8] = {0};
 	u32 frames_per_buf = 0;
 
 	int rc = 0;
@@ -5419,9 +5419,6 @@ int q6asm_enc_cfg_blk_pcm_v2(struct audio_client *ac,
 	enc_cfg.bits_per_sample = bits_per_sample;
 	enc_cfg.sample_rate = rate;
 	enc_cfg.is_signed = 1;
-	channel_mapping = enc_cfg.channel_mapping;
-
-	memset(channel_mapping, 0, PCM_FORMAT_MAX_NUM_CHANNEL);
 
 	if (use_default_chmap) {
 		pr_debug("%s: setting default channel map for %d channels",
@@ -5437,6 +5434,9 @@ int q6asm_enc_cfg_blk_pcm_v2(struct audio_client *ac,
 		memcpy(channel_mapping, channel_map,
 			PCM_FORMAT_MAX_NUM_CHANNEL);
 	}
+
+	memcpy(enc_cfg.channel_mapping, channel_mapping,
+	       sizeof(enc_cfg.channel_mapping));
 
 	rc = apr_send_pkt(ac->apr, (uint32_t *) &enc_cfg);
 	if (rc < 0) {
