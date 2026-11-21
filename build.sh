@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Build the Poco F4 (munch) kernel with Android Clang.
+# Build the Poco F4 (munch) kernel with Android Clang or Eva GCC.
 set -Eeuo pipefail
 trap 'printf "[ERROR] Build failed at line %s (exit %s).\n" "$LINENO" "$?" >&2' ERR
 
 usage() {
     cat <<'HELP'
-Usage: ./build.sh [sukisu|ksu|xxksu] [clean]
+Usage: ./build.sh [clang|gcc] [sukisu|ksu|xxksu] [clean] [config-only] [no-lto]
 
+  clang, gcc   Select the compiler (default: clang).
+  config-only  Configure without compiling.
+  no-lto       Disable link-time optimization.
   sukisu, ksu  Build with SukiSU-Ultra (default ref: nongki).
   xxksu        Build with backslashxx/KernelSU (default ref: master).
   clean        Remove out/ before configuring and building.
@@ -15,12 +18,17 @@ Usage: ./build.sh [sukisu|ksu|xxksu] [clean]
 With no flavor selected, build without KernelSU.
 Environment overrides:
   JOBS           Parallel make jobs (default: nproc; 12 on a 6-core/12-thread CPU).
-  TOOLCHAIN_DIR  Clang directory (default: $HOME/toolchains/clang-r614150).
+  TOOLCHAIN_DIR  Compiler directory (defaults to the selected toolchain).
+  GCC_ROOT       Eva GCC directory (default: $HOME/toolchains/eva-gcc/gcc-arm64).
+  OUT_DIR        Output directory (default: out for Clang, out/gcc for GCC).
+  DIST_DIR       Artifact directory (default: build for Clang, build/gcc for GCC).
   SUKISU_REF     SukiSU branch or tag.
   XXKSU_REF      KernelSU branch or tag.
 
-Example: JOBS=12 ./build.sh sukisu clean
-Build products: build/Image and build/dtb. Full log: out/build.log.
+Example: JOBS=12 ./build.sh gcc sukisu
+GCC enables LTO and Graphite. Use no-lto for a conventional GCC build.
+Clang products: build/Image and build/dtb; log: out/build.log.
+GCC products: build/gcc/Image and build/gcc/dtb; log: out/gcc/build.log.
 HELP
 }
 
@@ -31,12 +39,25 @@ die() {
 
 KSU_FLAVOR=none
 CLEAN_BUILD=0
+COMPILER=clang
+COMPILER_SELECTED=0
+CONFIG_ONLY=0
+USE_LTO=1
 for arg in "$@"; do
     case "$arg" in
         -h|--help)
             usage
             exit 0
             ;;
+        clang|gcc)
+            if [[ "$COMPILER_SELECTED" -eq 1 && "$COMPILER" != "$arg" ]]; then
+                die 'Select only one compiler: clang or gcc.'
+            fi
+            COMPILER="$arg"
+            COMPILER_SELECTED=1
+            ;;
+        config-only) CONFIG_ONLY=1 ;;
+        no-lto) USE_LTO=0 ;;
         ksu|sukisu|xxksu)
             flavor="$arg"
             [[ "$flavor" != ksu ]] || flavor=sukisu
@@ -66,15 +87,30 @@ export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-$(hostname)}"
 
 JOBS="${JOBS-$(nproc)}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die 'JOBS must be a positive integer.'
-TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-${HOME}/toolchains/clang-r614150}"
-[[ -d "$TOOLCHAIN_DIR" ]] || die "Clang directory not found: $TOOLCHAIN_DIR"
+if [[ "$COMPILER" = gcc ]]; then
+    TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-${GCC_ROOT:-${HOME}/toolchains/eva-gcc/gcc-arm64}}"
+    GCC_PREFIX="${CROSS_COMPILE:-aarch64-elf-}"
+    COMPAT_PREFIX="${CROSS_COMPILE_COMPAT:-arm-linux-gnueabi-}"
+    COMPILER_TOOLS=(gcc ld gcc-ar gcc-nm objcopy objdump strip readelf)
+else
+    TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-${HOME}/toolchains/clang-r614150}"
+    COMPILER_TOOLS=(clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf llvm-size)
+fi
+[[ -d "$TOOLCHAIN_DIR" ]] || die "Compiler directory not found: $TOOLCHAIN_DIR"
 TOOLCHAIN_DIR="$(cd -- "$TOOLCHAIN_DIR" && pwd -P)"
-for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf llvm-size; do
-    [[ -x "$TOOLCHAIN_DIR/bin/$tool" ]] || die "Missing tool: $TOOLCHAIN_DIR/bin/$tool"
-done
 export PATH="$TOOLCHAIN_DIR/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLCHAIN_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export BUILD_CC="$TOOLCHAIN_DIR/bin/clang"
+for tool in "${COMPILER_TOOLS[@]}"; do
+    if [[ "$COMPILER" = gcc ]]; then tool="${GCC_PREFIX}${tool}"; fi
+    command -v "$tool" >/dev/null 2>&1 || die "Missing tool: $tool"
+done
+if [[ "$COMPILER" = gcc ]]; then
+    export BUILD_CC="${GCC_PREFIX}gcc"
+    command -v "${COMPAT_PREFIX}gcc" >/dev/null 2>&1 || die "Missing tool: ${COMPAT_PREFIX}gcc"
+    command -v "${COMPAT_PREFIX}ld" >/dev/null 2>&1 || die "Missing tool: ${COMPAT_PREFIX}ld"
+else
+    export BUILD_CC="$TOOLCHAIN_DIR/bin/clang"
+fi
 
 # Fail before cleaning or fetching sources; install missing packages explicitly.
 for tool in git make gcc g++ bc bison flex perl python3 cpio openssl lz4 dtc tee; do
@@ -82,40 +118,46 @@ for tool in git make gcc g++ bc bison flex perl python3 cpio openssl lz4 dtc tee
 done
 COMPILER_VERSION="$("$BUILD_CC" --version)"
 
-OUT_DIR="$KERNEL_ROOT/out"
-BUILD_DIR="$KERNEL_ROOT/build"
+if [[ "$COMPILER" = gcc ]]; then
+    OUT_DIR="${OUT_DIR:-$KERNEL_ROOT/out/gcc}"
+    BUILD_DIR="${DIST_DIR:-$KERNEL_ROOT/build/gcc}"
+else
+    OUT_DIR="${OUT_DIR:-$KERNEL_ROOT/out}"
+    BUILD_DIR="${DIST_DIR:-$KERNEL_ROOT/build}"
+fi
+OUT_DIR="$(realpath -m -- "$OUT_DIR")"
+BUILD_DIR="$(realpath -m -- "$BUILD_DIR")"
+[[ "$OUT_DIR" != / && "$OUT_DIR" != "$KERNEL_ROOT" && "$KERNEL_ROOT" != "$OUT_DIR/"* ]] || die 'OUT_DIR must not be the source directory or its ancestor.'
 if [[ "$CLEAN_BUILD" -eq 1 ]]; then
     printf '[INFO] Removing %s for a clean build.\n' "$OUT_DIR"
     rm -rf -- "$OUT_DIR"
 fi
 mkdir -p -- "$OUT_DIR" "$BUILD_DIR"
 exec > >(tee "$OUT_DIR/build.log") 2>&1
-printf '[INFO] Building munch; KernelSU: %s; parallel jobs: %s\n' "$KSU_FLAVOR" "$JOBS"
+printf '[INFO] Building munch with %s; KernelSU: %s; parallel jobs: %s\n' "$COMPILER" "$KSU_FLAVOR" "$JOBS"
 printf '%s\n' "$COMPILER_VERSION"
-
-git submodule update --init --recursive
 
 # Arrays preserve each make argument, including paths containing spaces.
 BUILD_OPTIONS=(
-    -C "$KERNEL_ROOT"
-    "O=$OUT_DIR"
-    "-j$JOBS"
-    ARCH=arm64
-    CROSS_COMPILE=aarch64-linux-gnu-
-    HOSTCC=gcc
-    HOSTCXX=g++
-    CC=clang
-    LD=ld.lld
-    AR=llvm-ar
-    NM=llvm-nm
-    OBJCOPY=llvm-objcopy
-    OBJDUMP=llvm-objdump
-    STRIP=llvm-strip
-    LLVM=1
-    LLVM_IAS=1
-    CLANG_TRIPLE=aarch64-linux-gnu-
-    KCFLAGS=-w
+    -C "$KERNEL_ROOT" "O=$OUT_DIR" "-j$JOBS" ARCH=arm64
+    HOSTCC=gcc HOSTCXX=g++
 )
+if [[ "$COMPILER" = gcc ]]; then
+    BUILD_OPTIONS+=(
+        "CROSS_COMPILE=$GCC_PREFIX" "CROSS_COMPILE_COMPAT=$COMPAT_PREFIX"
+        "CC=${GCC_PREFIX}gcc" "LD=${GCC_PREFIX}ld"
+        "AR=${GCC_PREFIX}gcc-ar" "NM=${GCC_PREFIX}gcc-nm"
+        "OBJCOPY=${GCC_PREFIX}objcopy" "OBJDUMP=${GCC_PREFIX}objdump"
+        "STRIP=${GCC_PREFIX}strip" "READELF=${GCC_PREFIX}readelf"
+        LLVM= LLVM_IAS=
+    )
+else
+    BUILD_OPTIONS+=(
+        CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar
+        NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+        LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu-
+    )
+fi
 
 cleanup_kernelsu() {
     local setup="$KERNEL_ROOT/KernelSU/kernel/setup.sh"
@@ -150,11 +192,25 @@ prepare_kernelsu() {
 
     cleanup_kernelsu
     printf '[INFO] Preparing %s from %s (%s).\n' "$KSU_FLAVOR" "$repo" "$ref"
-    git clone --depth=1 --single-branch --branch "$ref" "$repo" "$KERNEL_ROOT/KernelSU"
+    if [[ "$KSU_FLAVOR" = sukisu ]]; then
+        git clone --branch "$ref" "$repo" "$KERNEL_ROOT/KernelSU"
+        git -C "$KERNEL_ROOT/KernelSU" rev-parse --verify --quiet \
+            'refs/remotes/origin/main^{commit}' >/dev/null ||
+            die 'SukiSU main history is missing; cannot calculate its kernel version.'
+    else
+        git clone --depth=1 --single-branch --branch "$ref" "$repo" "$KERNEL_ROOT/KernelSU"
+    fi
     bash "$KERNEL_ROOT/KernelSU/kernel/setup.sh" "$ref"
 }
 
 prepare_kernelsu
+if [[ "$KSU_FLAVOR" = sukisu ]]; then
+    BUILD_OPTIONS+=(
+        REPO_BRANCH=refs/remotes/origin/main
+        KSU_GITHUB_VERSION=
+        KSU_GITHUB_VERSION_COMMIT=
+    )
+fi
 make "${BUILD_OPTIONS[@]}" vendor/munch_defconfig
 
 case "$KSU_FLAVOR" in
@@ -164,6 +220,7 @@ case "$KSU_FLAVOR" in
     xxksu)
         scripts/config --file "$OUT_DIR/.config" \
             --enable KSU \
+            --disable KSU_MANUAL_HOOK \
             --enable KSU_TAMPER_SYSCALL_TABLE \
             --enable KSU_LSM_SECURITY_HOOKS \
             --enable KSU_FEATURE_SULOG \
@@ -177,8 +234,32 @@ case "$KSU_FLAVOR" in
             --enable KSU_HEURISTIC_IN_TREE_BUILD
         ;;
 esac
-if [[ "$KSU_FLAVOR" != none ]]; then
-    make "${BUILD_OPTIONS[@]}" olddefconfig
+if [[ "$COMPILER" = gcc ]]; then
+    scripts/config --file "$OUT_DIR/.config" \
+        --disable LTO_CLANG_THIN --disable LTO_CLANG_FULL \
+        --disable CFI_CLANG --disable SHADOW_CALL_STACK --disable POLLY_CLANG \
+        --disable CC_OPTIMIZE_FOR_PERFORMANCE --disable CC_OPTIMIZE_FOR_SIZE \
+        --enable GRAPHITE --enable CC_OPTIMIZE_FOR_PERFORMANCE_O3
+    if [[ "$USE_LTO" -eq 1 ]]; then
+        scripts/config --file "$OUT_DIR/.config" --disable LTO_NONE --enable LTO_GCC
+    else
+        scripts/config --file "$OUT_DIR/.config" --disable LTO_GCC --enable LTO_NONE
+    fi
+elif [[ "$USE_LTO" -eq 0 ]]; then
+    scripts/config --file "$OUT_DIR/.config" \
+        --disable LTO_CLANG_THIN --disable LTO_CLANG_FULL --enable LTO_NONE
+fi
+make "${BUILD_OPTIONS[@]}" olddefconfig
+if [[ "$COMPILER" = gcc ]]; then
+    grep -q '^CONFIG_CC_IS_GCC=y$' "$OUT_DIR/.config" || die 'Configuration did not select GCC.'
+    grep -q '^CONFIG_GRAPHITE=y$' "$OUT_DIR/.config" || die 'Graphite is unavailable in this GCC toolchain.'
+    if [[ "$USE_LTO" -eq 1 ]]; then
+        grep -q '^CONFIG_LTO_GCC=y$' "$OUT_DIR/.config" || die 'GCC LTO is unavailable for this configuration.'
+    fi
+fi
+if [[ "$CONFIG_ONLY" -eq 1 ]]; then
+    printf '[INFO] Configuration ready: %s/.config\n' "$OUT_DIR"
+    exit 0
 fi
 
 make "${BUILD_OPTIONS[@]}" Image dtbs
