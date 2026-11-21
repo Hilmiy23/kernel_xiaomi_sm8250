@@ -148,10 +148,15 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 	 * systems. A check for arch_scale_freq_invariant() is omitted here
 	 * because unconditionally rechecking the rate limit is cheaper.
 	 */
-	if (next_freq == sg_policy->next_freq ||
-	    (next_freq < sg_policy->next_freq &&
-	     sugov_should_rate_limit(sg_policy, time)))
+	if (next_freq == sg_policy->next_freq)
 		return false;
+
+	if (next_freq < sg_policy->next_freq &&
+	    sugov_should_rate_limit(sg_policy, time)) {
+		/* The cached raw target must describe the committed frequency. */
+		sg_policy->cached_raw_freq = UINT_MAX;
+		return false;
+	}
 
 must_update:
 	sg_policy->next_freq = next_freq;
