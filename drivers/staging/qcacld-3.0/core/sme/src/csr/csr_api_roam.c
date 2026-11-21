@@ -16345,7 +16345,7 @@ QDF_STATUS csr_send_join_req_msg(struct mac_context *mac, uint32_t sessionId,
 			ieLen =
 				csr_retrieve_rsn_ie(mac, sessionId, pProfile,
 						    pBssDescription, pIes,
-						    (tCsrRSNIe *) (wpaRsnIE));
+						    wpaRsnIE, DOT11F_IE_RSN_MAX_LEN);
 			csr_join_req->force_rsne_override =
 						pProfile->force_rsne_override;
 		}

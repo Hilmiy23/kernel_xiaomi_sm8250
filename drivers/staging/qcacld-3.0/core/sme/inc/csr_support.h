@@ -267,7 +267,8 @@ uint32_t csr_get11h_power_constraint(struct mac_context *mac_ctx,
 uint8_t csr_construct_rsn_ie(struct mac_context *mac, uint32_t sessionId,
 			     struct csr_roam_profile *pProfile,
 			     struct bss_description *pSirBssDesc,
-			     tDot11fBeaconIEs *pIes, tCsrRSNIe *pRSNIe);
+			     tDot11fBeaconIEs *pIes, uint8_t *rsn_ie,
+			     size_t rsn_ie_size);
 
 uint8_t csr_construct_wpa_ie(struct mac_context *mac, uint8_t session_id,
 			     struct csr_roam_profile *pProfile,
@@ -298,13 +299,14 @@ bool csr_is_profile_wpa(struct csr_roam_profile *pProfile);
 bool csr_is_profile_rsn(struct csr_roam_profile *pProfile);
 /*
  * If a RSNIE exists in the profile, just use it. Or
- * else construct one from the BSS Caller allocated memory for pWpaIe and
- * guarantee it can contain a max length WPA IE
+ * else construct one from the BSS. The caller supplies a byte buffer large
+ * enough for a maximum-length RSN IE and its capacity.
  */
 uint8_t csr_retrieve_rsn_ie(struct mac_context *mac, uint32_t sessionId,
 			    struct csr_roam_profile *pProfile,
 			    struct bss_description *pSirBssDesc,
-			    tDot11fBeaconIEs *pIes, tCsrRSNIe *pRsnIe);
+			    tDot11fBeaconIEs *pIes, uint8_t *rsn_ie,
+			    size_t rsn_ie_size);
 #ifdef FEATURE_WLAN_WAPI
 /*
  * If a WAPI IE exists in the profile, just use it.

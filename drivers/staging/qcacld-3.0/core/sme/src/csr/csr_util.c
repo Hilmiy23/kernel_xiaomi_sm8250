@@ -2892,16 +2892,19 @@ static inline void csr_update_pmksa_to_profile(struct csr_roam_profile *profile,
 uint8_t csr_construct_rsn_ie(struct mac_context *mac, uint32_t sessionId,
 			     struct csr_roam_profile *pProfile,
 			     struct bss_description *pSirBssDesc,
-			     tDot11fBeaconIEs *ap_ie, tCsrRSNIe *pRSNIe)
+			     tDot11fBeaconIEs *ap_ie, uint8_t *rsn_ie,
+			     size_t rsn_ie_size)
 {
 	struct wlan_objmgr_vdev *vdev;
 	uint8_t *rsn_ie_end = NULL;
-	uint8_t *rsn_ie = (uint8_t *)pRSNIe;
 	uint8_t ie_len = 0;
 	tDot11fBeaconIEs *local_ap_ie = ap_ie;
 	uint16_t rsn_cap = 0, self_rsn_cap;
 	struct wlan_crypto_pmksa pmksa, *pmksa_peer;
 	struct csr_roam_session *session = &mac->roam.roamSession[sessionId];
+
+	if (!rsn_ie || rsn_ie_size < DOT11F_IE_RSN_MAX_LEN)
+		return 0;
 
 	if (!local_ap_ie &&
 	    (!QDF_IS_STATUS_SUCCESS(csr_get_parsed_bss_description_ies
@@ -3135,15 +3138,18 @@ void csr_get_mc_mgmt_cipher(struct mac_context *mac,
 }
 #endif
 /* If a RSNIE exists in the profile, just use it. Or else construct
- * one from the BSS Caller allocated memory for pWpaIe and guarrantee
- * it can contain a max length WPA IE
+ * one from the BSS. The caller supplies a maximum-length RSN byte buffer.
  */
 uint8_t csr_retrieve_rsn_ie(struct mac_context *mac, uint32_t sessionId,
 			    struct csr_roam_profile *pProfile,
 			    struct bss_description *pSirBssDesc,
-			    tDot11fBeaconIEs *pIes, tCsrRSNIe *pRsnIe)
+			    tDot11fBeaconIEs *pIes, uint8_t *rsn_ie,
+			    size_t rsn_ie_size)
 {
 	uint8_t cbRsnIe = 0;
+
+	if (!rsn_ie || rsn_ie_size < DOT11F_IE_RSN_MAX_LEN)
+		return 0;
 
 	do {
 		if (!csr_is_profile_rsn(pProfile))
@@ -3155,7 +3161,7 @@ uint8_t csr_retrieve_rsn_ie(struct mac_context *mac, uint32_t sessionId,
 			if (pProfile->nRSNReqIELength <=
 					DOT11F_IE_RSN_MAX_LEN) {
 				cbRsnIe = (uint8_t) pProfile->nRSNReqIELength;
-				qdf_mem_copy(pRsnIe, pProfile->pRSNReqIE,
+				qdf_mem_copy(rsn_ie, pProfile->pRSNReqIE,
 					     cbRsnIe);
 				csr_get_mc_mgmt_cipher(mac, pProfile,
 						       pSirBssDesc, pIes);
@@ -3166,7 +3172,8 @@ uint8_t csr_retrieve_rsn_ie(struct mac_context *mac, uint32_t sessionId,
 			break;
 		}
 		cbRsnIe = csr_construct_rsn_ie(mac, sessionId, pProfile,
-					       pSirBssDesc, pIes, pRsnIe);
+					       pSirBssDesc, pIes, rsn_ie,
+					       rsn_ie_size);
 	} while (0);
 
 	return cbRsnIe;
