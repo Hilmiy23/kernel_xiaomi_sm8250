@@ -170,22 +170,31 @@ static const struct regulator_data pm8010_reg_data[PM8008_MAX_LDO] = {
 static int pm8008_read(struct regmap *regmap,  u16 reg, u8 *val, int count)
 {
 	int rc;
+	unsigned int single_val;
 
 #ifdef CONFIG_I2C_RETRY
 	int retry = 0;
 	do {
-		rc = regmap_bulk_read(regmap, reg, val, count);
+		if (count == 1)
+			rc = regmap_read(regmap, reg, &single_val);
+		else
+			rc = regmap_bulk_read(regmap, reg, val, count);
 	} while (rc < 0 && retry++ < MAX_RETRY_TIME);
 	if (retry > 0)
 		pr_err("failed to read 0x%04x retry time %d success\n", reg, retry);
 	if (rc < 0)
 		pr_err("failed to read 0x%04x\n", reg);
 #else
-	rc = regmap_bulk_read(regmap, reg, val, count);
+	if (count == 1)
+		rc = regmap_read(regmap, reg, &single_val);
+	else
+		rc = regmap_bulk_read(regmap, reg, val, count);
 	if (rc < 0)
 		pr_err("failed to read 0x%04x\n", reg);
 
 #endif
+	if (!rc && count == 1)
+		*val = single_val;
 	return rc;
 }
 
