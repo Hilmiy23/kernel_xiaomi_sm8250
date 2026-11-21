@@ -448,7 +448,7 @@ static int show_vma_header_prefix(struct seq_file *m, unsigned long start,
 	char *out;
 
 	/* Set the overflow status to get more memory if there's no space */
-	if (seq_get_buf(m, &out) < 69) {
+	if (seq_get_buf(m, &out) < 75) {
 		seq_commit(m, -1);
 		return -ENOMEM;
 	}
@@ -469,7 +469,15 @@ static int show_vma_header_prefix(struct seq_file *m, unsigned long start,
 	out[len++] = "ps"[!!(flags & VM_MAYSHARE)];
 	out[len++] = ' ';
 
-	len += print_vma_hex10(out + len, pgoff, __builtin_clzll);
+	if (unlikely(pgoff >> 40)) {
+		int shift = (63 - __builtin_clzll(pgoff)) & ~3;
+
+		/* File offsets are not limited by the virtual address size. */
+		for (; shift >= 0; shift -= 4)
+			out[len++] = hex_asc[(pgoff >> shift) & 0xf];
+	} else {
+		len += print_vma_hex10(out + len, pgoff, __builtin_clzll);
+	}
 
 	out[len++] = ' ';
 
