@@ -184,6 +184,8 @@ static struct usb_descriptor_header *qdss_ss_data_only_desc[] = {
 };
 
 /* string descriptors: */
+static void *_qdss_ipc_log;
+
 #define QDSS_DATA_IDX	0
 #define QDSS_CTRL_IDX	1
 
