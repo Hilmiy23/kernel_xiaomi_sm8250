@@ -529,10 +529,6 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
 		char *buf;
 		size_t size = seq_get_buf(m, &buf);
 
-		/*
-		 * This won't escape newline characters from the path. If a
-		 * program uses newlines in its paths then it can kick rocks.
-		 */
 		if (size > 1) {
 			char *p;
 
@@ -542,14 +538,21 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
 
 				/* Minus one to exclude the NUL character */
 				len = size - (p - buf) - 1;
-				if (likely(p > buf))
+				if (unlikely(memchr(p, '\n', len))) {
+					p = mangle_path(buf, p, "\n");
+					if (!p)
+						goto overflow;
+					len = p - buf;
+				} else if (likely(p > buf)) {
 					memmove(buf, p, len);
+				}
 				buf[len] = '\n';
 				seq_commit(m, len + 1);
 				return;
 			}
 		}
 
+overflow:
 		/* Set the overflow status to get more memory */
 		seq_commit(m, -1);
 		return;
