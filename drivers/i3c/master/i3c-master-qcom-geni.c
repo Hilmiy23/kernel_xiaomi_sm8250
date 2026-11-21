@@ -1581,7 +1581,7 @@ static int geni_i3c_master_request_ibi(struct i3c_dev_desc *dev,
 	}
 
 	GENI_SE_ERR(gi3c->ipcl, true, gi3c->se.dev,
-		"ibi.num_slots ran out %d: %u\n", i, gi3c->ibi.num_slots);
+		"ibi.num_slots ran out %lu: %u\n", i, gi3c->ibi.num_slots);
 
 	i3c_generic_ibi_free_pool(data->ibi_pool);
 	data->ibi_pool = NULL;
