@@ -5011,6 +5011,10 @@ void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
 		goto unlock;
 	}
 
+	/* A second promotion cannot help the old-generation scan. */
+	if (op == MEMCG_LRU_YOUNG && old == new && lruvec->lrugen.seg == seg)
+		goto unlock;
+
 	/* Readers reject moved entries before trying to pin them. */
 	WRITE_ONCE(lruvec->lrugen.seg, seg);
 	WRITE_ONCE(lruvec->lrugen.gen, new);
