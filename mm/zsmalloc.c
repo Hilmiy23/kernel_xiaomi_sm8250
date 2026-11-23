@@ -986,23 +986,51 @@ unlock:
 	return 0;
 }
 
+/* Keep the batch off the stack when a zspage has only one page. */
+static noinline void free_page_chain(struct page *page)
+{
+	struct page *pages[ZS_MAX_PAGES_PER_ZSPAGE];
+	struct zone *zone = page_zone(page);
+	int nr_pages = 0;
+	int nr_in_zone = 0;
+
+	do {
+		struct page *next = get_next_page(page);
+		struct zone *pagezone = page_zone(page);
+
+		VM_BUG_ON_PAGE(!PageLocked(page), page);
+		reset_page(page);
+		unlock_page(page);
+		if (unlikely(pagezone != zone)) {
+			mod_zone_page_state(zone, NR_ZSPAGES, -nr_in_zone);
+			zone = pagezone;
+			nr_in_zone = 0;
+		}
+		nr_in_zone++;
+		pages[nr_pages++] = page;
+		page = next;
+	} while (page);
+
+	mod_zone_page_state(zone, NR_ZSPAGES, -nr_in_zone);
+	release_pages(pages, nr_pages);
+}
+
 static inline void __free_zspage_lockless(struct zs_pool *pool, struct zspage *zspage)
 {
-	struct page *page, *next;
+	struct page *page = get_first_page(zspage);
 
 	VM_BUG_ON(get_zspage_inuse(zspage));
 	VM_BUG_ON(zspage->fullness != ZS_INUSE_RATIO_0);
 
-	next = page = get_first_page(zspage);
-	do {
+	if (get_next_page(page)) {
+		free_page_chain(page);
+	} else {
 		VM_BUG_ON_PAGE(!PageLocked(page), page);
-		next = get_next_page(page);
 		reset_page(page);
 		unlock_page(page);
 		dec_zone_page_state(page, NR_ZSPAGES);
 		put_page(page);
-		page = next;
-	} while (page != NULL);
+	}
 
 	cache_free_zspage(pool, zspage);
 }
