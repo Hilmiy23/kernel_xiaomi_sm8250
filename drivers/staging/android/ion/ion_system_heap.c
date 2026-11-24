@@ -80,7 +80,10 @@ static struct page *alloc_buffer_page(struct ion_system_heap *heap,
 
 	if (pool_auto_refill_en && pool->order &&
 	    pool_count_below_lowmark(pool) && vmid <= 0) {
-		wake_up_process(heap->kworker[cached]);
+		struct ion_pool_refill *refill = &heap->refill[cached];
+
+		atomic_set(&refill->pending, 1);
+		wake_up(&refill->wait);
 	}
 
 	if (IS_ERR(page))
@@ -663,28 +666,30 @@ err_create_pool:
 
 static int ion_sys_heap_worker(void *data)
 {
-	struct ion_page_pool **pools = (struct ion_page_pool **)data;
+	struct ion_pool_refill *refill = data;
+	struct ion_page_pool **pools = refill->pools;
 	int i;
 
 	for (;;) {
+		wait_event_interruptible(refill->wait,
+					 atomic_read(&refill->pending) ||
+					 kthread_should_stop());
+		if (kthread_should_stop())
+			break;
+		if (!atomic_xchg(&refill->pending, 0))
+			continue;
+
 		for (i = 0; i < NUM_ORDERS; i++) {
 			if (pool_count_below_lowmark(pools[i]))
 				ion_page_pool_refill(pools[i]);
 		}
-		set_current_state(TASK_INTERRUPTIBLE);
-		if (unlikely(kthread_should_stop())) {
-			set_current_state(TASK_RUNNING);
-			break;
-		}
-		schedule();
-
-		set_current_state(TASK_RUNNING);
 	}
 
 	return 0;
 }
 
-static struct task_struct *ion_create_kworker(struct ion_page_pool **pools,
+static struct task_struct *ion_create_kworker(struct ion_pool_refill *refill,
+					      struct ion_page_pool **pools,
 					      bool cached)
 {
 	struct sched_attr attr = { 0 };
@@ -695,7 +700,10 @@ static struct task_struct *ion_create_kworker(struct ion_page_pool **pools,
 	attr.sched_nice = ION_KTHREAD_NICE_VAL;
 	buf = cached ? "cached" : "uncached";
 
-	thread = kthread_run(ion_sys_heap_worker, pools,
+	refill->pools = pools;
+	init_waitqueue_head(&refill->wait);
+	atomic_set(&refill->pending, 1);
+	thread = kthread_run(ion_sys_heap_worker, refill,
 			     "ion-pool-%s-worker", buf);
 	if (IS_ERR(thread)) {
 		pr_err("%s: failed to create %s worker thread: %ld\n",
@@ -742,13 +750,15 @@ struct ion_heap *ion_system_heap_create(struct ion_platform_heap *data)
 
 	if (pool_auto_refill_en) {
 		heap->kworker[ION_KTHREAD_UNCACHED] =
-				ion_create_kworker(heap->uncached_pools, false);
+			ion_create_kworker(&heap->refill[ION_KTHREAD_UNCACHED],
+					   heap->uncached_pools, false);
 		if (IS_ERR(heap->kworker[ION_KTHREAD_UNCACHED])) {
 			ret = PTR_ERR(heap->kworker[ION_KTHREAD_UNCACHED]);
 			goto destroy_pools;
 		}
 		heap->kworker[ION_KTHREAD_CACHED] =
-				ion_create_kworker(heap->cached_pools, true);
+			ion_create_kworker(&heap->refill[ION_KTHREAD_CACHED],
+					   heap->cached_pools, true);
 		if (IS_ERR(heap->kworker[ION_KTHREAD_CACHED])) {
 			kthread_stop(heap->kworker[ION_KTHREAD_UNCACHED]);
 			ret = PTR_ERR(heap->kworker[ION_KTHREAD_CACHED]);

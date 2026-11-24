@@ -4,6 +4,8 @@
  * Copyright (C) 2021 XiaoMi, Inc.
  */
 #include <soc/qcom/secure_buffer.h>
+#include <linux/atomic.h>
+#include <linux/wait.h>
 #include "ion.h"
 
 #ifndef _ION_SYSTEM_HEAP_H
@@ -29,12 +31,19 @@ enum ion_kthread_type {
 	ION_MAX_NUM_KTHREADS
 };
 
+struct ion_pool_refill {
+	struct ion_page_pool **pools;
+	wait_queue_head_t wait;
+	atomic_t pending;
+};
+
 struct ion_system_heap {
 	struct ion_heap heap;
 	struct ion_page_pool *uncached_pools[MAX_ORDER];
 	struct ion_page_pool *cached_pools[MAX_ORDER];
 	/* worker threads to refill the pool */
 	struct task_struct *kworker[ION_MAX_NUM_KTHREADS];
+	struct ion_pool_refill refill[ION_MAX_NUM_KTHREADS];
 	struct ion_page_pool *secure_pools[VMID_LAST][MAX_ORDER];
 	/* Prevents unnecessary page splitting */
 	struct mutex split_page_mutex;
