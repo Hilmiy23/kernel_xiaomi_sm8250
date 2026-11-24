@@ -82,7 +82,7 @@ static int __count_context(struct adreno_context *drawctxt, void *data)
 {
 	unsigned long expires = drawctxt->active_time + msecs_to_jiffies(100);
 
-	return time_after(jiffies, expires) ? 0 : 1;
+	return time_after(jiffies, expires) ? -1 : 1;
 }
 
 static int __count_drawqueue_context(struct adreno_context *drawctxt,
@@ -91,12 +91,13 @@ static int __count_drawqueue_context(struct adreno_context *drawctxt,
 	unsigned long expires = drawctxt->active_time + msecs_to_jiffies(100);
 
 	if (time_after(jiffies, expires))
-		return 0;
+		return -1;
 
 	return (&drawctxt->rb->dispatch_q ==
 			(struct adreno_dispatcher_drawqueue *) data) ? 1 : 0;
 }
 
+/* The callback returns positive to count, zero to skip, negative to stop. */
 static int _adreno_count_active_contexts(struct adreno_device *adreno_dev,
 		int (*func)(struct adreno_context *, void *), void *data)
 {
@@ -104,10 +105,12 @@ static int _adreno_count_active_contexts(struct adreno_device *adreno_dev,
 	int count = 0;
 
 	list_for_each_entry(ctxt, &adreno_dev->active_list, active_node) {
-		if (func(ctxt, data) == 0)
-			return count;
+		int ret = func(ctxt, data);
 
-		count++;
+		if (ret < 0)
+			break;
+		if (ret > 0)
+			count++;
 	}
 
 	return count;
