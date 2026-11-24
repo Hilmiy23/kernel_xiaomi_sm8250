@@ -50,9 +50,11 @@ static DEFINE_SPINLOCK(tz_lock);
 
 #define TAG "msm_adreno_tz: "
 
-static atomic_long_t suspend_time;
-static atomic_long_t suspend_start;
-static atomic_long_t acc_total, acc_relative_busy;
+static DEFINE_SPINLOCK(suspend_lock);
+static DEFINE_SPINLOCK(sample_lock);
+static u64 suspend_time;
+static u64 suspend_start;
+static u64 acc_total, acc_relative_busy;
 
 static struct msm_adreno_extended_profile *partner_gpu_profile;
 static void do_partner_start_event(struct work_struct *work);
@@ -65,18 +67,18 @@ static struct workqueue_struct *workqueue;
 /*
  * Returns GPU suspend time in millisecond.
  */
-static s64 suspend_time_ms(void)
+static u64 suspend_time_ms_locked(void)
 {
-	s64 suspend_sampling_time;
-	s64 time_diff;
+	u64 suspend_sampling_time;
+	u64 time_diff;
 
-	if (!atomic_long_read(&suspend_start))
+	if (!suspend_start)
 		return 0;
 
 	suspend_sampling_time = ktime_to_ms(ktime_get());
-	time_diff = suspend_sampling_time - atomic_long_read(&suspend_start);
+	time_diff = suspend_sampling_time - suspend_start;
 	/* Update the suspend_start sample again */
-	atomic_long_set(&suspend_start, suspend_sampling_time);
+	suspend_start = suspend_sampling_time;
 	return time_diff;
 }
 
@@ -85,18 +87,22 @@ static ssize_t gpu_load_show(struct device *dev,
 		char *buf)
 {
 	unsigned long sysfs_busy_perc = 0;
+	unsigned long flags;
+	u64 busy, total;
 	/*
 	 * Average out the samples taken since last read
 	 * This will keep the average value in sync with
 	 * with the client sampling duration.
 	 */
-	if (atomic_long_read(&acc_total))
-		sysfs_busy_perc = (atomic_long_read(&acc_relative_busy) * 100) /
-				   atomic_long_read(&acc_total);
+	spin_lock_irqsave(&sample_lock, flags);
+	total = acc_total;
+	busy = acc_relative_busy;
+	acc_total = 0;
+	acc_relative_busy = 0;
+	spin_unlock_irqrestore(&sample_lock, flags);
 
-	/* Reset the parameters */
-	atomic_long_set(&acc_total, 0);
-	atomic_long_set(&acc_relative_busy, 0);
+	if (total)
+		sysfs_busy_perc = div64_u64(busy * 100, total);
 	return snprintf(buf, PAGE_SIZE, "%lu\n", sysfs_busy_perc);
 }
 
@@ -108,17 +114,20 @@ static ssize_t suspend_time_show(struct device *dev,
 	struct device_attribute *attr,
 	char *buf)
 {
-	s64 time_diff;
+	u64 time_diff;
+	unsigned long flags;
 
-	time_diff = suspend_time_ms();
+	spin_lock_irqsave(&suspend_lock, flags);
+	time_diff = suspend_time_ms_locked();
 	/*
 	 * Adding the previous suspend time also as the gpu
 	 * can go and come out of suspend states in between
 	 * reads also and we should have the total suspend
 	 * since last read.
 	 */
-	time_diff += atomic_long_read(&suspend_time);
-	atomic_long_set(&suspend_time, 0);
+	time_diff += suspend_time;
+	suspend_time = 0;
+	spin_unlock_irqrestore(&suspend_lock, flags);
 
 	return snprintf(buf, PAGE_SIZE, "%llu\n", time_diff);
 }
@@ -137,17 +146,20 @@ static void compute_work_load(struct devfreq_dev_status *stats,
 		struct devfreq_msm_adreno_tz_data *priv,
 		struct devfreq *devfreq)
 {
-	s64 busy;
+	u64 busy;
+	unsigned long flags;
 
 	/*
 	 * Keep collecting the stats till the client
 	 * reads it. Average of all samples and reset
 	 * is done when the entry is read
 	 */
-	atomic_long_add(stats->total_time, &acc_total);
-	busy = stats->busy_time * stats->current_frequency;
+	busy = (u64)stats->busy_time * stats->current_frequency;
 	do_div(busy, devfreq->profile->freq_table[0]);
-	atomic_long_add(busy, &acc_relative_busy);
+	spin_lock_irqsave(&sample_lock, flags);
+	acc_total += stats->total_time;
+	acc_relative_busy += busy;
+	spin_unlock_irqrestore(&sample_lock, flags);
 }
 
 /* Trap into the TrustZone, and call funcs there. */
@@ -557,6 +569,7 @@ static int tz_suspend(struct devfreq *devfreq)
 static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 {
 	int result;
+	unsigned long flags;
 
 	struct msm_adreno_extended_profile *gpu_profile = container_of(
 					(devfreq->profile),
@@ -573,7 +586,10 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		if (partner_gpu_profile && partner_gpu_profile->bus_devfreq)
 			queue_work(workqueue,
 				&gpu_profile->partner_stop_event_ws);
-		atomic_long_set(&suspend_start, 0);
+		spin_lock_irqsave(&suspend_lock, flags);
+		suspend_time += suspend_time_ms_locked();
+		suspend_start = 0;
+		spin_unlock_irqrestore(&suspend_lock, flags);
 		result = tz_stop(devfreq);
 		break;
 
@@ -581,14 +597,18 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 		result = tz_suspend(devfreq);
 		if (!result) {
 			/* Collect the start sample for suspend time */
-			atomic_long_set(&suspend_start, ktime_to_ms(ktime_get()));
+			spin_lock_irqsave(&suspend_lock, flags);
+			suspend_start = ktime_to_ms(ktime_get());
+			spin_unlock_irqrestore(&suspend_lock, flags);
 		}
 		break;
 
 	case DEVFREQ_GOV_RESUME:
-		atomic_long_add(suspend_time_ms(), &suspend_time);
+		spin_lock_irqsave(&suspend_lock, flags);
+		suspend_time += suspend_time_ms_locked();
 		/* Reset the suspend_start when gpu resumes */
-		atomic_long_set(&suspend_start, 0);
+		suspend_start = 0;
+		spin_unlock_irqrestore(&suspend_lock, flags);
 		/* fallthrough */
 	case DEVFREQ_GOV_INTERVAL:
 		/* fallthrough, this governor doesn't use polling */
