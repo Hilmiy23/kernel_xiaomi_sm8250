@@ -280,16 +280,10 @@ u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 	val = readl_relaxed_no_log(cpu_domain->reg_bases[REG_CYCLE_CNTR] +
 				   offset);
 
-	if (val < cpu_counter->prev_cycle_counter) {
-		/* Handle counter overflow */
-		cpu_counter->total_cycle_counter += UINT_MAX -
-			cpu_counter->prev_cycle_counter + val;
-		cpu_counter->prev_cycle_counter = val;
-	} else {
-		cpu_counter->total_cycle_counter += val -
-			cpu_counter->prev_cycle_counter;
-		cpu_counter->prev_cycle_counter = val;
-	}
+	/* Unsigned subtraction includes the 32-bit counter wrap. */
+	cpu_counter->total_cycle_counter +=
+		(u32)(val - cpu_counter->prev_cycle_counter);
+	cpu_counter->prev_cycle_counter = val;
 	cycle_counter_ret = cpu_counter->total_cycle_counter;
 	spin_unlock_irqrestore(&cpu_counter->lock, flags);
 
