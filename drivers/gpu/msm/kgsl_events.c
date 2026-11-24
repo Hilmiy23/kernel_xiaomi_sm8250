@@ -432,11 +432,13 @@ void kgsl_events_exit(void)
 /**
  * kgsl_events_init() - Create the event kmem cache on module start
  */
-void __init kgsl_events_init(void)
+int __init kgsl_events_init(void)
 {
 	struct dentry *debugfs_dir = kgsl_get_debugfs_dir();
 
 	events_cache = KMEM_CACHE(kgsl_event, 0);
+	if (!events_cache)
+		return -ENOMEM;
 
 	events_dentry = debugfs_create_file("events", 0444, debugfs_dir, NULL,
 		&events_fops);
@@ -444,4 +446,6 @@ void __init kgsl_events_init(void)
 	/* Failure to create a debugfs entry is non fatal */
 	if (IS_ERR(events_dentry))
 		events_dentry = NULL;
+
+	return 0;
 }

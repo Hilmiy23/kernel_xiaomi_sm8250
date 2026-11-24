@@ -637,7 +637,7 @@ void kgsl_device_platform_remove(struct kgsl_device *device);
 
 const char *kgsl_pwrstate_to_str(unsigned int state);
 
-void kgsl_events_init(void);
+int kgsl_events_init(void);
 void kgsl_events_exit(void);
 
 void kgsl_context_detach(struct kgsl_context *context);

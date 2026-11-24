@@ -5308,6 +5308,8 @@ EXPORT_SYMBOL(kgsl_device_platform_probe);
 
 void kgsl_device_platform_remove(struct kgsl_device *device)
 {
+	kgsl_reclaim_close();
+
 	kthread_destroy_worker(device->events_worker);
 
 	kfree(device->dev->dma_parms);
@@ -5336,34 +5338,52 @@ _flush_mem_workqueue(struct work_struct *work)
 	flush_workqueue(kgsl_driver.mem_workqueue);
 }
 
+static void kgsl_core_stop_workers(void)
+{
+	/* Drain queued notifications while the dispatcher can still run. */
+	if (kgsl_driver.workqueue)
+		flush_workqueue(kgsl_driver.workqueue);
+	if (kgsl_driver.worker_thread) {
+		kthread_flush_worker(&kgsl_driver.worker);
+		kthread_stop(kgsl_driver.worker_thread);
+		kgsl_driver.worker_thread = NULL;
+	}
+
+	/* General work can flush the memory queue, which can queue PT work. */
+	if (kgsl_driver.workqueue)
+		flush_workqueue(kgsl_driver.workqueue);
+	if (kgsl_driver.mem_workqueue) {
+		destroy_workqueue(kgsl_driver.mem_workqueue);
+		kgsl_driver.mem_workqueue = NULL;
+	}
+	if (kgsl_driver.workqueue) {
+		destroy_workqueue(kgsl_driver.workqueue);
+		kgsl_driver.workqueue = NULL;
+	}
+}
+
+static void kgsl_core_device_release(struct device *dev)
+{
+	/* The virtual device is embedded in the static driver structure. */
+}
+
 static void kgsl_core_exit(void)
 {
+	kgsl_core_stop_workers();
 	kgsl_events_exit();
-	kgsl_core_debugfs_close();
-
-	kgsl_reclaim_close();
-
-	/*
-	 * We call kgsl_sharedmem_uninit_sysfs() and device_unregister()
-	 * only if kgsl_driver.virtdev has been populated.
-	 * We check at least one member of kgsl_driver.virtdev to
-	 * see if it is not NULL (and thus, has been populated).
-	 */
-	if (kgsl_driver.virtdev.class) {
-		kgsl_sharedmem_uninit_sysfs();
-		device_unregister(&kgsl_driver.virtdev);
-	}
-
-	if (kgsl_driver.class) {
-		class_destroy(kgsl_driver.class);
-		kgsl_driver.class = NULL;
-	}
 
 	kgsl_drawobjs_cache_exit();
 
 	kfree(memfree.list);
 	memset(&memfree, 0, sizeof(memfree));
 
+	kgsl_core_debugfs_close();
+	kgsl_sharedmem_uninit_sysfs();
+	kobject_put(kgsl_driver.prockobj);
+	kobject_put(kgsl_driver.ptkobj);
+	device_unregister(&kgsl_driver.virtdev);
+	class_destroy(kgsl_driver.class);
+	cdev_del(&kgsl_driver.cdev);
 	unregister_chrdev_region(kgsl_driver.major,
 		ARRAY_SIZE(kgsl_driver.devp));
 }
@@ -5380,7 +5400,7 @@ static int __init kgsl_core_init(void)
 	if (result < 0) {
 
 		pr_err("kgsl: alloc_chrdev_region failed err = %d\n", result);
-		goto err;
+		return result;
 	}
 
 	cdev_init(&kgsl_driver.cdev, &kgsl_fops);
@@ -5392,7 +5412,7 @@ static int __init kgsl_core_init(void)
 	if (result) {
 		pr_err("kgsl: cdev_add() failed, dev_num= %d,result= %d\n",
 				kgsl_driver.major, result);
-		goto err;
+		goto err_chrdev;
 	}
 
 	kgsl_driver.class = class_create(THIS_MODULE, "kgsl");
@@ -5400,7 +5420,7 @@ static int __init kgsl_core_init(void)
 	if (IS_ERR(kgsl_driver.class)) {
 		result = PTR_ERR(kgsl_driver.class);
 		pr_err("kgsl: failed to create class for kgsl\n");
-		goto err;
+		goto err_cdev;
 	}
 
 	/*
@@ -5408,11 +5428,15 @@ static int __init kgsl_core_init(void)
 	 * in sysfs
 	 */
 	kgsl_driver.virtdev.class = kgsl_driver.class;
-	dev_set_name(&kgsl_driver.virtdev, "kgsl");
+	kgsl_driver.virtdev.release = kgsl_core_device_release;
+	result = dev_set_name(&kgsl_driver.virtdev, "kgsl");
+	if (result)
+		goto err_class;
 	result = device_register(&kgsl_driver.virtdev);
 	if (result) {
 		pr_err("kgsl: driver_register failed\n");
-		goto err;
+		put_device(&kgsl_driver.virtdev);
+		goto err_class;
 	}
 
 	/* Make kobjects in the virtual device for storing statistics */
@@ -5420,14 +5444,24 @@ static int __init kgsl_core_init(void)
 	kgsl_driver.ptkobj =
 	  kobject_create_and_add("pagetables",
 				 &kgsl_driver.virtdev.kobj);
+	if (!kgsl_driver.ptkobj) {
+		result = -ENOMEM;
+		goto err_device;
+	}
 
 	kgsl_driver.prockobj =
 		kobject_create_and_add("proc",
 				       &kgsl_driver.virtdev.kobj);
+	if (!kgsl_driver.prockobj) {
+		result = -ENOMEM;
+		goto err_ptkobj;
+	}
 
 	kgsl_core_debugfs_init();
 
-	kgsl_sharedmem_init_sysfs();
+	result = kgsl_sharedmem_init_sysfs();
+	if (result)
+		goto err_debugfs;
 
 	INIT_LIST_HEAD(&kgsl_driver.process_list);
 
@@ -5435,9 +5469,17 @@ static int __init kgsl_core_init(void)
 
 	kgsl_driver.workqueue = alloc_workqueue("kgsl-workqueue",
 		WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_SYSFS, 0);
+	if (!kgsl_driver.workqueue) {
+		result = -ENOMEM;
+		goto err_sysfs;
+	}
 
 	kgsl_driver.mem_workqueue = alloc_workqueue("kgsl-mementry",
 		WQ_HIGHPRI | WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!kgsl_driver.mem_workqueue) {
+		result = -ENOMEM;
+		goto err_workers;
+	}
 
 	INIT_WORK(&kgsl_driver.mem_work, _flush_mem_workqueue);
 
@@ -5448,24 +5490,52 @@ static int __init kgsl_core_init(void)
 
 	if (IS_ERR(kgsl_driver.worker_thread)) {
 		pr_err("kgsl: unable to start kgsl thread\n");
-		goto err;
+		result = PTR_ERR(kgsl_driver.worker_thread);
+		kgsl_driver.worker_thread = NULL;
+		goto err_workers;
 	}
 
-	sched_setscheduler(kgsl_driver.worker_thread, SCHED_FIFO, &param);
+	result = sched_setscheduler(kgsl_driver.worker_thread, SCHED_FIFO,
+				    &param);
+	if (result)
+		goto err_workers;
 
-	kgsl_events_init();
+	result = kgsl_events_init();
+	if (result)
+		goto err_workers;
 
 	result = kgsl_drawobjs_cache_init();
 	if (result)
-		goto err;
+		goto err_drawobjs;
 
 	memfree.list = kcalloc(MEMFREE_ENTRIES, sizeof(struct memfree_entry),
 		GFP_KERNEL);
 
 	return 0;
 
-err:
-	kgsl_core_exit();
+err_drawobjs:
+	kgsl_core_stop_workers();
+	kgsl_drawobjs_cache_exit();
+	kgsl_events_exit();
+	goto err_sysfs;
+err_workers:
+	kgsl_core_stop_workers();
+err_sysfs:
+	kgsl_sharedmem_uninit_sysfs();
+err_debugfs:
+	kgsl_core_debugfs_close();
+	kobject_put(kgsl_driver.prockobj);
+err_ptkobj:
+	kobject_put(kgsl_driver.ptkobj);
+err_device:
+	device_unregister(&kgsl_driver.virtdev);
+err_class:
+	class_destroy(kgsl_driver.class);
+err_cdev:
+	cdev_del(&kgsl_driver.cdev);
+err_chrdev:
+	unregister_chrdev_region(kgsl_driver.major,
+		ARRAY_SIZE(kgsl_driver.devp));
 	return result;
 }
 
