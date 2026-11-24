@@ -5236,6 +5236,10 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	/* Allocate memory for dma_parms and set the max_seg_size */
 	device->dev->dma_parms =
 		kzalloc(sizeof(*device->dev->dma_parms), GFP_KERNEL);
+	if (!device->dev->dma_parms) {
+		status = -ENOMEM;
+		goto error_close_mmu;
+	}
 
 	dma_set_max_seg_size(device->dev, KGSL_DMA_BIT_MASK);
 
@@ -5244,7 +5248,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	status = kgsl_reclaim_init();
 	if (status)
-		goto error_close_mmu;
+		goto error_exit_pools;
 
 	/*
 	 * The default request type PM_QOS_REQ_ALL_CORES is
@@ -5265,12 +5269,32 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 				PM_QOS_DEFAULT_VALUE);
 
 	device->events_worker = kthread_create_worker(0, "kgsl-events");
-	sched_setscheduler(device->events_worker->task, SCHED_FIFO, &param);
+	if (IS_ERR(device->events_worker)) {
+		status = PTR_ERR(device->events_worker);
+		device->events_worker = NULL;
+		goto error_remove_qos;
+	}
+
+	status = sched_setscheduler(device->events_worker->task, SCHED_FIFO,
+				    &param);
+	if (status)
+		goto error_destroy_worker;
+
 	/* Initialize common sysfs entries */
 	kgsl_pwrctrl_init_sysfs(device);
 
 	return 0;
 
+error_destroy_worker:
+	kthread_destroy_worker(device->events_worker);
+	device->events_worker = NULL;
+error_remove_qos:
+	pm_qos_remove_request(&device->pwrctrl.pm_qos_req_dma);
+	kgsl_reclaim_close();
+error_exit_pools:
+	kgsl_exit_page_pools();
+	kfree(device->dev->dma_parms);
+	device->dev->dma_parms = NULL;
 error_close_mmu:
 	kgsl_mmu_close(device);
 error_pwrctrl_close:
