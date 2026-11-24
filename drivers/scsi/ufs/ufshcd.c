@@ -7199,6 +7199,7 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 	int ret;
 	u32 cur_buf, status, avail_buf;
 
+	hba->dev_info.keep_vcc_on = false;
 	if (!ufshcd_wb_sup(hba))
 		return false;
 
@@ -7219,7 +7220,6 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 		ret = UFS_WB_BUFF_PRESERVE_USER_SPACE;
 	}
 
-	hba->dev_info.keep_vcc_on = false;
 	if (ret == UFS_WB_BUFF_USER_SPACE_RED_EN) {
 		if (avail_buf <= UFS_WB_10_PERCENT_BUF_REMAIN) {
 			hba->dev_info.keep_vcc_on = true;
