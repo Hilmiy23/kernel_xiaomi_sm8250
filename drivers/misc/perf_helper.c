@@ -91,7 +91,7 @@ static int perflock_records_open(struct inode *inode, struct file *file)
 static ssize_t perflock_records_write(struct file *file, const char __user *userbuf,
 		size_t count, loff_t *data)
 {
-	char buf[MAX_ONE_RECORD_SIZE] = {0};
+	char buf[MAX_ONE_RECORD_SIZE + 1] = {0};
 
 	if (count > MAX_ONE_RECORD_SIZE)
 		return -EINVAL;
