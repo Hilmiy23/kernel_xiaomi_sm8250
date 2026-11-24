@@ -8,8 +8,14 @@
 static inline void trace_kgsl_a5xx_irq_status(struct adreno_device *adreno_dev,
 				unsigned int status) {}
 
-#define trace_adreno_cmdbatch_fault(...) ((void)0)
+#ifdef CONFIG_QCOM_KGSL_TRACE
+#include "kgsl_game_trace.h"
+#else
 #define trace_adreno_cmdbatch_queued(...) ((void)0)
+#define trace_kgsl_drawobj_retired(...) ((void)0)
+#endif
+
+#define trace_adreno_cmdbatch_fault(...) ((void)0)
 #define trace_adreno_cmdbatch_recovery(...) ((void)0)
 #define trace_adreno_cmdbatch_retired(...) ((void)0)
 #define trace_adreno_cmdbatch_submitted(...) ((void)0)

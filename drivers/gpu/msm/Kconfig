@@ -23,6 +23,16 @@ config QCOM_ADRENO_DEFAULT_GOVERNOR
 	default "simple_ondemand"
 	depends on QCOM_KGSL
 
+config QCOM_KGSL_TRACE
+	bool "Trace selected KGSL events"
+	depends on QCOM_KGSL && TRACING
+	default n
+	help
+	  Record command queueing, submission and retirement, MMU faults,
+	  cache maintenance, GPU busy accounting and power-level changes.
+	  Enable this for diagnostic traces of GPU scheduling and stalls.
+	  Leave it disabled to keep the selected trace calls as no-ops.
+
 config QCOM_KGSL_IOMMU
 	bool
 	default y if QCOM_KGSL && (MSM_IOMMU || ARM_SMMU)

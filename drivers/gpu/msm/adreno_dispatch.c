@@ -2301,6 +2301,7 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv))
 		cmdobj_profile_ticks(adreno_dev, cmdobj, &start, &end);
 
+	trace_kgsl_drawobj_retired(drawobj);
 	kgsl_drawobj_destroy(drawobj);
 }
 

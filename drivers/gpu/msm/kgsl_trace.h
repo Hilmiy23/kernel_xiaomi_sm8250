@@ -3,6 +3,16 @@
  * Copyright (c) 2011-2020, The Linux Foundation. All rights reserved.
  */
 
+#ifdef CONFIG_QCOM_KGSL_TRACE
+#include "kgsl_game_trace.h"
+#else
+#define trace_kgsl_gpubusy(...) ((void)0)
+#define trace_kgsl_issueibcmds(...) ((void)0)
+#define trace_kgsl_mem_sync_cache(...) ((void)0)
+#define trace_kgsl_mmu_pagefault(...) ((void)0)
+#define trace_kgsl_pwrlevel(...) ((void)0)
+#endif
+
 #define trace_gpu_frequency(...) ((void)0)
 #define trace_kgsl_active_count(...) ((void)0)
 #define trace_kgsl_aux_command(...) ((void)0)
@@ -18,21 +28,17 @@
 #define trace_kgsl_fire_event(...) ((void)0)
 #define trace_kgsl_gmu_oob_clear(...) ((void)0)
 #define trace_kgsl_gmu_oob_set(...) ((void)0)
-#define trace_kgsl_gpubusy(...) ((void)0)
 #define trace_kgsl_hfi_receive(...) ((void)0)
 #define trace_kgsl_hfi_send(...) ((void)0)
 #define trace_kgsl_irq(...) ((void)0)
-#define trace_kgsl_issueibcmds(...) ((void)0)
 #define trace_kgsl_mem_alloc(...) ((void)0)
 #define trace_kgsl_mem_free(...) ((void)0)
 #define trace_kgsl_mem_map(...) ((void)0)
 #define trace_kgsl_mem_mmap(...) ((void)0)
-#define trace_kgsl_mem_sync_cache(...) ((void)0)
 #define trace_kgsl_mem_sync_full_cache(...) ((void)0)
 #define trace_kgsl_mem_timestamp_free(...) ((void)0)
 #define trace_kgsl_mem_timestamp_queue(...) ((void)0)
 #define trace_kgsl_mem_unmapped_area_collision(...) ((void)0)
-#define trace_kgsl_mmu_pagefault(...) ((void)0)
 #define trace_kgsl_msg(...) ((void)0)
 #define trace_kgsl_opp_notify(...) ((void)0)
 #define trace_kgsl_pagetable_destroy(...) ((void)0)
@@ -44,7 +50,6 @@
 #define trace_kgsl_popp_level(...) ((void)0)
 #define trace_kgsl_popp_mod(...) ((void)0)
 #define trace_kgsl_popp_nap(...) ((void)0)
-#define trace_kgsl_pwrlevel(...) ((void)0)
 #define trace_kgsl_pwrstats(...) ((void)0)
 #define trace_kgsl_pwr_request_state(...) ((void)0)
 #define trace_kgsl_pwr_set_state(...) ((void)0)
