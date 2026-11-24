@@ -77,6 +77,7 @@ struct lpm_cluster {
 	struct cpumask num_children_in_sync;
 	struct lpm_cluster *parent;
 	struct lpm_stats *stats;
+	struct kobject *kobj;
 	unsigned int psci_mode_shift;
 	unsigned int psci_mode_mask;
 };
@@ -86,6 +87,7 @@ void free_cluster_node(struct lpm_cluster *cluster);
 void cluster_dt_walkthrough(struct lpm_cluster *cluster);
 
 int create_cluster_lvl_nodes(struct lpm_cluster *p, struct kobject *kobj);
+void remove_cluster_lvl_nodes(struct lpm_cluster *cluster);
 int lpm_cpu_mode_allow(unsigned int cpu,
 		unsigned int mode, bool from_idle);
 bool lpm_cluster_mode_allow(struct lpm_cluster *cluster,

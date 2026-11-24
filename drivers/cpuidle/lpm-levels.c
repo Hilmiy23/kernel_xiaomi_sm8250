@@ -502,35 +502,11 @@ static void lpm_cpuidle_s2idle(struct cpuidle_device *dev,
 static int cpuidle_register_cpu(struct cpuidle_driver *drv,
 		struct cpumask *mask)
 {
-	struct cpuidle_device *device;
-	int cpu, ret;
-
 	if (!mask || !drv)
 		return -EINVAL;
 
 	drv->cpumask = mask;
-	ret = cpuidle_register_driver(drv);
-	if (ret) {
-		pr_err("Failed to register cpuidle driver %d\n", ret);
-		goto failed_driver_register;
-	}
-
-	for_each_cpu(cpu, mask) {
-		device = &per_cpu(cpuidle_dev, cpu);
-		device->cpu = cpu;
-
-		ret = cpuidle_register_device(device);
-		if (ret) {
-			pr_err("Failed to register cpuidle driver for cpu:%u\n",
-					cpu);
-			goto failed_driver_register;
-		}
-	}
-	return ret;
-failed_driver_register:
-	for_each_cpu(cpu, mask)
-		cpuidle_unregister_driver(drv);
-	return ret;
+	return cpuidle_register(drv, NULL);
 }
 #else
 static int cpuidle_register_cpu(struct cpuidle_driver *drv,
@@ -613,11 +589,35 @@ static int cluster_cpuidle_register(struct lpm_cluster *cl)
 					&lpm_cpu->related_cpus);
 
 		if (ret) {
+			for_each_cpu(cpu, &lpm_cpu->related_cpus)
+				per_cpu(cpu_lpm, cpu) = NULL;
 			kfree(lpm_cpu->drv);
-			return -ENOMEM;
+			lpm_cpu->drv = NULL;
+			return ret;
 		}
 	}
 	return 0;
+}
+
+static void cluster_cpuidle_unregister(struct lpm_cluster *cl)
+{
+	struct lpm_cluster *child;
+	struct lpm_cpu *lpm_cpu;
+	unsigned int cpu;
+
+	list_for_each_entry(child, &cl->child, list)
+		cluster_cpuidle_unregister(child);
+
+	list_for_each_entry(lpm_cpu, &cl->cpu, list) {
+		if (!lpm_cpu->drv)
+			continue;
+
+		cpuidle_unregister(lpm_cpu->drv);
+		for_each_cpu(cpu, &lpm_cpu->related_cpus)
+			per_cpu(cpu_lpm, cpu) = NULL;
+		kfree(lpm_cpu->drv);
+		lpm_cpu->drv = NULL;
+	}
 }
 
 /**
@@ -756,14 +756,17 @@ static int lpm_probe(struct platform_device *pdev)
 {
 	int ret;
 	struct kobject *module_kobj = NULL;
+	bool hotplug_registered = false;
 
 	get_online_cpus();
 	lpm_root_node = lpm_of_parse_cluster(pdev);
 
 	if (IS_ERR_OR_NULL(lpm_root_node)) {
 		pr_err("Failed to probe low power modes\n");
+		ret = lpm_root_node ? PTR_ERR(lpm_root_node) : -ENODEV;
+		lpm_root_node = NULL;
 		put_online_cpus();
-		return PTR_ERR(lpm_root_node);
+		return ret;
 	}
 
 	if (print_parsed_dt)
@@ -775,11 +778,6 @@ static int lpm_probe(struct platform_device *pdev)
 	 * core.  BUG in existing code but no known issues possibly because of
 	 * how late lpm_levels gets initialized.
 	 */
-	suspend_set_ops(&lpm_suspend_ops);
-	s2idle_set_ops(&lpm_s2idle_ops);
-
-	register_cluster_lpm_stats(lpm_root_node, NULL);
-
 	ret = cluster_cpuidle_register(lpm_root_node);
 	put_online_cpus();
 	if (ret) {
@@ -792,6 +790,7 @@ static int lpm_probe(struct platform_device *pdev)
 			lpm_starting_cpu, lpm_dying_cpu);
 	if (ret)
 		goto failed;
+	hotplug_registered = true;
 
 	module_kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
 	if (!module_kobj) {
@@ -801,15 +800,25 @@ static int lpm_probe(struct platform_device *pdev)
 	}
 
 	ret = create_cluster_lvl_nodes(lpm_root_node, module_kobj);
+	kobject_put(module_kobj);
 	if (ret) {
 		pr_err("Failed to create cluster level nodes\n");
 		goto failed;
 	}
 
+	register_cluster_lpm_stats(lpm_root_node, NULL);
+	suspend_set_ops(&lpm_suspend_ops);
+	s2idle_set_ops(&lpm_s2idle_ops);
 	return 0;
 failed:
+	if (hotplug_registered)
+		cpuhp_remove_state_nocalls(CPUHP_AP_QCOM_SLEEP_STARTING);
+	get_online_cpus();
+	cluster_cpuidle_unregister(lpm_root_node);
+	remove_cluster_lvl_nodes(lpm_root_node);
 	free_cluster_node(lpm_root_node);
 	lpm_root_node = NULL;
+	put_online_cpus();
 	return ret;
 }
 

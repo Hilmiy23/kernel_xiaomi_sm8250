@@ -36,6 +36,11 @@ static const struct lpm_type_str lpm_types[] = {
 };
 
 static struct lpm_level_avail *cpu_level_available[NR_CPUS];
+static struct {
+	struct kobject *kobj;
+	struct lpm_level_avail *levels;
+	int nlevels;
+} cpu_sysfs[NR_CPUS];
 static struct platform_device *lpm_pdev;
 
 static int lpm_of_read_u32(struct device_node *dn, const char *key,
@@ -214,39 +219,30 @@ failed:
 static int create_cpu_lvl_nodes(struct lpm_cluster *p, struct kobject *parent)
 {
 	int cpu;
-	int i, cpu_idx;
-	struct kobject **cpu_kobj = NULL;
+	int i;
 	struct lpm_level_avail *level_list = NULL;
 	char cpu_name[20] = {0};
 	int ret = 0;
 	struct list_head *pos;
 
-	cpu_kobj = devm_kcalloc(&lpm_pdev->dev, cpumask_weight(&p->child_cpus),
-				sizeof(*cpu_kobj), GFP_KERNEL);
-	if (!cpu_kobj)
-		return -ENOMEM;
-
-	cpu_idx = 0;
 	list_for_each(pos, &p->cpu) {
 		struct lpm_cpu *lpm_cpu = list_entry(pos, struct lpm_cpu, list);
 
 		for_each_cpu(cpu, &lpm_cpu->related_cpus) {
 			snprintf(cpu_name, sizeof(cpu_name), "cpu%d", cpu);
-			cpu_kobj[cpu_idx] = kobject_create_and_add(cpu_name,
+			cpu_sysfs[cpu].kobj = kobject_create_and_add(cpu_name,
 					parent);
-			if (!cpu_kobj[cpu_idx]) {
-				ret = -ENOMEM;
-				goto release_kobj;
-			}
+			if (!cpu_sysfs[cpu].kobj)
+				return -ENOMEM;
 
 			level_list = devm_kcalloc(&lpm_pdev->dev,
 						  lpm_cpu->nlevels,
 						  sizeof(*level_list),
 						  GFP_KERNEL);
-			if (!level_list) {
-				ret = -ENOMEM;
-				goto release_kobj;
-			}
+			if (!level_list)
+				return -ENOMEM;
+			cpu_sysfs[cpu].levels = level_list;
+			cpu_sysfs[cpu].nlevels = lpm_cpu->nlevels;
 
 			/*
 			 * Skip enable/disable for WFI. cpuidle expects WFI to
@@ -257,23 +253,16 @@ static int create_cpu_lvl_nodes(struct lpm_cluster *p, struct kobject *parent)
 					p->levels[i].pwr.exit_latency;
 				ret = create_lvl_avail_nodes(
 						lpm_cpu->levels[i].name,
-						cpu_kobj[cpu_idx],
+						cpu_sysfs[cpu].kobj,
 						&level_list[i],
 						(void *)lpm_cpu, cpu, true);
 				if (ret)
-					goto release_kobj;
+					return ret;
 			}
 
 			cpu_level_available[cpu] = level_list;
-			cpu_idx++;
 		}
 	}
-
-	return ret;
-
-release_kobj:
-	for (i = 0; i < cpumask_weight(&p->child_cpus); i++)
-		kobject_put(cpu_kobj[i]);
 
 	return ret;
 }
@@ -283,35 +272,66 @@ int create_cluster_lvl_nodes(struct lpm_cluster *p, struct kobject *kobj)
 	int ret = 0;
 	struct lpm_cluster *child = NULL;
 	int i;
-	struct kobject *cluster_kobj = NULL;
 
 	if (!p)
 		return -ENODEV;
 
-	cluster_kobj = kobject_create_and_add(p->cluster_name, kobj);
-	if (!cluster_kobj)
+	p->kobj = kobject_create_and_add(p->cluster_name, kobj);
+	if (!p->kobj)
 		return -ENOMEM;
 
 	for (i = 0; i < p->nlevels; i++) {
 		p->levels[i].available.exit_latency =
 					p->levels[i].pwr.exit_latency;
 		ret = create_lvl_avail_nodes(p->levels[i].level_name,
-				cluster_kobj, &p->levels[i].available,
+				p->kobj, &p->levels[i].available,
 				(void *)p, 0, false);
 		if (ret)
 			return ret;
 	}
 
 	list_for_each_entry(child, &p->child, list) {
-		ret = create_cluster_lvl_nodes(child, cluster_kobj);
+		ret = create_cluster_lvl_nodes(child, p->kobj);
 		if (ret)
 			return ret;
 	}
 
 	if (!list_empty(&p->cpu))
-		ret = create_cpu_lvl_nodes(p, cluster_kobj);
+		ret = create_cpu_lvl_nodes(p, p->kobj);
 
 	return ret;
+}
+
+static void remove_cluster_nodes(struct lpm_cluster *cluster)
+{
+	struct lpm_cluster *child;
+	struct lpm_cpu *lpm_cpu;
+	int i, cpu;
+
+	list_for_each_entry(child, &cluster->child, list)
+		remove_cluster_nodes(child);
+
+	list_for_each_entry(lpm_cpu, &cluster->cpu, list) {
+		for_each_cpu(cpu, &lpm_cpu->related_cpus) {
+			cpu_level_available[cpu] = NULL;
+			for (i = 1; i < cpu_sysfs[cpu].nlevels; i++)
+				kobject_put(cpu_sysfs[cpu].levels[i].kobj);
+			kobject_put(cpu_sysfs[cpu].kobj);
+			memset(&cpu_sysfs[cpu], 0, sizeof(cpu_sysfs[cpu]));
+		}
+	}
+	for (i = 0; i < cluster->nlevels; i++) {
+		kobject_put(cluster->levels[i].available.kobj);
+		cluster->levels[i].available.kobj = NULL;
+	}
+	kobject_put(cluster->kobj);
+	cluster->kobj = NULL;
+}
+
+void remove_cluster_lvl_nodes(struct lpm_cluster *cluster)
+{
+	remove_cluster_nodes(cluster);
+	lpm_pdev = NULL;
 }
 
 int lpm_cpu_mode_allow(unsigned int cpu,
@@ -676,13 +696,14 @@ struct lpm_cluster *lpm_of_parse_cluster(struct platform_device *pdev)
 
 	lpm_pdev = pdev;
 	c = parse_cluster(top, NULL);
+	of_node_put(top);
 
 	if (!c) {
+		lpm_pdev = NULL;
 		pr_err("Failed to find cluster\n");
 		return ERR_PTR(-ENODEV);
 	}
 
-	of_node_put(top);
 	return c;
 }
 
