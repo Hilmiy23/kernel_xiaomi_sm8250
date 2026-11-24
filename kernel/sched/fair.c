@@ -5939,16 +5939,16 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
 	runnable_delta = cfs_rq->h_nr_runnable;
 	idle_delta = cfs_rq->h_nr_idle;
 	for_each_sched_entity(se) {
+		cfs_rq = cfs_rq_of(se);
+
 		/* Handle any unfinished DELAY_DEQUEUE business first. */
 		if (se->sched_delayed) {
 			int flags = DEQUEUE_SLEEP | DEQUEUE_DELAYED;
 
-			dequeue_entity(qcfs_rq, se, flags);
+			dequeue_entity(cfs_rq, se, flags);
 		} else if (se->on_rq)
-                        break;
-                }
+			break;
 
-		cfs_rq = cfs_rq_of(se);
 		enqueue_entity(cfs_rq, se, ENQUEUE_WAKEUP);
 
 		cfs_rq->h_nr_queued += queued_delta;
@@ -5967,7 +5967,7 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
 		se_update_runnable(se);
 
 		cfs_rq->h_nr_queued += queued_delta;
-                cfs_rq->h_nr_runnable += runnable_delta;
+		cfs_rq->h_nr_runnable += runnable_delta;
 		cfs_rq->h_nr_idle += idle_delta;
 
 		/* end evaluation on encountering a throttled cfs_rq */
