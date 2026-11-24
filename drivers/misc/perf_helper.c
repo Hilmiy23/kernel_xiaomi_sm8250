@@ -5,6 +5,8 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/printk.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
 
 #define MAX_RECORD_NUM		2048
 #define MAX_ONE_RECORD_SIZE	128
@@ -50,35 +52,30 @@ static void perflock_record(const char *perflock_msg)
 
 static int perflock_records_show(struct seq_file *seq, void *v)
 {
+	struct perflock_records_buff *records;
 	struct rtc_time tm;
-	int i = 0;
+	u32 count, head, i;
+
+	records = kvmalloc_array(MAX_RECORD_NUM, sizeof(*records), GFP_KERNEL);
+	if (!records)
+		return -ENOMEM;
 
 	spin_lock(&plr_lock);
-	if (plr_num < MAX_RECORD_NUM) {
-		for (i = 0; i < plr_num; i++) {
-			rtc_time_to_tm(plr_buff[i].key_time.tv_sec, &tm);
-			seq_printf(seq, "%d-%02d-%02d %02d:%02d:%02d UTC { %s }\n",
-					tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-					plr_buff[i].msg);
-		}
-	} else {
-		for (i = index_head; i < MAX_RECORD_NUM; i++) {
-			rtc_time_to_tm(plr_buff[i].key_time.tv_sec, &tm);
-			seq_printf(seq, "%d-%02d-%02d %02d:%02d:%02d UTC { %s }\n",
-					tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-					plr_buff[i].msg);
-		}
-
-		if (index_head > index_tail) {
-			for (i = 0; i <= index_tail; i++) {
-				rtc_time_to_tm(plr_buff[i].key_time.tv_sec, &tm);
-				seq_printf(seq, "%d-%02d-%02d %02d:%02d:%02d UTC { %s }\n",
-						tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-						plr_buff[i].msg);
-			}
-		}
-	}
+	count = plr_num;
+	head = count == MAX_RECORD_NUM ? index_head : 0;
+	memcpy(records, plr_buff, count * sizeof(*records));
 	spin_unlock(&plr_lock);
+
+	for (i = 0; i < count; i++) {
+		struct perflock_records_buff *record =
+			&records[(head + i) % MAX_RECORD_NUM];
+
+		rtc_time_to_tm(record->key_time.tv_sec, &tm);
+		seq_printf(seq, "%d-%02d-%02d %02d:%02d:%02d UTC { %s }\n",
+			tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+			tm.tm_hour, tm.tm_min, tm.tm_sec, record->msg);
+	}
+	kvfree(records);
 
 	return 0;
 }
