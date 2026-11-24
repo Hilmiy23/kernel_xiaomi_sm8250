@@ -4785,6 +4785,11 @@ static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
 	mem_cgroup_remove_from_trees(memcg);
 	memcg_free_shrinker_maps(memcg);
 	memcg_free_kmem(memcg);
+
+	/* Creation errors can bypass the normal CSS release path. */
+	if (!(css->flags & CSS_RELEASED))
+		mem_cgroup_id_remove(memcg);
+
 	mem_cgroup_free(memcg);
 }
 
