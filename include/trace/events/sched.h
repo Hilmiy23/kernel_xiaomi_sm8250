@@ -694,7 +694,7 @@ int __trace_sched_path(struct cfs_rq *cfs_rq, char *path, int len)
 	if (path)
 		strcpy(path, "(null)");
 
-	return strlen("(null)");
+	return sizeof("(null)");
 }
 
 static inline
