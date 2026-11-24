@@ -25,6 +25,7 @@ And public attribution of xiaomi platforms(like L11R and so and)
 	};
 };
 &ufshc_mem {
+	force-g4;
 
 	hsg4_synclength = /bits/ 16 <0x198 0x4F
 				     0x0 0x0
