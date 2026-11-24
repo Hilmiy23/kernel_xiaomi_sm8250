@@ -383,6 +383,16 @@ static void vmpressure_global(gfp_t gfp, unsigned long scanned, bool critical,
 	unsigned long stall;
 	unsigned long flags;
 
+	/* Ignore stale global reclaim when no allocations are waiting. */
+	if (!critical) {
+		read_lock_irqsave(&vmpr->users_lock, flags);
+		if (!atomic_long_read(&vmpr->users)) {
+			read_unlock_irqrestore(&vmpr->users_lock, flags);
+			return;
+		}
+		read_unlock_irqrestore(&vmpr->users_lock, flags);
+	}
+
 	if (critical)
 		scanned = calculate_vmpressure_win();
 
@@ -452,24 +462,8 @@ static void __vmpressure(gfp_t gfp, struct mem_cgroup *memcg, bool critical,
 void vmpressure(gfp_t gfp, struct mem_cgroup *memcg, bool tree,
 		unsigned long scanned, unsigned long reclaimed, int order)
 {
-	struct vmpressure *vmpr = &global_vmpressure;
-	unsigned long flags;
-
 	if (order > PAGE_ALLOC_COSTLY_ORDER)
 		return;
-
-	/*
-	 * It's possible for kswapd to keep doing reclaim even though memory
-	 * pressure isn't high anymore. We should only track vmpressure when
-	 * there are failed memory allocations actively stuck in the page
-	 * allocator's slow path. No failed allocations means pressure is fine.
-	 */
-	read_lock_irqsave(&vmpr->users_lock, flags);
-	if (!atomic_long_read(&vmpr->users)) {
-		read_unlock_irqrestore(&vmpr->users_lock, flags);
-		return;
-	}
-	read_unlock_irqrestore(&vmpr->users_lock, flags);
 
 	__vmpressure(gfp, memcg, false, tree, scanned, reclaimed);
 }
