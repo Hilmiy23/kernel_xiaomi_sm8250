@@ -248,6 +248,9 @@ static int binder_install_single_page(struct binder_alloc *alloc,
 	if (!mmget_not_zero(alloc->vma_vm_mm))
 		return -ESRCH;
 
+	/* Reclaim during allocation must not hold up the target's faults. */
+	page = alloc_page(GFP_KERNEL | __GFP_HIGHMEM | __GFP_ZERO);
+
 	/*
 	 * Protected with mmap_sem in write mode as multiple tasks
 	 * might race to install the same page.
@@ -262,7 +265,6 @@ static int binder_install_single_page(struct binder_alloc *alloc,
 		goto out;
 	}
 
-	page = alloc_page(GFP_KERNEL | __GFP_HIGHMEM | __GFP_ZERO);
 	if (!page) {
 		pr_err("%d: failed to allocate page\n", alloc->pid);
 		ret = -ENOMEM;
@@ -273,15 +275,17 @@ static int binder_install_single_page(struct binder_alloc *alloc,
 	if (ret) {
 		pr_err("%d: %s failed to insert page at offset %lx with %d\n",
 		       alloc->pid, __func__, addr - alloc->buffer, ret);
-		__free_page(page);
 		ret = -ENOMEM;
 		goto out;
 	}
 
 	/* Mark page installation complete and safe to use */
 	binder_set_installed_page(lru_page, page);
+	page = NULL;
 out:
 	up_write(&alloc->vma_vm_mm->mmap_sem);
+	if (page)
+		__free_page(page);
 	mmput_async(alloc->vma_vm_mm);
 	return ret;
 }
