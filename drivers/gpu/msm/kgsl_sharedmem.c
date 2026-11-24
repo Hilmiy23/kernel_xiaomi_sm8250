@@ -761,6 +761,7 @@ int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 {
 	struct sg_table *sgt = NULL;
 	struct sg_page_iter sg_iter;
+	unsigned int nr_pages;
 
 	if (size == 0 || size > UINT_MAX)
 		return -EINVAL;
@@ -784,12 +785,15 @@ int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 			return PTR_ERR(sgt);
 	}
 
-	size += offset & PAGE_MASK;
-	offset &= ~PAGE_MASK;
+	nr_pages = PAGE_ALIGN(size + (offset & ~PAGE_MASK)) >> PAGE_SHIFT;
 
-	for_each_sg_page(sgt->sgl, &sg_iter, PAGE_ALIGN(size) >> PAGE_SHIFT,
-			offset >> PAGE_SHIFT)
+	/* Iterate physical entries, including entries merged by DMA mapping. */
+	for_each_sg_page(sgt->sgl, &sg_iter, sgt->orig_nents,
+			offset >> PAGE_SHIFT) {
 		_dma_cache_op(memdesc->dev, sg_page_iter_page(&sg_iter), op);
+		if (!--nr_pages)
+			break;
+	}
 
 	if (memdesc->sgt == NULL)
 		kgsl_free_sgt(sgt);
