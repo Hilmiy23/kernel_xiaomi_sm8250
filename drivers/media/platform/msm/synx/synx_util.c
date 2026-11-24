@@ -572,6 +572,13 @@ void *synx_from_handle(s32 synx_obj)
 	if (!synx_dev)
 		return NULL;
 
+	base = current->tgid << 16;
+	if ((base >> 16) != (synx_obj >> 16)) {
+		pr_err("current client: %d, base: %d, synx_obj: 0x%x\n",
+			current->tgid, base, synx_obj);
+		return NULL;
+	}
+
 	spin_lock_irqsave(&synx_dev->idr_lock, flags);
 	entry = idr_find(&synx_dev->synx_ids, synx_obj);
 	if (entry && entry->row) {
@@ -588,14 +595,6 @@ void *synx_from_handle(s32 synx_obj)
 	if (!row) {
 		pr_err(
 		"synx handle does not exist 0x%x\n", synx_obj);
-		return NULL;
-	}
-
-	base = current->tgid << 16;
-
-	if ((base >> 16) != (synx_obj >> 16)) {
-		pr_err("current client: %d, base: %d, synx_obj: 0x%x\n",
-			current->tgid, base, synx_obj);
 		return NULL;
 	}
 

@@ -140,8 +140,11 @@ int synx_register_callback(s32 synx_obj,
 	struct synx_callback_info *temp_cb_info;
 	struct synx_table_row *row = NULL;
 
+	if (!cb_func)
+		return -EINVAL;
+
 	row = synx_from_handle(synx_obj);
-	if (!row || !cb_func)
+	if (!row)
 		return -EINVAL;
 
 	mutex_lock(&synx_dev->row_locks[row->index]);
