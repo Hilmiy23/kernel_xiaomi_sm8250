@@ -8228,14 +8228,21 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	}
 
 cleanup:
-	scsi_dma_unmap(cmd);
-
 	ufs_spin_lock_irqsave(host->host_lock, flags);
-	ufshcd_outstanding_req_clear(hba, tag);
-	hba->lrb[tag].cmd = NULL;
+	if (hba->lrb[tag].cmd == cmd &&
+	    test_bit(tag, &hba->outstanding_reqs)) {
+		scsi_dma_unmap(cmd);
+		ufshcd_outstanding_req_clear(hba, tag);
+		hba->lrb[tag].cmd = NULL;
+		ufshcd_pm_qos_put(hba);
+		clear_bit_unlock(tag, &hba->lrb_in_use);
+		__ufshcd_release(hba, false);
+		__ufshcd_hibern8_release(hba, false);
+		if (ufshcd_is_clkscaling_supported(hba))
+			hba->clk_scaling.active_reqs--;
+		ufshcd_clk_scaling_update_busy(hba);
+	}
 	ufs_spin_unlock_irqrestore(host->host_lock, flags);
-
-	clear_bit_unlock(tag, &hba->lrb_in_use);
 
 out:
 	if (!err) {
@@ -8246,10 +8253,7 @@ out:
 		err = FAILED;
 	}
 
-	/*
-	 * This ufshcd_release_all() corresponds to the original scsi cmd that
-	 * got aborted here (as we won't get any IRQ for it).
-	 */
+	/* Drop the temporary holds taken while handling the abort. */
 	ufshcd_release_all(hba);
 	return err;
 }
