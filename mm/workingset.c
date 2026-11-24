@@ -264,7 +264,8 @@ void lru_gen_refault(struct page *page, void *shadow)
 
 	rcu_read_lock();
 	memcg = mem_cgroup_from_id(memcg_id);
-	if (!mem_cgroup_disabled() && !memcg)
+	if (!mem_cgroup_disabled() &&
+	    (!memcg || memcg != page_memcg(page)))
 		goto unlock;
 
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
