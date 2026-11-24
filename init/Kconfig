@@ -153,6 +153,19 @@ config INLINE_OPTIMIZATION
 	  optimize for size (CC_OPTIMIZE_FOR_SIZE) or optimize for
 	  performance (CC_OPTIMIZE_FOR_PERFORMANCE or
 	  CC_OPTIMIZE_FOR_PERFORMANCE_O3) configs.
+	  Clang's custom thresholds are selected separately by
+	  CLANG_INLINE_OPTIMIZATION.
+
+config CLANG_INLINE_OPTIMIZATION
+	bool "Use custom Clang inlining thresholds"
+	depends on INLINE_OPTIMIZATION && CC_IS_CLANG
+	depends on !CC_OPTIMIZE_FOR_SIZE
+	default n
+	help
+	  Apply the custom Clang inlining and loop-unrolling thresholds.
+	  These can increase kernel image size and should be evaluated for
+	  the target workload. Leave this disabled to retain the inlining
+	  policy used by earlier Clang builds.
 
 config GRAPHITE
 	bool "Use GCC Graphite loop optimizations"

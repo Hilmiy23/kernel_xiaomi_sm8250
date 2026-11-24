@@ -705,9 +705,11 @@ KBUILD_CFLAGS   += -O2
 KBUILD_AFLAGS   += -O2
 KBUILD_LDFLAGS  += -O2
 endif
+endif
 
+ifndef CONFIG_CC_OPTIMIZE_FOR_SIZE
 ifdef CONFIG_INLINE_OPTIMIZATION
-ifdef CONFIG_CC_IS_CLANG
+ifdef CONFIG_CLANG_INLINE_OPTIMIZATION
 KBUILD_CFLAGS	+= -mllvm -inline-threshold=2500
 KBUILD_CFLAGS	+= -mllvm -inlinehint-threshold=2000
 KBUILD_CFLAGS	+= -mllvm -unroll-threshold=1200
