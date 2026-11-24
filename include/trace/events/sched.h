@@ -52,7 +52,8 @@ TRACE_EVENT(sched_kthread_stop_ret,
 );
 
 /*
- * Tracepoint for task enqueue/dequeue:
+ * Tracepoint for task enqueue/dequeue. cpu_load reports aggregate CFS load,
+ * using the PELT average on SMP and the runnable load weight otherwise.
  */
 TRACE_EVENT(sched_enq_deq_task,
 
@@ -82,7 +83,12 @@ TRACE_EVENT(sched_enq_deq_task,
 		__entry->cpu		= task_cpu(p);
 		__entry->enqueue	= enqueue;
 		__entry->nr_running	= task_rq(p)->nr_running;
-		__entry->cpu_load	= task_rq(p)->cpu_load[0];
+#ifdef CONFIG_SMP
+		__entry->cpu_load	= task_rq(p)->cfs.avg.load_avg;
+#else
+		__entry->cpu_load	=
+			scale_load_down(task_rq(p)->cfs.load.weight);
+#endif
 		__entry->rt_nr_running	= task_rq(p)->rt.rt_nr_running;
 		__entry->cpus_allowed	= cpus_allowed;
 		__entry->demand		= task_load(p);
@@ -703,7 +709,8 @@ struct cfs_rq *__trace_sched_group_cfs_rq(struct sched_entity *se)
 #endif /* CREATE_TRACE_POINTS */
 
 /*
- * Tracepoint for cfs_rq load tracking:
+ * Tracepoint for cfs_rq load tracking. rbl_load reports the capacity-scaled
+ * PELT runnable average.
  */
 TRACE_EVENT(sched_load_cfs_rq,
 
@@ -725,7 +732,7 @@ TRACE_EVENT(sched_load_cfs_rq,
 		__trace_sched_path(cfs_rq, __get_dynamic_array(path),
 				   __get_dynamic_array_len(path));
 		__entry->load		= cfs_rq->avg.load_avg;
-		__entry->rbl_load 	= cfs_rq->avg.runnable_load_avg;
+		__entry->rbl_load	= cfs_rq->avg.runnable_avg;
 		__entry->util		= cfs_rq->avg.util_avg;
 	),
 
@@ -800,7 +807,8 @@ TRACE_EVENT(sched_load_avg_cpu,
 
 
 /*
- * Tracepoint for sched_entity load tracking:
+ * Tracepoint for sched_entity load tracking. rbl_load reports the
+ * capacity-scaled PELT runnable average.
  */
 TRACE_EVENT(sched_load_se,
 
@@ -831,7 +839,7 @@ TRACE_EVENT(sched_load_se,
 				      p ? TASK_COMM_LEN : sizeof("(null)"));
 		__entry->pid = p ? p->pid : -1;
 		__entry->load = se->avg.load_avg;
-		__entry->rbl_load = se->avg.runnable_load_avg;
+		__entry->rbl_load = se->avg.runnable_avg;
 		__entry->util = se->avg.util_avg;
 	),
 
