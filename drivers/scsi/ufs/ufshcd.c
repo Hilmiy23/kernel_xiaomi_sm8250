@@ -56,7 +56,7 @@ static bool ufshcd_wb_sup(struct ufs_hba *hba);
 static int ufshcd_wb_ctrl(struct ufs_hba *hba, bool enable);
 static int ufshcd_wb_buf_flush_enable(struct ufs_hba *hba);
 static int ufshcd_wb_buf_flush_disable(struct ufs_hba *hba);
-static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba);
+static int ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba, bool *needed);
 static int ufshcd_wb_toggle_flush_during_h8(struct ufs_hba *hba, bool set);
 static void ufshcd_wb_check_lifetime(struct ufs_hba *hba);
 
@@ -372,18 +372,23 @@ ufs_get_pm_lvl_to_link_pwr_state(enum ufs_pm_level lvl)
 	return ufs_pm_lvl_states[lvl].link_state;
 }
 
-static inline void ufshcd_wb_toggle_flush(struct ufs_hba *hba)
+static inline int ufshcd_wb_toggle_flush(struct ufs_hba *hba)
 {
+	bool needed;
+	int ret;
+
 	/*
 	 * Query dAvailableWriteBoosterBufferSize attribute and enable
 	 * the Write BoosterBuffer Flush if only 30% Write Booster
 	 * Buffer is available.
 	 * In reduction case, flush only if 10% is available
 	 */
-	if (ufshcd_wb_is_buf_flush_needed(hba))
-		ufshcd_wb_buf_flush_enable(hba);
-	else
-		ufshcd_wb_buf_flush_disable(hba);
+	ret = ufshcd_wb_is_buf_flush_needed(hba, &needed);
+	if (ret)
+		return ret;
+	if (needed)
+		return ufshcd_wb_buf_flush_enable(hba);
+	return ufshcd_wb_buf_flush_disable(hba);
 }
 
 static inline void ufshcd_wb_config(struct ufs_hba *hba)
@@ -7250,18 +7255,19 @@ static void ufshcd_wb_check_lifetime(struct ufs_hba *hba)
 	hba->wb_lifetime_disable_pending = pending;
 }
 
-static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
+static int ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba, bool *needed)
 {
 	int ret;
 	u32 cur_buf, status, avail_buf;
 
+	*needed = false;
 	hba->dev_info.keep_vcc_on = false;
 	if (!ufshcd_wb_sup(hba))
-		return false;
+		return 0;
 
 	ufshcd_wb_check_lifetime(hba);
 	if (hba->wb_lifetime_exhausted)
-		return false;
+		return 0;
 
 	ret = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,
 				      QUERY_ATTR_IDN_AVAIL_WB_BUFF_SIZE,
@@ -7269,7 +7275,7 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 	if (ret) {
 		dev_warn(hba->dev, "%s dAvailableWriteBoosterBufferSize read failed %d\n",
 			 __func__, ret);
-		return false;
+		return ret;
 	}
 
 	ret = ufshcd_vops_get_user_cap_mode(hba);
@@ -7283,9 +7289,9 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 	if (ret == UFS_WB_BUFF_USER_SPACE_RED_EN) {
 		if (avail_buf <= UFS_WB_10_PERCENT_BUF_REMAIN) {
 			hba->dev_info.keep_vcc_on = true;
-			return true;
+			*needed = true;
 		}
-		return false;
+		return 0;
 	} else if (ret == UFS_WB_BUFF_PRESERVE_USER_SPACE) {
 		ret = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,
 					      QUERY_ATTR_IDN_CURR_WB_BUFF_SIZE,
@@ -7293,13 +7299,13 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 		if (ret) {
 			dev_err(hba->dev, "%s dCurWriteBoosterBufferSize read failed %d\n",
 				 __func__, ret);
-			return false;
+			return ret;
 		}
 
 		if (!cur_buf) {
 			dev_info(hba->dev, "dCurWBBuf: %d WB disabled until free-space is available\n",
 				 cur_buf);
-			return false;
+			return 0;
 		}
 
 		ret = ufshcd_get_ee_status(hba, &status);
@@ -7308,9 +7314,10 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 				__func__, ret);
 			if (avail_buf < UFS_WB_40_PERCENT_BUF_REMAIN) {
 				hba->dev_info.keep_vcc_on = true;
-				return true;
+				*needed = true;
+				return 0;
 			}
-			return false;
+			return ret;
 		}
 
 		status &= hba->ee_ctrl_mask;
@@ -7318,10 +7325,10 @@ static bool ufshcd_wb_is_buf_flush_needed(struct ufs_hba *hba)
 		if ((status & MASK_EE_URGENT_BKOPS) ||
 		    (avail_buf < UFS_WB_40_PERCENT_BUF_REMAIN)) {
 			hba->dev_info.keep_vcc_on = true;
-			return true;
+			*needed = true;
 		}
 	}
-	return false;
+	return 0;
 }
 
 static bool ufshcd_rpm_dev_flush_needed(struct ufs_hba *hba)
@@ -10754,11 +10761,17 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 			/* make sure that auto bkops is disabled */
 			ufshcd_disable_auto_bkops(hba);
 		}
-		ufshcd_wb_toggle_flush(hba);
+		ret = ufshcd_wb_toggle_flush(hba);
+		if (ret) {
+			/* A WB failure must not latch a runtime PM error. */
+			ret = -EAGAIN;
+			goto enable_gating;
+		}
 		dev_flush_needed = ufshcd_rpm_dev_flush_needed(hba);
-	} else if (!ufshcd_is_runtime_pm(pm_op)) {
-		ufshcd_wb_buf_flush_disable(hba);
-		hba->dev_info.keep_vcc_on = false;
+	} else {
+		ret = ufshcd_wb_buf_flush_disable(hba);
+		if (ret)
+			goto enable_gating;
 	}
 
 	if ((req_dev_pwr_mode != hba->curr_dev_pwr_mode) &&
@@ -10766,7 +10779,9 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	      && !hba->wb_buf_flush_enabled) ||
 	     !ufshcd_is_runtime_pm(pm_op))) {
 		/* ensure that bkops is disabled */
-		ufshcd_disable_auto_bkops(hba);
+		ret = ufshcd_disable_auto_bkops(hba);
+		if (ret)
+			goto enable_gating;
 		ret = ufshcd_set_dev_pwr_mode(hba, req_dev_pwr_mode);
 		if (ret)
 			goto enable_gating;
@@ -10854,6 +10869,9 @@ enable_gating:
 out:
 	hba->pm_op_in_progress = 0;
 
+	/* Query response errors are positive; PM callbacks return errno. */
+	if (ret > 0)
+		ret = -EIO;
 	if (ret)
 		ufshcd_update_error_stats(hba, UFS_ERR_SUSPEND);
 	else if (ufshcd_is_runtime_pm(pm_op) && dev_flush_needed)
@@ -10934,6 +10952,7 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 			hba->hibern8_on_idle.state = HIBERN8_EXITED;
 	}
 
+	/* Failed clears stay cached and are retried at the next idle check. */
 	ufshcd_wb_buf_flush_disable(hba);
 	if (!ufshcd_is_ufs_dev_active(hba)) {
 		ret = ufshcd_set_dev_pwr_mode(hba, UFS_ACTIVE_PWR_MODE);
@@ -11009,6 +11028,8 @@ disable_vreg:
 out:
 	hba->pm_op_in_progress = 0;
 
+	if (ret > 0)
+		ret = -EIO;
 	if (ret)
 		ufshcd_update_error_stats(hba, UFS_ERR_RESUME);
 
