@@ -18,6 +18,7 @@
 #include <linux/of_fdt.h>
 #include <linux/pm_runtime.h>
 #include <linux/security.h>
+#include <linux/smp.h>
 #include <linux/sort.h>
 #include <asm/cacheflush.h>
 
@@ -5072,6 +5073,8 @@ struct kgsl_driver kgsl_driver  = {
 };
 EXPORT_SYMBOL(kgsl_driver);
 
+static bool kgsl_core_ready;
+
 static void _unregister_device(struct kgsl_device *device)
 {
 	int minor;
@@ -5181,6 +5184,10 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 {
 	int status = -EINVAL;
 	struct sched_param param = { .sched_priority = 16 };
+
+	/* Pair with core init's release to observe initialized resources. */
+	if (!smp_load_acquire(&kgsl_core_ready))
+		return -EPROBE_DEFER;
 
 	status = _register_device(device);
 	if (status)
@@ -5369,6 +5376,8 @@ static void kgsl_core_device_release(struct device *dev)
 
 static void kgsl_core_exit(void)
 {
+	/* Module users are gone; close probe admission before teardown. */
+	smp_store_release(&kgsl_core_ready, false);
 	kgsl_core_stop_workers();
 	kgsl_events_exit();
 
@@ -5511,6 +5520,8 @@ static int __init kgsl_core_init(void)
 	memfree.list = kcalloc(MEMFREE_ENTRIES, sizeof(struct memfree_entry),
 		GFP_KERNEL);
 
+	/* Publish initialized resources to the probe's acquire load. */
+	smp_store_release(&kgsl_core_ready, true);
 	return 0;
 
 err_drawobjs:
