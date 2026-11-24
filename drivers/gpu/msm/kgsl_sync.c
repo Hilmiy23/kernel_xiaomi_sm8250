@@ -494,6 +494,7 @@ struct kgsl_syncsource {
 	struct kgsl_process_private *private;
 	struct list_head child_list_head;
 	spinlock_t lock;
+	bool dead;
 };
 
 struct kgsl_syncsource_fence {
@@ -594,17 +595,28 @@ static void kgsl_syncsource_cleanup(struct kgsl_process_private *private,
 {
 	struct kgsl_syncsource_fence *sfence, *next;
 	unsigned long flags;
+	LIST_HEAD(fences);
 
-	/* Signal all fences to release any callbacks */
+	/* Close publication before retaining the fences to be signaled. */
 	spin_lock_irqsave(&syncsource->lock, flags);
+	syncsource->dead = true;
 
 	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
 				child_list) {
-		dma_fence_signal_locked(&sfence->fence);
 		list_del_init(&sfence->child_list);
+		/* A final release may already be waiting for this lock. */
+		if (kref_get_unless_zero(&sfence->fence.refcount))
+			list_add_tail(&sfence->child_list, &fences);
 	}
 
 	spin_unlock_irqrestore(&syncsource->lock, flags);
+
+	/* Callbacks can drop their last reference and reenter the source. */
+	list_for_each_entry_safe(sfence, next, &fences, child_list) {
+		list_del_init(&sfence->child_list);
+		dma_fence_signal(&sfence->fence);
+		dma_fence_put(&sfence->fence);
+	}
 
 	/* put reference from syncsource creation */
 	kgsl_syncsource_put(syncsource);
@@ -661,6 +673,7 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
 		goto out;
 	}
 	sfence->parent = syncsource;
+	INIT_LIST_HEAD(&sfence->child_list);
 
 	/* Use a new fence context for each fence */
 	dma_fence_init(&sfence->fence, &kgsl_syncsource_fence_ops,
@@ -680,15 +693,19 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
 		ret = -EBADF;
 		goto out;
 	}
-	ret = 0;
-
-	fd_install(fd, sync_file->file);
-
-	param->fence_fd = fd;
-
 	spin_lock_irqsave(&syncsource->lock, flags);
+	if (syncsource->dead) {
+		spin_unlock_irqrestore(&syncsource->lock, flags);
+		put_unused_fd(fd);
+		ret = -EINVAL;
+		goto out;
+	}
 	list_add_tail(&sfence->child_list, &syncsource->child_list_head);
 	spin_unlock_irqrestore(&syncsource->lock, flags);
+
+	fd_install(fd, sync_file->file);
+	param->fence_fd = fd;
+	ret = 0;
 out:
 	/*
 	 * We're transferring ownership of the fence to the sync file.
