@@ -192,9 +192,18 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	int err;
 	int __argc;
 	char *_argv[10];
+	unsigned int legacy_features;
 	bool is_legacy = false;
 
 	if (argc >= 4 && !strcmp(argv[0], "AES-256-XTS")) {
+		if (argc > 4 &&
+		    (argc != 6 ||
+		     kstrtouint(argv[4], 10, &legacy_features) ||
+		     legacy_features != 1 || strcmp(argv[5], "set_dun"))) {
+			ti->error = "Invalid legacy feature arguments";
+			return -EINVAL;
+		}
+
 		__argc = 0;
 		_argv[__argc++] = "aes-xts-plain64";
 		_argv[__argc++] = argv[1];
@@ -212,7 +221,6 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		if (argc > 4)
 			_argv[__argc++] = argv[5];
 
-		_argv[__argc] = NULL;
 		argv = _argv;
 		argc = __argc;
 		is_legacy = true;
