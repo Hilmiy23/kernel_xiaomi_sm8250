@@ -2206,13 +2206,15 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 	clear_bit(FLUSHING_CACHED_CHARGE, &stock->flags);
 
 	for_each_mem_cgroup(memcg) {
+		struct mem_cgroup_stat_cpu *stat;
 		int i;
 
+		stat = per_cpu_ptr(memcg->stat_cpu, cpu);
 		for (i = 0; i < MEMCG_NR_STAT; i++) {
 			int nid;
 			long x;
 
-			x = this_cpu_xchg(memcg->stat_cpu->count[i], 0);
+			x = xchg(&stat->count[i], 0);
 			if (x)
 				atomic_long_add(x, &memcg->stat[i]);
 
@@ -2221,9 +2223,11 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 
 			for_each_node(nid) {
 				struct mem_cgroup_per_node *pn;
+				struct lruvec_stat *lstat;
 
 				pn = mem_cgroup_nodeinfo(memcg, nid);
-				x = this_cpu_xchg(pn->lruvec_stat_cpu->count[i], 0);
+				lstat = per_cpu_ptr(pn->lruvec_stat_cpu, cpu);
+				x = xchg(&lstat->count[i], 0);
 				if (x)
 					atomic_long_add(x, &pn->lruvec_stat[i]);
 			}
@@ -2232,7 +2236,7 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 		for (i = 0; i < NR_VM_EVENT_ITEMS; i++) {
 			long x;
 
-			x = this_cpu_xchg(memcg->stat_cpu->events[i], 0);
+			x = xchg(&stat->events[i], 0);
 			if (x)
 				atomic_long_add(x, &memcg->events[i]);
 		}
