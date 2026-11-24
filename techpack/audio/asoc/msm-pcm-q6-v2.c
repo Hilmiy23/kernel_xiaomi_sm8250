@@ -140,6 +140,15 @@ static void msm_pcm_route_event_handler(enum msm_pcm_routing_event event,
 	}
 }
 
+static void msm_pcm_submission_failed(struct msm_audio *prtd)
+{
+	atomic_set(&prtd->submission_error, 1);
+	atomic_set(&prtd->start, 0);
+	snd_pcm_stop_xrun(prtd->substream);
+	wake_up(&the_locks.write_wait);
+	wake_up(&the_locks.read_wait);
+}
+
 static void event_handler(uint32_t opcode,
 		uint32_t token, uint32_t *payload, void *priv)
 {
@@ -154,6 +163,8 @@ static void event_handler(uint32_t opcode,
 
 	switch (opcode) {
 	case ASM_DATA_EVENT_WRITE_DONE_V2: {
+		if (atomic_read(&prtd->submission_error))
+			break;
 		pr_debug("ASM_DATA_EVENT_WRITE_DONE_V2\n");
 		pr_debug("Buffer Consumed = 0x%08x\n", *ptrmem);
 		prtd->pcm_irq_pos += prtd->pcm_count;
@@ -170,8 +181,10 @@ static void event_handler(uint32_t opcode,
 				&size, &idx)) {
 			pr_debug("%s:writing %d bytes of buffer to dsp 2\n",
 					__func__, prtd->pcm_count);
-			q6asm_write_nolock(prtd->audio_client,
+			ret = q6asm_write_nolock(prtd->audio_client,
 				prtd->pcm_count, 0, 0, NO_TIMESTAMP);
+			if (ret < 0)
+				msm_pcm_submission_failed(prtd);
 		}
 		break;
 	}
@@ -181,6 +194,8 @@ static void event_handler(uint32_t opcode,
 		wake_up(&the_locks.eos_wait);
 		break;
 	case ASM_DATA_EVENT_READ_DONE_V2: {
+		if (atomic_read(&prtd->submission_error))
+			break;
 		pr_debug("ASM_DATA_EVENT_READ_DONE_V2\n");
 		buf_index = q6asm_get_buf_index_from_token(token);
 		if (buf_index >= CAPTURE_MAX_NUM_PERIODS) {
@@ -207,8 +222,11 @@ static void event_handler(uint32_t opcode,
 				prtd->audio_client,
 				&size, &idx) &&
 			    (substream->runtime->status->state ==
-			     SNDRV_PCM_STATE_RUNNING))
-				q6asm_read_nolock(prtd->audio_client);
+				     SNDRV_PCM_STATE_RUNNING)) {
+				ret = q6asm_read_nolock(prtd->audio_client);
+				if (ret < 0)
+					msm_pcm_submission_failed(prtd);
+			}
 		} else {
 			pr_debug("%s: reclaim flushed buf in_count %x\n",
 				__func__, atomic_read(&prtd->in_count));
@@ -218,8 +236,12 @@ static void event_handler(uint32_t opcode,
 				    prtd->audio_client,
 				    &size, &idx) &&
 				    (substream->runtime->status->state ==
-				    SNDRV_PCM_STATE_RUNNING))
-					q6asm_read_nolock(prtd->audio_client);
+					    SNDRV_PCM_STATE_RUNNING)) {
+					ret = q6asm_read_nolock(
+							prtd->audio_client);
+					if (ret < 0)
+						msm_pcm_submission_failed(prtd);
+				}
 			} else {
 				atomic_inc(&prtd->in_count);
 			}
@@ -258,6 +280,8 @@ static void event_handler(uint32_t opcode,
 	case APR_BASIC_RSP_RESULT: {
 		switch (payload[0]) {
 		case ASM_SESSION_CMD_RUN_V2:
+			if (atomic_read(&prtd->submission_error))
+				break;
 			if (substream->stream
 				!= SNDRV_PCM_STREAM_PLAYBACK) {
 				atomic_set(&prtd->start, 1);
@@ -267,22 +291,32 @@ static void event_handler(uint32_t opcode,
 				pr_debug("%s:writing %d bytes of buffer to dsp\n",
 					__func__,
 					prtd->pcm_count);
-				q6asm_write_nolock(prtd->audio_client,
+				ret = q6asm_write_nolock(prtd->audio_client,
 					prtd->pcm_count,
 					0, 0, NO_TIMESTAMP);
+				if (ret < 0) {
+					msm_pcm_submission_failed(prtd);
+					break;
+				}
 			} else {
 				while (atomic_read(&prtd->out_needed)) {
 					pr_debug("%s:writing %d bytes of buffer to dsp\n",
 						__func__,
 						prtd->pcm_count);
-					q6asm_write_nolock(prtd->audio_client,
+					ret = q6asm_write_nolock(
+						prtd->audio_client,
 						prtd->pcm_count,
 						0, 0, NO_TIMESTAMP);
+					if (ret < 0) {
+						msm_pcm_submission_failed(prtd);
+						break;
+					}
 					atomic_dec(&prtd->out_needed);
 					wake_up(&the_locks.write_wait);
 				};
 			}
-			atomic_set(&prtd->start, 1);
+			if (!atomic_read(&prtd->submission_error))
+				atomic_set(&prtd->start, 1);
 			break;
 		case ASM_STREAM_CMD_REGISTER_PP_EVENTS:
 			pr_debug("%s: ASM_STREAM_CMD_REGISTER_PP_EVENTS:",
@@ -565,12 +599,8 @@ static int msm_pcm_capture_prepare(struct snd_pcm_substream *substream)
 	prtd->samp_rate = runtime->rate;
 	prtd->channel_mode = runtime->channels;
 
-	if (prtd->enabled == IDLE || prtd->enabled == STOPPED) {
-		for (i = 0; i < runtime->periods; i++)
-			q6asm_read(prtd->audio_client);
-		prtd->periods = runtime->periods;
-	}
-
+	if (prtd->enabled == STOPPED)
+		goto queue_buffers;
 	if (prtd->enabled != IDLE)
 		return 0;
 
@@ -619,12 +649,24 @@ static int msm_pcm_capture_prepare(struct snd_pcm_substream *substream)
 						ASM_LITTLE_ENDIAN,
 						DEFAULT_QF);
 
-	if (ret < 0)
+	if (ret < 0) {
 		pr_debug("%s: cmd cfg pcm was block failed", __func__);
+		return ret;
+	}
 
 	prtd->enabled = RUNNING;
 
-	return ret;
+queue_buffers:
+	for (i = 0; i < runtime->periods; i++) {
+		ret = q6asm_read(prtd->audio_client);
+		if (ret < 0) {
+			atomic_set(&prtd->submission_error, 1);
+			return ret;
+		}
+	}
+	prtd->periods = runtime->periods;
+	prtd->enabled = RUNNING;
+	return 0;
 }
 
 static int msm_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
@@ -637,6 +679,8 @@ static int msm_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (atomic_read(&prtd->submission_error))
+			return -EPIPE;
 		pr_debug("%s: Trigger start\n", __func__);
 		ret = q6asm_run_nowait(prtd->audio_client, 0, 0, 0);
 		break;
@@ -774,6 +818,7 @@ static int msm_pcm_open(struct snd_pcm_substream *substream)
 	prtd->dsp_cnt = 0;
 	prtd->set_channel_map = false;
 	prtd->reset_event = false;
+	atomic_set(&prtd->submission_error, 0);
 	runtime->private_data = prtd;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -812,8 +857,11 @@ static int msm_pcm_playback_copy(struct snd_pcm_substream *substream, int a,
 		}
 
 		ret = wait_event_timeout(the_locks.write_wait,
-				(atomic_read(&prtd->out_count)),
+				atomic_read(&prtd->out_count) ||
+				atomic_read(&prtd->submission_error),
 				msecs_to_jiffies(TIMEOUT_MS));
+		if (atomic_read(&prtd->submission_error))
+			return -EPIPE;
 		if (!ret) {
 			pr_err("%s: wait_event_timeout failed\n", __func__);
 			ret = -ETIMEDOUT;
@@ -867,9 +915,7 @@ static int msm_pcm_playback_copy(struct snd_pcm_substream *substream, int a,
 				ret = q6asm_write(prtd->audio_client, xfer,
 							0, 0, NO_TIMESTAMP);
 				if (ret < 0) {
-					ret = -EFAULT;
-					q6asm_cpu_buf_release(IN,
-						prtd->audio_client);
+					msm_pcm_submission_failed(prtd);
 					goto fail;
 				}
 			} else
@@ -980,8 +1026,11 @@ static int msm_pcm_capture_copy(struct snd_pcm_substream *substream,
 		return -ENETRESET;
 	}
 	ret = wait_event_timeout(the_locks.read_wait,
-			(atomic_read(&prtd->in_count)),
+			atomic_read(&prtd->in_count) ||
+			atomic_read(&prtd->submission_error),
 			msecs_to_jiffies(TIMEOUT_MS));
+	if (atomic_read(&prtd->submission_error))
+		return -EPIPE;
 	if (!ret) {
 		pr_debug("%s: wait_event_timeout failed\n", __func__);
 		goto fail;
@@ -1035,8 +1084,7 @@ static int msm_pcm_capture_copy(struct snd_pcm_substream *substream,
 		ret = q6asm_read(prtd->audio_client);
 		if (ret < 0) {
 			pr_err("q6asm read failed\n");
-			ret = -EFAULT;
-			q6asm_cpu_buf_release(OUT, prtd->audio_client);
+			msm_pcm_submission_failed(prtd);
 			goto fail;
 		}
 	} else
@@ -1089,7 +1137,11 @@ static int msm_pcm_capture_close(struct snd_pcm_substream *substream)
 static int msm_pcm_copy(struct snd_pcm_substream *substream, int a,
 	 unsigned long hwoff, void __user *buf, unsigned long fbytes)
 {
+	struct msm_audio *prtd = substream->runtime->private_data;
 	int ret = 0;
+
+	if (atomic_read(&prtd->submission_error))
+		return -EPIPE;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		ret = msm_pcm_playback_copy(substream, a, hwoff, buf, fbytes);
@@ -1111,7 +1163,25 @@ static int msm_pcm_close(struct snd_pcm_substream *substream)
 
 static int msm_pcm_prepare(struct snd_pcm_substream *substream)
 {
+	struct msm_audio *prtd = substream->runtime->private_data;
 	int ret = 0;
+
+	if (atomic_read(&prtd->submission_error)) {
+		ret = q6asm_cmd(prtd->audio_client, CMD_FLUSH);
+		if (ret < 0)
+			return ret;
+		atomic_set(&prtd->start, 0);
+		atomic_set(&prtd->out_needed, 0);
+		atomic_set(&prtd->in_count, 0);
+		memset(prtd->in_frame_info, 0, sizeof(prtd->in_frame_info));
+		prtd->cmd_pending = 0;
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+			atomic_set(&prtd->out_count,
+				   substream->runtime->periods);
+		else
+			prtd->enabled = STOPPED;
+		atomic_set(&prtd->submission_error, 0);
+	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		ret = msm_pcm_playback_prepare(substream);

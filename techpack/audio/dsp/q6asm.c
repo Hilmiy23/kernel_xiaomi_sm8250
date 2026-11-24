@@ -9296,6 +9296,20 @@ fail_cmd:
 }
 EXPORT_SYMBOL(q6asm_equalizer);
 
+/* Caller holds dsp_lock from buffer selection through submission. */
+static int q6asm_submit_buffer(struct audio_client *ac,
+		struct audio_port_data *port, void *packet)
+{
+	int rc = apr_send_pkt(ac->apr, packet);
+
+	if (rc < 0)
+		return rc;
+
+	port->dsp_buf = q6asm_get_next_buf(ac, port->dsp_buf,
+					   port->max_buf_cnt);
+	return 0;
+}
+
 static int __q6asm_read(struct audio_client *ac, bool is_custom_len_reqd,
 			int len)
 {
@@ -9305,7 +9319,8 @@ static int __q6asm_read(struct audio_client *ac, bool is_custom_len_reqd,
 	struct audio_buffer        *ab;
 	int dsp_buf;
 	struct audio_port_data     *port;
-	int rc;
+	unsigned long dsp_flags;
+	int rc = -EINVAL;
 
 	if (ac == NULL) {
 		pr_err("%s: APR handle NULL\n", __func__);
@@ -9322,10 +9337,12 @@ static int __q6asm_read(struct audio_client *ac, bool is_custom_len_reqd,
 		q6asm_add_hdr(ac, &read.hdr, sizeof(read), FALSE);
 
 		mutex_lock(&port->lock);
+		spin_lock_irqsave(&port->dsp_lock, dsp_flags);
 
 		dsp_buf = port->dsp_buf;
 		if (port->buf == NULL) {
 			pr_err("%s: buf is NULL\n", __func__);
+			spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
 			mutex_unlock(&port->lock);
 			return -EINVAL;
 		}
@@ -9361,13 +9378,12 @@ static int __q6asm_read(struct audio_client *ac, bool is_custom_len_reqd,
 				   port->dsp_buf,
 				   0, /* Direction flag is NA */
 				   WAIT_CMD);
-		port->dsp_buf = q6asm_get_next_buf(ac, port->dsp_buf,
-						   port->max_buf_cnt);
-		mutex_unlock(&port->lock);
 		dev_vdbg(ac->dev, "%s: buf add[%pK] token[0x%x] uid[%d]\n",
 				__func__, &ab->phys, read.hdr.token,
 				read.seq_id);
-		rc = apr_send_pkt(ac->apr, (uint32_t *) &read);
+		rc = q6asm_submit_buffer(ac, port, &read);
+		spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
+		mutex_unlock(&port->lock);
 		if (rc < 0) {
 			pr_err("%s: read op[0x%x]rc[%d]\n",
 					__func__, read.hdr.opcode, rc);
@@ -9376,7 +9392,7 @@ static int __q6asm_read(struct audio_client *ac, bool is_custom_len_reqd,
 		return 0;
 	}
 fail_cmd:
-	return -EINVAL;
+	return rc;
 }
 
 /**
@@ -9426,7 +9442,8 @@ int q6asm_read_nolock(struct audio_client *ac)
 	struct audio_buffer        *ab;
 	int dsp_buf;
 	struct audio_port_data     *port;
-	int rc;
+	unsigned long dsp_flags;
+	int rc = -EINVAL;
 
 	if (ac == NULL) {
 		pr_err("%s: APR handle NULL\n", __func__);
@@ -9442,8 +9459,12 @@ int q6asm_read_nolock(struct audio_client *ac)
 
 		q6asm_add_hdr_async(ac, &read.hdr, sizeof(read), FALSE);
 
-
+		spin_lock_irqsave(&port->dsp_lock, dsp_flags);
 		dsp_buf = port->dsp_buf;
+		if (!port->buf) {
+			spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
+			return -EINVAL;
+		}
 		ab = &port->buf[dsp_buf];
 
 		dev_vdbg(ac->dev, "%s: session[%d]dsp-buf[%d][%pK]cpu_buf[%d][%pK]\n",
@@ -9475,12 +9496,11 @@ int q6asm_read_nolock(struct audio_client *ac)
 			}
 		}
 
-		port->dsp_buf = q6asm_get_next_buf(ac, port->dsp_buf,
-						   port->max_buf_cnt);
 		dev_vdbg(ac->dev, "%s: buf add[%pK] token[0x%x] uid[%d]\n",
 				__func__, &ab->phys, read.hdr.token,
 				read.seq_id);
-		rc = apr_send_pkt(ac->apr, (uint32_t *) &read);
+		rc = q6asm_submit_buffer(ac, port, &read);
+		spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
 		if (rc < 0) {
 			pr_err("%s: read op[0x%x]rc[%d]\n",
 					__func__, read.hdr.opcode, rc);
@@ -9489,7 +9509,7 @@ int q6asm_read_nolock(struct audio_client *ac)
 		return 0;
 	}
 fail_cmd:
-	return -EINVAL;
+	return rc;
 }
 EXPORT_SYMBOL(q6asm_read_nolock);
 
@@ -9681,12 +9701,13 @@ EXPORT_SYMBOL(q6asm_async_read);
 int q6asm_write(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 		uint32_t lsw_ts, uint32_t flags)
 {
-	int rc = 0;
+	int rc = -EINVAL;
 	struct asm_data_cmd_write_v2 write;
 	struct asm_buffer_node *buf_node = NULL;
 	struct audio_port_data *port;
 	struct audio_buffer    *ab;
 	int dsp_buf = 0;
+	unsigned long dsp_flags;
 
 	if (ac == NULL) {
 		pr_err("%s: APR handle NULL\n", __func__);
@@ -9705,8 +9726,14 @@ int q6asm_write(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 		q6asm_add_hdr(ac, &write.hdr, sizeof(write),
 				FALSE);
 		mutex_lock(&port->lock);
+		spin_lock_irqsave(&port->dsp_lock, dsp_flags);
 
 		dsp_buf = port->dsp_buf;
+		if (!port->buf) {
+			spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
+			mutex_unlock(&port->lock);
+			return -EINVAL;
+		}
 		ab = &port->buf[dsp_buf];
 
 		q6asm_update_token(&write.hdr.token,
@@ -9727,8 +9754,6 @@ int q6asm_write(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 			write.flags = (0x00000000 | (flags & 0x800000FF));
 		else
 			write.flags = (0x80000000 | flags);
-		port->dsp_buf = q6asm_get_next_buf(ac, port->dsp_buf,
-						   port->max_buf_cnt);
 		buf_node = list_first_entry(&ac->port[IN].mem_map_handle,
 				struct asm_buffer_node,
 				list);
@@ -9742,11 +9767,11 @@ int q6asm_write(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 				write.seq_id,
 				write.buf_size,
 				write.mem_map_handle);
-		mutex_unlock(&port->lock);
-
 		config_debug_fs_write(ab);
 
-		rc = apr_send_pkt(ac->apr, (uint32_t *) &write);
+		rc = q6asm_submit_buffer(ac, port, &write);
+		spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
+		mutex_unlock(&port->lock);
 		if (rc < 0) {
 			pr_err("%s: write op[0x%x]rc[%d]\n",
 					__func__, write.hdr.opcode, rc);
@@ -9755,7 +9780,7 @@ int q6asm_write(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 		return 0;
 	}
 fail_cmd:
-	return -EINVAL;
+	return rc;
 }
 EXPORT_SYMBOL(q6asm_write);
 
@@ -9775,12 +9800,13 @@ EXPORT_SYMBOL(q6asm_write);
 int q6asm_write_nolock(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 			uint32_t lsw_ts, uint32_t flags)
 {
-	int rc = 0;
+	int rc = -EINVAL;
 	struct asm_data_cmd_write_v2 write;
 	struct asm_buffer_node *buf_node = NULL;
 	struct audio_port_data *port;
 	struct audio_buffer    *ab;
 	int dsp_buf = 0;
+	unsigned long dsp_flags;
 
 	if (ac == NULL) {
 		pr_err("%s: APR handle NULL\n", __func__);
@@ -9799,7 +9825,12 @@ int q6asm_write_nolock(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 		q6asm_add_hdr_async(ac, &write.hdr, sizeof(write),
 				FALSE);
 
+		spin_lock_irqsave(&port->dsp_lock, dsp_flags);
 		dsp_buf = port->dsp_buf;
+		if (!port->buf) {
+			spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
+			return -EINVAL;
+		}
 		ab = &port->buf[dsp_buf];
 
 		q6asm_update_token(&write.hdr.token,
@@ -9825,9 +9856,6 @@ int q6asm_write_nolock(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 			write.flags = (0x00000000 | (flags & 0x800000FF));
 		else
 			write.flags = (0x80000000 | flags);
-		port->dsp_buf = q6asm_get_next_buf(ac, port->dsp_buf,
-						   port->max_buf_cnt);
-
 		dev_vdbg(ac->dev, "%s: ab->phys[%pK]bufadd[0x%x]token[0x%x] buf_id[0x%x]buf_size[0x%x]mmaphdl[0x%x]"
 				, __func__,
 				&ab->phys,
@@ -9837,7 +9865,8 @@ int q6asm_write_nolock(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 				write.buf_size,
 				write.mem_map_handle);
 
-		rc = apr_send_pkt(ac->apr, (uint32_t *) &write);
+		rc = q6asm_submit_buffer(ac, port, &write);
+		spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
 		if (rc < 0) {
 			pr_err("%s: write op[0x%x]rc[%d]\n",
 					__func__, write.hdr.opcode, rc);
@@ -9846,7 +9875,7 @@ int q6asm_write_nolock(struct audio_client *ac, uint32_t len, uint32_t msw_ts,
 		return 0;
 	}
 fail_cmd:
-	return -EINVAL;
+	return rc;
 }
 EXPORT_SYMBOL(q6asm_write_nolock);
 
@@ -10792,21 +10821,23 @@ static void q6asm_reset_buf_state(struct audio_client *ac)
 	int loopcnt = 0;
 	int used;
 	struct audio_port_data *port = NULL;
+	unsigned long dsp_flags;
 
 	if (ac->io_mode & SYNC_IO_MODE) {
 		used = (ac->io_mode & TUN_WRITE_IO_MODE ? 1 : 0);
 		mutex_lock(&ac->cmd_lock);
 		for (loopcnt = 0; loopcnt <= OUT; loopcnt++) {
 			port = &ac->port[loopcnt];
+			mutex_lock(&port->lock);
+			spin_lock_irqsave(&port->dsp_lock, dsp_flags);
 			cnt = port->max_buf_cnt - 1;
 			port->dsp_buf = 0;
 			port->cpu_buf = 0;
-			while (cnt >= 0) {
-				if (!port->buf)
-					continue;
-				port->buf[cnt].used = used;
-				cnt--;
-			}
+			if (port->buf)
+				while (cnt >= 0)
+					port->buf[cnt--].used = used;
+			spin_unlock_irqrestore(&port->dsp_lock, dsp_flags);
+			mutex_unlock(&port->lock);
 		}
 		mutex_unlock(&ac->cmd_lock);
 	}

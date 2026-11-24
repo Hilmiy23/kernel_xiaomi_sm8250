@@ -88,6 +88,7 @@ struct msm_audio {
 	atomic_t out_count;
 	atomic_t in_count;
 	atomic_t out_needed;
+	atomic_t submission_error;
 	atomic_t eos;
 	int out_head;
 	int periods;
