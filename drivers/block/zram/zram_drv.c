@@ -32,8 +32,12 @@
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
+#include <linux/ktime.h>
 
 #include "zram_drv.h"
+
+#define CREATE_TRACE_POINTS
+#include <trace/events/zram.h>
 
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
@@ -1657,15 +1661,29 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 	unsigned int size;
 	void *src, *dst;
 	int ret, prio;
+	bool trace_wait = trace_zram_stream_wait_enabled();
+	bool trace_decode;
+	u64 start = 0;
 
 	handle = zram_get_handle(zram, index);
 	size = zram_get_obj_size(zram, index);
 	prio = zram_get_priority(zram, index);
 
+	if (trace_wait)
+		start = ktime_get_ns();
 	zstrm = zcomp_stream_get(zram->comps[prio]);
+	if (trace_wait)
+		trace_zram_stream_wait(zram->comps[prio]->ops->name, index,
+			false, ktime_get_ns() - start);
 	src = zs_obj_read_begin(zram->mem_pool, handle, zstrm->local_copy);
 	dst = kmap(page);
+	trace_decode = trace_zram_decompress_enabled();
+	if (trace_decode)
+		start = ktime_get_ns();
 	ret = zcomp_decompress(zram->comps[prio], zstrm, src, size, dst);
+	if (trace_decode)
+		trace_zram_decompress(zram->comps[prio]->ops->name, index,
+			size, ktime_get_ns() - start, ret);
 	kunmap(page);
 	zs_obj_read_end(zram->mem_pool, handle, src);
 	zcomp_stream_put(zstrm);
@@ -1808,8 +1826,11 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	unsigned int comp_len;
 	void *mem;
 	struct zcomp_strm *zstrm;
+	struct zcomp *comp;
 	unsigned long element;
 	bool same_filled;
+	bool trace_wait, trace_alloc;
+	u64 start = 0;
 
 	mem = kmap_atomic(page);
 	same_filled = page_same_filled(mem, &element);
@@ -1817,10 +1838,16 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 	if (same_filled)
 		return write_same_filled_page(zram, element, index);
 
-	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
+	comp = zram->comps[ZRAM_PRIMARY_COMP];
+	trace_wait = trace_zram_stream_wait_enabled();
+	if (trace_wait)
+		start = ktime_get_ns();
+	zstrm = zcomp_stream_get(comp);
+	if (trace_wait)
+		trace_zram_stream_wait(comp->ops->name, index, true,
+				       ktime_get_ns() - start);
 	mem = kmap(page);
-	ret = zcomp_compress(zram->comps[ZRAM_PRIMARY_COMP], zstrm,
-			     mem, &comp_len);
+	ret = zcomp_compress(comp, zstrm, mem, &comp_len);
 	kunmap(page);
 
 	if (unlikely(ret)) {
@@ -1834,9 +1861,19 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 		return write_incompressible_page(zram, page, index);
 	}
 
+	trace_alloc = trace_zram_store_alloc_enabled();
+	if (trace_alloc)
+		start = ktime_get_ns();
 	handle = zs_malloc(zram->mem_pool, comp_len,
 			   GFP_NOIO | __GFP_NOWARN |
 			   __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
+	if (trace_alloc) {
+		int alloc_error = IS_ERR_VALUE(handle) ?
+			(int)PTR_ERR((void *)handle) : 0;
+
+		trace_zram_store_alloc(comp->ops->name, index, comp_len,
+				      ktime_get_ns() - start, alloc_error);
+	}
 	if (IS_ERR_VALUE(handle)) {
 		zcomp_stream_put(zstrm);
 		return PTR_ERR((void *)handle);

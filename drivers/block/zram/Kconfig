@@ -20,6 +20,17 @@ config ZRAM_BACKEND_LZ4
 	select LZ4_COMPRESS
 	select LZ4_DECOMPRESS
 
+config ZRAM_TRACE
+	bool "Trace zram stream waits and allocation latency"
+	depends on ZRAM && TRACING
+	help
+	  Record compression-stream acquisition, decompression and compressed
+	  object allocation time. These events separate contention on a stream
+	  from backend decode work and allocation that may enter reclaim.
+	  Records include the compressor, zram slot, task group and result.
+	  Timing is collected only while each event is enabled. Leave this
+	  disabled for normal builds.
+
 config ZRAM_BACKEND_LZ4HC
 	bool "lz4hc compression support"
 	depends on ZRAM
