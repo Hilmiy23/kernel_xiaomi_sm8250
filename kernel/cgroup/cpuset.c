@@ -881,10 +881,18 @@ void rebuild_sched_domains(void)
 static int update_cpus_allowed(struct cpuset *cs, struct task_struct *p,
 			       const struct cpumask *new_mask)
 {
+	struct cpumask requested;
+	const struct cpumask *mask = &p->cpus_requested;
 	int ret;
 
 	if (cpumask_subset(&p->cpus_requested, cs->cpus_requested)) {
-		ret = set_cpus_allowed_ptr(p, &p->cpus_requested);
+		if (is_in_v2_mode()) {
+			cpumask_and(&requested, mask, new_mask);
+			if (cpumask_empty(&requested))
+				return set_cpus_allowed_ptr(p, new_mask);
+			mask = &requested;
+		}
+		ret = set_cpus_allowed_ptr(p, mask);
 		if (!ret)
 			return ret;
 	}
