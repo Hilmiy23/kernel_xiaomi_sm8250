@@ -1360,6 +1360,8 @@ static int syna_tcm_write_message(struct syna_tcm_hcd *tcm_hcd,
 	unsigned int xfer_length;
 	unsigned int remaining_length;
 	unsigned int command_status;
+	bool quiesce_polling = resp_buf && tcm_hcd->do_polling &&
+			       polling_delay_ms;
 
 	if (response_code != NULL)
 		*response_code = STATUS_INVALID;
@@ -1370,7 +1372,20 @@ static int syna_tcm_write_message(struct syna_tcm_hcd *tcm_hcd,
 		return -EINVAL;
 	}
 
-	mutex_lock(&tcm_hcd->command_mutex);
+	for (;;) {
+		/* Quiesce the reader without holding either writer lock. */
+		if (quiesce_polling) {
+			cancel_delayed_work_sync(&tcm_hcd->polling_work);
+			flush_workqueue(tcm_hcd->polling_workqueue);
+		}
+		mutex_lock(&tcm_hcd->command_mutex);
+		/* A writer may have requeued polling while we waited. */
+		if (!quiesce_polling ||
+		    (!delayed_work_pending(&tcm_hcd->polling_work) &&
+		     !work_busy(&tcm_hcd->polling_work.work)))
+			break;
+		mutex_unlock(&tcm_hcd->command_mutex);
+	}
 
 	mutex_lock(&tcm_hcd->rw_ctrl_mutex);
 
@@ -1378,11 +1393,6 @@ static int syna_tcm_write_message(struct syna_tcm_hcd *tcm_hcd,
 		retval = syna_tcm_raw_write(tcm_hcd, command, payload, length);
 		mutex_unlock(&tcm_hcd->rw_ctrl_mutex);
 		goto exit;
-	}
-
-	if (tcm_hcd->do_polling && polling_delay_ms) {
-		cancel_delayed_work_sync(&tcm_hcd->polling_work);
-		flush_workqueue(tcm_hcd->polling_workqueue);
 	}
 
 	atomic_set(&tcm_hcd->command_status, CMD_BUSY);
