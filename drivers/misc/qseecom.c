@@ -18,6 +18,7 @@
 #include <linux/sched.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/io.h>
 #include <linux/msm_ion.h>
 #include <linux/types.h>
@@ -379,6 +380,17 @@ struct qseecom_listener_handle {
 };
 
 static struct qseecom_control qseecom;
+static DECLARE_RWSEM(qseecom_client_sem);
+
+static int qseecom_client_get(void)
+{
+	down_read(&qseecom_client_sem);
+	if (atomic_read(&qseecom.qseecom_state) == QSEECOM_STATE_NOT_READY) {
+		up_read(&qseecom_client_sem);
+		return -EPERM;
+	}
+	return 0;
+}
 
 struct qseecom_dev_handle {
 	enum qseecom_client_handle_type type;
@@ -1745,6 +1757,7 @@ static int __qseecom_unregister_listener_kthread_func(void *data)
 	while (!kthread_should_stop()) {
 		wait_event_interruptible(
 			qseecom.unregister_lsnr_kthread_wq,
+			kthread_should_stop() ||
 			atomic_read(&qseecom.unregister_lsnr_kthread_state)
 				== LSNR_UNREG_KT_WAKEUP);
 		pr_debug("kthread to unregister listener is called %d\n",
@@ -3227,6 +3240,7 @@ static int __qseecom_unload_app_kthread_func(void *data)
 	while (!kthread_should_stop()) {
 		wait_event_interruptible(
 			qseecom.unload_app_kthread_wq,
+			kthread_should_stop() ||
 			atomic_read(&qseecom.unload_app_kthread_state)
 				== UNLOAD_APP_KT_WAKEUP);
 		pr_debug("kthread to unload app is called, state %d\n",
@@ -4977,7 +4991,7 @@ static int qseecom_unload_commonlib_image(void)
 	return ret;
 }
 
-int qseecom_start_app(struct qseecom_handle **handle,
+static int __qseecom_start_app(struct qseecom_handle **handle,
 						char *app_name, uint32_t size)
 {
 	int32_t ret = 0;
@@ -5032,7 +5046,7 @@ int qseecom_start_app(struct qseecom_handle **handle,
 				&data->sglistinfo_shm);
 	if (!data->sglistinfo_ptr) {
 		ret = -ENOMEM;
-		goto err;
+		goto err_free;
 	}
 
 	init_waitqueue_head(&data->abort_wq);
@@ -5057,7 +5071,7 @@ int qseecom_start_app(struct qseecom_handle **handle,
 					pr_err("App %d (%s) ref_cnt overflow\n",
 						app_id, app_ireq.app_name);
 					ret = -EINVAL;
-					goto err;
+					goto err_unlock_app_list;
 				}
 				entry->ref_cnt++;
 				found_app = true;
@@ -5134,20 +5148,35 @@ int qseecom_start_app(struct qseecom_handle **handle,
 	__wakeup_unload_app_kthread();
 	return 0;
 
+err_unlock_app_list:
+	spin_unlock_irqrestore(&qseecom.registered_app_list_lock, flags);
 err:
+	mutex_unlock(&app_access_lock);
+err_free:
 	if (va)
 		__qseecom_free_coherent_buf(size, va, pa);
 	__qseecom_free_tzbuf(&data->sglistinfo_shm);
 	kfree(data);
 	kfree(*handle);
 	*handle = NULL;
-	mutex_unlock(&app_access_lock);
 	__wakeup_unload_app_kthread();
+	return ret;
+}
+
+int qseecom_start_app(struct qseecom_handle **handle, char *app_name,
+		uint32_t size)
+{
+	int ret = qseecom_client_get();
+
+	if (ret)
+		return ret;
+	ret = __qseecom_start_app(handle, app_name, size);
+	up_read(&qseecom_client_sem);
 	return ret;
 }
 EXPORT_SYMBOL(qseecom_start_app);
 
-int qseecom_shutdown_app(struct qseecom_handle **handle)
+static int __qseecom_shutdown_app(struct qseecom_handle **handle)
 {
 	int ret = -EINVAL;
 	struct qseecom_dev_handle *data;
@@ -5201,9 +5230,20 @@ int qseecom_shutdown_app(struct qseecom_handle **handle)
 	__wakeup_unload_app_kthread();
 	return ret;
 }
+
+int qseecom_shutdown_app(struct qseecom_handle **handle)
+{
+	int ret = qseecom_client_get();
+
+	if (ret)
+		return ret;
+	ret = __qseecom_shutdown_app(handle);
+	up_read(&qseecom_client_sem);
+	return ret;
+}
 EXPORT_SYMBOL(qseecom_shutdown_app);
 
-int qseecom_send_command(struct qseecom_handle *handle, void *send_buf,
+static int __qseecom_send_command(struct qseecom_handle *handle, void *send_buf,
 			uint32_t sbuf_len, void *resp_buf, uint32_t rbuf_len)
 {
 	int ret = 0;
@@ -5291,9 +5331,22 @@ int qseecom_send_command(struct qseecom_handle *handle, void *send_buf,
 			req.resp_len, req.resp_buf);
 	return ret;
 }
+
+int qseecom_send_command(struct qseecom_handle *handle, void *send_buf,
+		uint32_t sbuf_len, void *resp_buf, uint32_t rbuf_len)
+{
+	int ret = qseecom_client_get();
+
+	if (ret)
+		return ret;
+	ret = __qseecom_send_command(handle, send_buf, sbuf_len, resp_buf,
+				    rbuf_len);
+	up_read(&qseecom_client_sem);
+	return ret;
+}
 EXPORT_SYMBOL(qseecom_send_command);
 
-int qseecom_set_bandwidth(struct qseecom_handle *handle, bool high)
+static int __qseecom_set_bandwidth(struct qseecom_handle *handle, bool high)
 {
 	int ret = 0;
 
@@ -5325,9 +5378,20 @@ int qseecom_set_bandwidth(struct qseecom_handle *handle, bool high)
 	}
 	return ret;
 }
+
+int qseecom_set_bandwidth(struct qseecom_handle *handle, bool high)
+{
+	int ret = qseecom_client_get();
+
+	if (ret)
+		return ret;
+	ret = __qseecom_set_bandwidth(handle, high);
+	up_read(&qseecom_client_sem);
+	return ret;
+}
 EXPORT_SYMBOL(qseecom_set_bandwidth);
 
-int qseecom_process_listener_from_smcinvoke(struct scm_desc *desc)
+static int __qseecom_process_listener_from_smcinvoke(struct scm_desc *desc)
 {
 	struct qseecom_registered_app_list dummy_app_entry = { {0} };
 	struct qseecom_dev_handle dummy_private_data = {0};
@@ -5369,6 +5433,17 @@ int qseecom_process_listener_from_smcinvoke(struct scm_desc *desc)
 	desc->ret[0] = resp.result;
 	desc->ret[1] = resp.resp_type;
 	desc->ret[2] = resp.data;
+	return ret;
+}
+
+int qseecom_process_listener_from_smcinvoke(struct scm_desc *desc)
+{
+	int ret = qseecom_client_get();
+
+	if (ret)
+		return ret;
+	ret = __qseecom_process_listener_from_smcinvoke(desc);
+	up_read(&qseecom_client_sem);
 	return ret;
 }
 EXPORT_SYMBOL(qseecom_process_listener_from_smcinvoke);
@@ -9617,45 +9692,69 @@ static int qseecom_remove(struct platform_device *pdev)
 {
 	struct qseecom_registered_kclient_list *kclient = NULL;
 	struct qseecom_registered_kclient_list *kclient_tmp = NULL;
+	struct qseecom_dev_handle *data;
+	LIST_HEAD(clients);
+	LIST_HEAD(failed);
 	unsigned long flags = 0;
 	int ret = 0;
+	int rc;
 
+	/* A client operation may drop app_access_lock while waiting in SCM. */
+	down_write(&qseecom_client_sem);
 	atomic_set(&qseecom.qseecom_state, QSEECOM_STATE_NOT_READY);
 	spin_lock_irqsave(&qseecom.registered_kclient_list_lock, flags);
+	list_splice_init(&qseecom.registered_kclient_list_head, &clients);
+	spin_unlock_irqrestore(&qseecom.registered_kclient_list_lock, flags);
 
-	list_for_each_entry_safe(kclient, kclient_tmp,
-		&qseecom.registered_kclient_list_head, list) {
-
-		/* Break the loop if client handle is NULL */
+	list_for_each_entry_safe(kclient, kclient_tmp, &clients, list) {
 		if (!kclient->handle) {
 			list_del(&kclient->list);
 			kzfree(kclient);
-			break;
+			continue;
 		}
 
-		list_del(&kclient->list);
+		data = kclient->handle->dev;
 		mutex_lock(&app_access_lock);
-		ret = qseecom_unload_app(kclient->handle->dev, false);
+		rc = qseecom_unload_app(data, false);
 		mutex_unlock(&app_access_lock);
-		if (!ret) {
-			kzfree(kclient->handle->dev);
-			kzfree(kclient->handle);
-			kzfree(kclient);
+		if (rc) {
+			/* Retain buffers that secure world may still access. */
+			list_move_tail(&kclient->list, &failed);
+			if (!ret)
+				ret = rc;
+			pr_err("kernel client unload failed: %d\n", rc);
+			continue;
 		}
+		list_del(&kclient->list);
+		if (data->client.sb_virt)
+			__qseecom_free_coherent_buf(data->client.sb_length,
+				data->client.sb_virt, data->client.sb_phys);
+		__qseecom_free_tzbuf(&data->sglistinfo_shm);
+		kzfree(data);
+		kzfree(kclient->handle);
+		kzfree(kclient);
 	}
 
+	spin_lock_irqsave(&qseecom.registered_kclient_list_lock, flags);
+	list_splice_tail_init(&failed, &qseecom.registered_kclient_list_head);
 	spin_unlock_irqrestore(&qseecom.registered_kclient_list_lock, flags);
 
-	if (qseecom.qseos_version > QSEEE_VERSION_00)
-		qseecom_unload_commonlib_image();
-
-	qseecom_deregister_shmbridge();
+	/* Keep the bridge and clocks alive through deferred cleanup. */
 	kthread_stop(qseecom.unload_app_kthread_task);
 	kthread_stop(qseecom.unregister_lsnr_kthread_task);
+
+	if (qseecom.qseos_version > QSEEE_VERSION_00) {
+		mutex_lock(&app_access_lock);
+		qseecom_unload_commonlib_image();
+		mutex_unlock(&app_access_lock);
+	}
+
+	qseecom_deregister_shmbridge();
 	qseecom_deinit_bus();
 	qseecom_deinit_clk();
 	qseecom_release_ce_data();
 	qseecom_deinit_dev();
+	up_write(&qseecom_client_sem);
 	return ret;
 }
 
@@ -9796,6 +9895,8 @@ static struct platform_driver qseecom_plat_driver = {
 	.driver = {
 		.name = "qseecom",
 		.of_match_table = qseecom_match,
+		/* Open files pin the module, but cannot pin a sysfs unbind. */
+		.suppress_bind_attrs = true,
 	},
 };
 
