@@ -1076,6 +1076,7 @@ TRACE_EVENT(sched_task_util,
 		__entry->need_idle              = need_idle;
 		__entry->fastpath               = fastpath;
 		__entry->placement_boost        = placement_boost;
+		__entry->rtg_cpu                = -1;
 		__entry->latency                = (sched_clock() - start_t);
 		__entry->stune_boosted          = stune_boosted;
 		__entry->is_rtg                 = is_rtg;
