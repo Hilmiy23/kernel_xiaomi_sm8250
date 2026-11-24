@@ -474,6 +474,8 @@ static struct ufs_dev_fix ufs_fixups[] = {
 
 static irqreturn_t ufshcd_intr(int irq, void *__hba);
 static irqreturn_t ufshcd_tmc_handler(struct ufs_hba *hba);
+static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
+					unsigned long completed_reqs);
 static void ufshcd_async_scan(void *data, async_cookie_t cookie);
 static int ufshcd_reset_and_restore(struct ufs_hba *hba);
 static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd);
@@ -4132,6 +4134,7 @@ ufshcd_dev_cmd_completion(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 static int ufshcd_wait_for_dev_cmd(struct ufs_hba *hba,
 		struct ufshcd_lrb *lrbp, int max_timeout)
 {
+	const u32 tag = lrbp->task_tag;
 	int err = 0;
 	unsigned long time_left;
 	unsigned long flags;
@@ -4154,15 +4157,15 @@ static int ufshcd_wait_for_dev_cmd(struct ufs_hba *hba,
 		err = -ETIMEDOUT;
 		dev_dbg(hba->dev, "%s: dev_cmd request timedout, tag %d\n",
 			__func__, lrbp->task_tag);
-		if (!ufshcd_clear_cmd(hba, lrbp->task_tag))
+		if (!ufshcd_clear_cmd(hba, lrbp->task_tag)) {
 			/* successfully cleared the command, retry if needed */
 			err = -EAGAIN;
-		/*
-		 * in case of an error, after clearing the doorbell,
-		 * we also need to clear the outstanding_request
-		 * field in hba
-		 */
-		ufshcd_outstanding_req_clear(hba, lrbp->task_tag);
+			ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+			/* Complete only if the interrupt has not done so. */
+			if (test_bit(tag, &hba->outstanding_reqs))
+				__ufshcd_transfer_req_compl(hba, BIT(tag));
+			ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+		}
 	}
 
 	if (err && err != -EAGAIN)
@@ -4205,8 +4208,19 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 		has_read_lock = true;
 	}
 
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	/* A failed clear must not let a retry overwrite a live descriptor. */
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag)) {
+		err = -EBUSY;
+		ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+		goto out_unlock;
+	}
+	/* Harvest a late completion if its interrupt has not arrived yet. */
+	if (test_bit(tag, &hba->outstanding_reqs))
+		__ufshcd_transfer_req_compl(hba, BIT(tag));
 	/* in-flight bookkeeping for clock gating / hibern8-on-idle */
 	set_bit(tag, &hba->lrb_in_use);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	init_completion(&wait);
 	lrbp = &hba->lrb[tag];
@@ -4235,7 +4249,12 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 			err ? "query_complete_err" : "query_complete");
 
 out_put_tag:
-	clear_bit_unlock(tag, &hba->lrb_in_use);
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	hba->dev_cmd.complete = NULL;
+	if (!test_bit(tag, &hba->outstanding_reqs))
+		clear_bit_unlock(tag, &hba->lrb_in_use);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+out_unlock:
 	if (has_read_lock)
 		up_read(&hba->lock);
 	return err;
@@ -6698,6 +6717,9 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 				ufshcd_cond_add_cmd_trace(hba, index,
 						"dev_cmd_cmpl");
 				complete(hba->dev_cmd.complete);
+			} else {
+				/* Release a slot left by a timed-out waiter. */
+				clear_bit_unlock(index, &hba->lrb_in_use);
 			}
 		}
 		if (ufshcd_is_clkscaling_supported(hba))
