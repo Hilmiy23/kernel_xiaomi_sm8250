@@ -584,6 +584,7 @@ struct smb_charger {
 	u32			sdam_base;
 	bool			pd_not_supported;
 	bool			batt_verified;
+	int			input_suspend;
 
 	/* locks */
 	struct mutex		smb_lock;
@@ -594,6 +595,8 @@ struct smb_charger {
 	struct mutex		adc_lock;
 	struct mutex		dpdm_lock;
 	struct mutex		typec_lock;
+	/* Serializes bypass transitions and charge-pump input votes. */
+	struct mutex		input_suspend_lock;
 
 	/* power supplies */
 	struct power_supply		*batt_psy;

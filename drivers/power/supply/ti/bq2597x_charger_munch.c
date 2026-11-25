@@ -19,6 +19,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/power_supply.h>
+#include <linux/pmic-voter.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
@@ -2073,11 +2074,28 @@ static int bq2597x_charger_set_property(struct power_supply *psy,
 				       const union power_supply_propval *val)
 {
 	struct bq2597x *bq = power_supply_get_drvdata(psy);
+	struct votable *chg_disable = NULL;
+	int ret = 0;
+
+	/* Serialize pump starts with activation of battery bypass. */
+	if (prop == POWER_SUPPLY_PROP_CHARGING_ENABLED && val->intval) {
+		chg_disable = find_votable("CHG_DISABLE");
+		if (chg_disable) {
+			lock_votable(chg_disable);
+			if (is_client_vote_enabled_locked(chg_disable,
+							  "BYPASS_VOTER")) {
+				unlock_votable(chg_disable);
+				return -EBUSY;
+			}
+		}
+	}
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-		bq2597x_enable_charge(bq, val->intval);
-		bq2597x_check_charge_enabled(bq, &bq->charge_enabled);
+		ret = bq2597x_enable_charge(bq, val->intval);
+		if (!ret)
+			ret = bq2597x_check_charge_enabled(bq,
+							   &bq->charge_enabled);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		bq2597x_set_present(bq, !!val->intval);
@@ -2094,10 +2112,14 @@ static int bq2597x_charger_set_property(struct power_supply *psy,
 		sc8551_set_charge_mode(bq, val->intval);
 		break;
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		break;
 	}
 
-	return 0;
+	if (chg_disable)
+		unlock_votable(chg_disable);
+
+	return ret;
 }
 
 static int bq2597x_charger_is_writeable(struct power_supply *psy,

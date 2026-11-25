@@ -45,7 +45,6 @@
 
 bool off_charge_flag;
 static bool first_boot_flag;
-static int bypass_charging = 0;
 
 static void update_sw_icl_max(struct smb_charger *chg, int pst);
 static int smblib_get_prop_typec_mode(struct smb_charger *chg);
@@ -2404,13 +2403,7 @@ int smblib_vbus_regulator_is_enabled(struct regulator_dev *rdev)
 int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
-	if ((get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1)) {
-		val->intval = 1;
-	} else if (bypass_charging) {
-		val->intval = 2;
-	} else {
-		val->intval = 0;
-	}
+	val->intval = READ_ONCE(chg->input_suspend);
 
 	return 0;
 }
@@ -3171,45 +3164,109 @@ static void smblib_get_start_vbat_before_step_charge(struct smb_charger *chg)
  * BATTERY PSY SETTERS *
  ***********************/
 
+static int smblib_resume_main_input(struct smb_charger *chg)
+{
+	int rc;
+
+	/* These votes park the buck input while a charge pump is running. */
+	rc = vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER, false, 0);
+	if (rc < 0)
+		return rc;
+
+	rc = vote(chg->usb_icl_votable, MAIN_ICL_MIN_VOTER, false, 0);
+	if (rc < 0)
+		return rc;
+
+	/* vote() caches its result even if the hardware write failed. */
+	return rerun_election(chg->usb_icl_votable);
+}
+
+static int smblib_disable_charge_pumps(struct smb_charger *chg)
+{
+	static const char * const names[] = {
+		"bq2597x-slave", "bq2597x-master", "bq2597x-standalone",
+	};
+	const enum power_supply_property prop =
+		POWER_SUPPLY_PROP_CHARGING_ENABLED;
+	union power_supply_propval val = { .intval = 0 };
+	struct power_supply *psy;
+	int i, rc, ret = 0;
+
+	/* BQ and LN8000 variants register the same power supply names. */
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		psy = power_supply_get_by_name(names[i]);
+		if (!psy)
+			continue;
+
+		rc = power_supply_set_property(psy, prop, &val);
+		power_supply_put(psy);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't disable %s rc=%d\n",
+				   names[i], rc);
+			if (!ret)
+				ret = rc;
+		}
+	}
+
+	return ret;
+}
+
 int smblib_set_prop_input_suspend(struct smb_charger *chg,
 				  const union power_supply_propval *val)
 {
-	int rc = 0;
+	bool bypass = val->intval == 1;
+	int rc, ret = 0, old_mode;
 
-	/* vote 0mA when suspended */
+	/* Keep the existing ABI: 0/2 allow charging, 1 requests bypass. */
+	if (val->intval < 0 || val->intval > 2)
+		return -EINVAL;
+
+	mutex_lock(&chg->input_suspend_lock);
+	old_mode = chg->input_suspend;
+	/* Pump enable paths serialize against this vote before starting. */
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, bypass, 0);
+	if (!rc)
+		rc = rerun_election(chg->chg_disable_votable);
+	if (rc < 0) {
+		ret = rc;
+		vote(chg->chg_disable_votable, BYPASS_VOTER, old_mode == 1, 0);
+		rc = rerun_election(chg->chg_disable_votable);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't restore charging vote rc=%d\n",
+				   rc);
+		goto out;
+	}
+
+	WRITE_ONCE(chg->input_suspend, val->intval);
+	if (bypass) {
+		ret = smblib_disable_charge_pumps(chg);
+		rc = smblib_resume_main_input(chg);
+		if (rc < 0 && !ret)
+			ret = rc;
+	}
+
+	/* Leave the input powered, subject to adapter and protection votes. */
 	rc = vote(chg->usb_icl_votable, USER_VOTER, false, 0);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't vote to %s USB rc=%d\n",
-			(bool)val->intval ? "suspend" : "resume", rc);
-		return rc;
-	}
-
+	if (!rc)
+		rc = rerun_election(chg->usb_icl_votable);
+	if (rc < 0 && !ret)
+		ret = rc;
 	rc = vote(chg->dc_suspend_votable, USER_VOTER, false, 0);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't vote to %s DC rc=%d\n",
-			(bool)val->intval ? "suspend" : "resume", rc);
-		return rc;
-	}
+	if (!rc)
+		rc = rerun_election(chg->dc_suspend_votable);
+	if (rc < 0 && !ret)
+		ret = rc;
 
-	if (val->intval == 1) {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 1, 0);
-          	bypass_charging = 0;
-      	} else if (val->intval == 2) {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-          	bypass_charging = 1;
-      	} else {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-          	bypass_charging = 0;
-      	}
-
- 	if (rc < 0) {
-  		smblib_err(chg, "Couldn't vote to %d input_suspend rc=%d\n",
-  			val->intval, rc);
-  		return rc;
-  	}
+out:
+	mutex_unlock(&chg->input_suspend_lock);
+	if (ret < 0)
+		smblib_err(chg, "Couldn't set input_suspend=%d rc=%d\n",
+			   val->intval, ret);
 
 	power_supply_changed(chg->batt_psy);
-	return rc;
+	if (chg->usb_psy)
+		power_supply_changed(chg->usb_psy);
+	return ret;
 }
 
 int smblib_set_prop_battery_input_suspend(struct smb_charger *chg,
@@ -3518,11 +3575,6 @@ static int smblib_therm_charging(struct smb_charger *chg)
 	if (chg->thermal_remove)
 			chg->system_temp_level = 0;
 
-#ifdef CONFIG_D8G_SERVICE
-	if (skip_thermal || bypass_charging)
-		chg->system_temp_level = 0;
-#endif
-
 	if (chg->system_temp_level >= MAX_TEMP_LEVEL)
 		return 0;
 
@@ -3612,9 +3664,6 @@ static void smblib_thermal_setting_work(struct work_struct *work)
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 			thermal_setting_work.work);
 
-	if (bypass_charging)
-		chg->pps_thermal_level = 0;
-
 	if (chg->pps_thermal_level > chg->system_temp_level) {
 		if (chg->pps_thermal_level - chg->system_temp_level >= 2)
 			chg->pps_thermal_level -= 2;
@@ -3677,9 +3726,6 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 	vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
 #endif
 
-	if (bypass_charging)
-		chg->system_temp_level = 0;
-
 	if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE)
 		queue_delayed_work(system_power_efficient_wq, &chg->thermal_setting_work, 3 * HZ);
 	else
@@ -3691,22 +3737,27 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 				const union power_supply_propval *val)
 {
-	int icl = 0;
+	int rc = 0, icl = 0;
+
+	mutex_lock(&chg->input_suspend_lock);
+	/* A pump handoff must not suspend the system supply during bypass. */
+	if (chg->input_suspend == 1) {
+		rc = smblib_resume_main_input(chg);
+		goto out;
+	}
+
 	if (chg->is_qc_class_a && !chg->qc3_raise_done)
 		icl = MAIN_ICL_MIN;
 
 	if (val->intval == 0) {
 		if (chg->six_pin_step_charge_enable) {
-			vote(chg->usb_icl_votable, MAIN_ICL_MIN_VOTER,
-						true, MAIN_ICL_MIN);
-		}
-		else {
+			rc = vote(chg->usb_icl_votable, MAIN_ICL_MIN_VOTER,
+				  true, MAIN_ICL_MIN);
+		} else {
 			if (chg->power_good_en)
-				vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER,
-						true, MAIN_CHG_SUSPEND_ICL);
-			else
-				vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER,
-						true, icl);
+				icl = MAIN_CHG_SUSPEND_ICL;
+			rc = vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER,
+				  true, icl);
 		}
 		
 #if (!defined CONFIG_FUEL_GAUGE_BQ27Z561_MUNCH) && (!defined CONFIG_DUAL_FUEL_GAUGE_BQ27Z561)
@@ -3717,11 +3768,11 @@ int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 
 	} else {
 		if (chg->six_pin_step_charge_enable)
-			vote(chg->usb_icl_votable, MAIN_ICL_MIN_VOTER,
-						false, 0);
+			rc = vote(chg->usb_icl_votable, MAIN_ICL_MIN_VOTER,
+				  false, 0);
 		else
-			vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER,
-						false, 0);
+			rc = vote(chg->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER,
+				  false, 0);
 						
 #if (!defined CONFIG_FUEL_GAUGE_BQ27Z561_MUNCH) && (!defined CONFIG_DUAL_FUEL_GAUGE_BQ27Z561)
 		if (is_client_vote_enabled(chg->fcc_votable, ESR_WORK_VOTER))
@@ -3730,7 +3781,9 @@ int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 #endif
 	}
 
-	return 0;
+out:
+	mutex_unlock(&chg->input_suspend_lock);
+	return rc;
 }
 
 int smblib_get_prop_type_recheck(struct smb_charger *chg,
@@ -12615,6 +12668,7 @@ int smblib_init(struct smb_charger *chg)
 	mutex_init(&chg->irq_status_lock);
 	mutex_init(&chg->dcin_aicl_lock);
 	mutex_init(&chg->dpdm_lock);
+	mutex_init(&chg->input_suspend_lock);
 	spin_lock_init(&chg->typec_pr_lock);
 	INIT_WORK(&chg->batt_update_work, batt_update_work);
 	INIT_WORK(&chg->bms_update_work, bms_update_work);

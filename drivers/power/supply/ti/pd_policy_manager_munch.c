@@ -1689,6 +1689,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 {
 	int ret;
 	union power_supply_propval val = {0,};
+	union power_supply_propval suspend;
 	int rc = 0;
 	static int tune_vbus_retry;
 	static bool stop_sw;
@@ -1704,6 +1705,18 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		pdpm->enable_bypass = val.intval;
 	}
 	usbpd_pm_check_charge_pump_model_name(pdpm);
+
+	/* Bypass can be requested while the pump is still starting up. */
+	if (pdpm->sw_psy &&
+	    !power_supply_get_property(pdpm->sw_psy,
+				      POWER_SUPPLY_PROP_INPUT_SUSPEND,
+				      &suspend) &&
+	    suspend.intval == 1 && pdpm->state != PD_PM_STATE_ENTRY &&
+	    pdpm->state != PD_PM_STATE_FC2_EXIT) {
+		stop_sw = false;
+		recover = true;
+		usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
+	}
 
 	switch (pdpm->state) {
 	case PD_PM_STATE_ENTRY:

@@ -29,6 +29,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
+#include <linux/pmic-voter.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/regmap.h>
@@ -1091,13 +1092,12 @@ static int ln8000_charger_get_property(struct power_supply *psy,
 
 static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
 {
-	int op_mode;
+	int op_mode, ret;
 
-	/* skip duplicate command of charging enable */
+	/* Charge-mode changes can start the pump without updating chg_en. */
 	ln_info("val:%d,chg_en:%d\n",val,info->chg_en);
-	if (val == info->chg_en) {
+	if (val && val == info->chg_en)
 		return 0;
-	}
 
 	if (val) {
 		ln8000_check_regmap_data(info);
@@ -1114,7 +1114,9 @@ static int psy_chg_set_charging_enable(struct ln8000_info *info, int val)
 	/* when the start-up to charging, we need to disabled rcp. */
 	ln8000_enable_rcp(info, 0);
 
-	ln8000_change_opmode(info, op_mode);
+	ret = ln8000_change_opmode(info, op_mode);
+	if (ret)
+		return ret;
 	msleep(10);
 	ln8000_update_opmode(info);
 
@@ -1206,7 +1208,23 @@ static int ln8000_charger_set_property(struct power_supply *psy,
 		const union power_supply_propval *val)
 {
 	struct ln8000_info *info = power_supply_get_drvdata(psy);
+	struct votable *chg_disable = NULL;
 	int ret = 0;
+
+	/* Changing charge mode can also start the pump; guard both paths. */
+	if ((prop == POWER_SUPPLY_PROP_CHARGING_ENABLED && val->intval) ||
+	    (prop == POWER_SUPPLY_PROP_CHARGING_MODE &&
+	     (val->intval == 0 || val->intval == 1))) {
+		chg_disable = find_votable("CHG_DISABLE");
+		if (chg_disable) {
+			lock_votable(chg_disable);
+			if (is_client_vote_enabled_locked(chg_disable,
+							  "BYPASS_VOTER")) {
+				unlock_votable(chg_disable);
+				return -EBUSY;
+			}
+		}
+	}
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
@@ -1232,6 +1250,9 @@ static int ln8000_charger_set_property(struct power_supply *psy,
 		ret = -EINVAL;
 		break;
 	}
+
+	if (chg_disable)
+		unlock_votable(chg_disable);
 
 	return ret;
 }

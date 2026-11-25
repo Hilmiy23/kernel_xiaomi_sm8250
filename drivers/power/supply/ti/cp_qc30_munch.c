@@ -931,6 +931,7 @@ void cp_statemachine(unsigned int port)
 	static bool recovery;
 	static int cp_enable_fail_count;
 	union power_supply_propval pval = {0, };
+	union power_supply_propval suspend;
 	int rc = -1;
 
 	if (!pm_state.bq2597x.vbus_pres) {
@@ -945,6 +946,26 @@ void cp_statemachine(unsigned int port)
 		pm_state.is_temp_out_fc2_range = false;
 		cp_set_fake_hvdcp3(false);
 		cp_move_state(CP_STATE_ENTRY);
+	}
+
+	/* Exit pump startup and tuning when battery bypass is requested. */
+	if (pm_state.sw_psy &&
+	    !power_supply_get_property(pm_state.sw_psy,
+				      POWER_SUPPLY_PROP_INPUT_SUSPEND,
+				      &suspend) &&
+	    suspend.intval == 1) {
+		recovery = true;
+		switch (pm_state.state) {
+		case CP_STATE_FLASH2_ENTRY:
+		case CP_STATE_FLASH2_ENTRY_1:
+		case CP_STATE_FLASH2_ENTRY_3:
+		case CP_STATE_FLASH2_TUNE:
+		case CP_STATE_FLASH2_DELAY:
+			cp_move_state(CP_STATE_SW_ENTRY);
+			break;
+		default:
+			break;
+		}
 	}
 
 	if(pm_state.sw_psy) {
