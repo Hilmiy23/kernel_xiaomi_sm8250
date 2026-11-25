@@ -10,6 +10,7 @@
 #include <linux/perf_event.h>
 #include <linux/math64.h>
 #include <linux/reboot.h>
+#include <linux/suspend.h>
 #include <asm/arch_timer.h>
 #include <asm/perf_event.h>
 #include "sched.h"
@@ -45,6 +46,7 @@ static DEFINE_STATIC_KEY_FALSE(fie_ready);
 static u64 counter_rate __read_mostly;
 static u64 min_sample_ticks __read_mostly;
 static int cpuhp_state;
+static bool fie_suspended;
 
 void fie_init_cpu_domain(const struct cpumask *cpus, unsigned int max_freq)
 {
@@ -241,7 +243,7 @@ static int fie_cpuhp_up(unsigned int cpu)
 	local_irq_save(flags);
 	reset_sfd_data(&pmu->sfd);
 	/* A pinned event may be unscheduled despite successful allocation. */
-	if (static_branch_unlikely(&fie_ready))
+	if (static_branch_unlikely(&fie_ready) && !READ_ONCE(fie_suspended))
 		fie_rebase(cpu, pmu);
 	local_irq_restore(flags);
 	return 0;
@@ -262,15 +264,64 @@ static int fie_cpuhp_down(unsigned int cpu)
 	return 0;
 }
 
-static int fie_reboot(struct notifier_block *nb, unsigned long val, void *cmd)
+static void fie_pause(void)
 {
 	int cpu;
 
-	/* Drain all IRQ-disabled readers before KVM tears down PMU access. */
+	WRITE_ONCE(fie_suspended, true);
 	static_branch_disable(&fie_ready);
+	/* Wait until every IRQ-disabled counter reader has finished. */
 	kick_all_cpus_sync();
+	cpus_read_lock();
 	for_each_possible_cpu(cpu)
 		topology_clear_counter_freq_scale(cpu);
+	cpus_read_unlock();
+}
+
+static void fie_resume_cpu(void *unused)
+{
+	unsigned int cpu = raw_smp_processor_id();
+	struct cpu_pmu *pmu = &per_cpu(cpu_pmu_evs, cpu);
+
+	pmu->valid = false;
+	reset_sfd_data(&pmu->sfd);
+}
+
+static int fie_pm_notify(struct notifier_block *nb, unsigned long event,
+			 void *unused)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		fie_pause();
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		if (!READ_ONCE(fie_suspended))
+			break;
+		/* No counter delta may span firmware suspend or a PMU reset. */
+		cpus_read_lock();
+		WRITE_ONCE(fie_suspended, false);
+		on_each_cpu(fie_resume_cpu, NULL, 1);
+		cpus_read_unlock();
+		static_branch_enable(&fie_ready);
+		break;
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block fie_pm_nb = {
+	.notifier_call = fie_pm_notify,
+};
+
+static int fie_reboot(struct notifier_block *nb, unsigned long val, void *cmd)
+{
+	/* A later PM completion must not restart the hooks during shutdown. */
+	unregister_pm_notifier(&fie_pm_nb);
+	/* Drain the hooks before KVM tears down PMU access. */
+	fie_pause();
 	cpuhp_remove_state_nocalls(cpuhp_state);
 	return NOTIFY_OK;
 }
@@ -295,9 +346,16 @@ static int __init fie_init(void)
 	if (ret)
 		return ret;
 
+	ret = register_pm_notifier(&fie_pm_nb);
+	if (ret) {
+		unregister_reboot_notifier(&fie_reboot_nb);
+		return ret;
+	}
+
 	cpuhp_state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "sched/fie:online",
 				      fie_cpuhp_up, fie_cpuhp_down);
 	if (cpuhp_state < 0) {
+		unregister_pm_notifier(&fie_pm_nb);
 		unregister_reboot_notifier(&fie_reboot_nb);
 		return cpuhp_state;
 	}
