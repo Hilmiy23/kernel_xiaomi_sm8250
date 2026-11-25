@@ -225,7 +225,8 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 			common_evs[STALL_IDX].last_delta =
 				common_evs[CYC_IDX].last_delta;
 
-		cpu_data->freq = common_evs[CYC_IDX].last_delta / max(1UL, delta);
+		cpu_data->freq =
+			common_evs[CYC_IDX].last_delta / max(1UL, delta);
 		cpu_data->stall_pct = common_evs[CYC_IDX].last_delta ?
 			div64_u64(100ULL * common_evs[STALL_IDX].last_delta,
 				  common_evs[CYC_IDX].last_delta) : 0;
@@ -278,9 +279,9 @@ static unsigned long get_cnt(struct memlat_hwmon *hw)
 
 		if (mon->access_ev_id && mon->wb_ev_id &&
 		    mon->access_ev[mon_idx].last_delta)
-			devstats->wb_pct =
-				div64_u64(100ULL * mon->wb_ev[mon_idx].last_delta,
-					  mon->access_ev[mon_idx].last_delta);
+			devstats->wb_pct = div64_u64(
+				100ULL * mon->wb_ev[mon_idx].last_delta,
+				mon->access_ev[mon_idx].last_delta);
 		else
 			devstats->wb_pct = 0;
 	}
@@ -317,6 +318,7 @@ static int set_event(struct event_data *ev, int cpu, unsigned int event_id,
 		     struct perf_event_attr *attr)
 {
 	struct perf_event *pevent;
+	u64 enabled, running;
 
 	if (!event_id)
 		return 0;
@@ -328,6 +330,9 @@ static int set_event(struct event_data *ev, int cpu, unsigned int event_id,
 
 	ev->pevent = pevent;
 	perf_event_enable(pevent);
+	/* Another monitor may already own this shared perf event. */
+	ev->prev_count = perf_event_read_value(pevent, &enabled, &running);
+	ev->last_delta = 0;
 
 	return 0;
 }
@@ -434,12 +439,32 @@ static int memlat_cpu_offline(unsigned int cpu, struct hlist_node *node)
 	return 0;
 }
 
+/* The caller holds mons_lock, before taking any devfreq lock. */
+static void memlat_update_freqs(struct memlat_cpu_grp *cpu_grp)
+{
+	unsigned int i;
+
+	for (i = 0; i < cpu_grp->num_mons; i++) {
+		struct memlat_mon *mon = &cpu_grp->mons[i];
+		struct devfreq *df;
+		int ret;
+
+		if (!mon->is_active || mon->is_suspended)
+			continue;
+
+		df = mon->hw.df;
+		mutex_lock(&df->lock);
+		ret = update_devfreq(df);
+		if (ret < 0)
+			dev_err_ratelimited(mon->hw.dev,
+					    "Memlat update failed: %d\n", ret);
+		mutex_unlock(&df->lock);
+	}
+}
+
 static int memlat_thread(void *data)
 {
-	int err;
 	struct memlat_cpu_grp *cpu_grp = data;
-	struct memlat_mon *mon;
-	unsigned int i;
 
 	set_freezable();
 
@@ -458,25 +483,10 @@ static int memlat_thread(void *data)
 			continue;
 
 		mutex_lock(&cpu_grp->mons_lock);
-		if (cpu_grp->num_active_mons && cpu_grp->update_ms != UINT_MAX) {
+		if (cpu_grp->num_active_mons &&
+		    cpu_grp->update_ms != UINT_MAX) {
 			update_counts(cpu_grp);
-			for (i = 0; i < cpu_grp->num_mons; i++) {
-				struct devfreq *df;
-
-				mon = &cpu_grp->mons[i];
-
-				if (!mon->is_active || mon->is_suspended)
-					continue;
-
-				df = mon->hw.df;
-				mutex_lock(&df->lock);
-				err = update_devfreq(df);
-				if (err < 0)
-					dev_err(mon->hw.dev,
-						"Memlat update failed: %d\n",
-						err);
-				mutex_unlock(&df->lock);
-			}
+			memlat_update_freqs(cpu_grp);
 		}
 
 		mutex_unlock(&cpu_grp->mons_lock);
@@ -512,7 +522,8 @@ static int start_hwmon(struct memlat_hwmon *hw)
 			goto fail;
 
 		atomic_set(&cpu_grp->kick, 0);
-		cpu_grp->thread = kthread_run(memlat_thread, cpu_grp, "memlat_%d",
+		cpu_grp->thread = kthread_run(memlat_thread, cpu_grp,
+					      "memlat_%d",
 					      cpumask_first(&cpu_grp->cpus));
 		if (IS_ERR(cpu_grp->thread)) {
 			ret = PTR_ERR(cpu_grp->thread);
@@ -521,6 +532,11 @@ static int start_hwmon(struct memlat_hwmon *hw)
 			cpu_grp->thread = NULL;
 			goto fail;
 		}
+	}
+
+	if (!should_init_cpu_grp) {
+		update_counts(cpu_grp);
+		memlat_update_freqs(cpu_grp);
 	}
 
 	if (mon->miss_ev) {
@@ -650,12 +666,16 @@ static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
 	spin_lock_irqsave(&cpu_grp->timer_lock, flags);
 	cpu_grp->update_ms = new_update_ms;
 	if (new_update_ms != UINT_MAX) {
-		unsigned long expires = jiffies + msecs_to_jiffies(new_update_ms);
+		unsigned long expires;
+
+		expires = jiffies + msecs_to_jiffies(new_update_ms);
 
 		cpu_grp->next_sample = expires;
 		cpu_grp->sampling = true;
 		for_each_cpu_and(cpu, &cpu_grp->cpus, cpu_online_mask) {
-			struct timer_list *timer = &to_cpu_data(cpu_grp, cpu)->timer;
+			struct timer_list *timer;
+
+			timer = &to_cpu_data(cpu_grp, cpu)->timer;
 
 			timer->expires = expires;
 			add_timer_on(timer, cpu);
