@@ -705,6 +705,9 @@ static void resume_hwmon(struct memlat_hwmon *hw)
 
 	mutex_lock(&cpu_grp->mons_lock);
 	if (mon->is_active) {
+		/* Discard activity while every private vote was quiesced. */
+		if (cpu_grp->update_ms == UINT_MAX)
+			update_counts(cpu_grp);
 		mon->is_suspended = false;
 		set_update_ms(cpu_grp);
 	}
