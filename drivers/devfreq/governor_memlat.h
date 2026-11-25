@@ -37,6 +37,8 @@ struct core_dev_map {
  * struct memlat_hwmon - Memory Latency HW monitor info
  * @start_hwmon:		Start the HW monitoring
  * @stop_hwmon:			Stop the HW monitoring
+ * @suspend_hwmon:		Quiesce updates while retaining counters.
+ * @resume_hwmon:		Resume private updates after restoring the vote.
  * @get_cnt:			Return the number of intructions executed,
  *				memory accesses and effective frequency
  * @dev:			Pointer to device that this HW monitor can
@@ -57,6 +59,8 @@ struct core_dev_map {
 struct memlat_hwmon {
 	int (*start_hwmon)(struct memlat_hwmon *hw);
 	void (*stop_hwmon)(struct memlat_hwmon *hw);
+	void (*suspend_hwmon)(struct memlat_hwmon *hw);
+	void (*resume_hwmon)(struct memlat_hwmon *hw);
 	unsigned long (*get_cnt)(struct memlat_hwmon *hw);
 	struct device_node *(*get_child_of_node)(struct device *dev);
 	void (*request_update_ms)(struct memlat_hwmon *hw,

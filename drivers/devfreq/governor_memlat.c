@@ -39,6 +39,7 @@ struct memlat_node {
 	struct devfreq_governor *gov;
 	struct attribute_group *attr_grp;
 	unsigned long resume_freq;
+	unsigned long suspend_freq;
 };
 
 static LIST_HEAD(memlat_list);
@@ -147,17 +148,24 @@ static int start_monitor(struct devfreq *df)
 	struct device *dev = df->dev.parent;
 	int ret;
 
+	mutex_lock(&df->lock);
+	node->mon_started = true;
+	node->resume_freq = 0;
+	node->suspend_freq = 0;
+	mutex_unlock(&df->lock);
+
 	ret = hw->start_hwmon(hw);
 
 	if (ret) {
+		mutex_lock(&df->lock);
+		node->mon_started = false;
+		mutex_unlock(&df->lock);
 		dev_err(dev, "Unable to start HW monitor! (%d)\n", ret);
 		return ret;
 	}
 
 	if (!hw->should_ignore_df_monitor)
 		devfreq_monitor_start(df);
-
-	node->mon_started = true;
 
 	return 0;
 }
@@ -167,7 +175,11 @@ static void stop_monitor(struct devfreq *df)
 	struct memlat_node *node = df->data;
 	struct memlat_hwmon *hw = node->hw;
 
+	mutex_lock(&df->lock);
 	node->mon_started = false;
+	node->resume_freq = 0;
+	node->suspend_freq = 0;
+	mutex_unlock(&df->lock);
 
 	if (!hw->should_ignore_df_monitor)
 		devfreq_monitor_stop(df);
@@ -216,35 +228,57 @@ static int gov_suspend(struct devfreq *df)
 {
 	struct memlat_node *node = df->data;
 	struct memlat_hwmon *hw = node->hw;
-	unsigned long prev_freq = df->previous_freq;
+	int ret;
 
-	node->mon_started = false;
+	if (hw->suspend_hwmon)
+		hw->suspend_hwmon(hw);
 	if (!hw->should_ignore_df_monitor)
 		devfreq_monitor_suspend(df);
 
 	mutex_lock(&df->lock);
-	update_devfreq(df);
+	node->suspend_freq = max(df->previous_freq, 1UL);
+	node->resume_freq = 0;
+	node->mon_started = false;
+	ret = update_devfreq(df);
+	if (ret) {
+		node->suspend_freq = 0;
+		node->mon_started = true;
+	}
 	mutex_unlock(&df->lock);
 
-	node->resume_freq = max(prev_freq, 1UL);
+	if (ret) {
+		if (!hw->should_ignore_df_monitor)
+			devfreq_monitor_resume(df);
+		if (hw->resume_hwmon)
+			hw->resume_hwmon(hw);
+	}
 
-	return 0;
+	return ret;
 }
 
 static int gov_resume(struct devfreq *df)
 {
 	struct memlat_node *node = df->data;
 	struct memlat_hwmon *hw = node->hw;
+	int ret;
 
 	mutex_lock(&df->lock);
-	update_devfreq(df);
+	node->resume_freq = node->suspend_freq;
+	ret = update_devfreq(df);
+	node->resume_freq = 0;
+	if (!ret) {
+		node->suspend_freq = 0;
+		node->mon_started = true;
+	}
 	mutex_unlock(&df->lock);
 
-	node->resume_freq = 0;
+	if (ret)
+		return ret;
 
 	if (!hw->should_ignore_df_monitor)
 		devfreq_monitor_resume(df);
-	node->mon_started = true;
+	if (hw->resume_hwmon)
+		hw->resume_hwmon(hw);
 
 	return 0;
 }
@@ -271,11 +305,8 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	unsigned long ratio;
 
 	/*
-	 * node->resume_freq is set to 0 at the end of resume (after the update)
-	 * and is set to df->prev_freq at the end of suspend (after the update).
-	 * This function will be called as part of the update_devfreq call in
-	 * both scenarios. As a result, this block will cause a 0 vote during
-	 * suspend and a vote for df->prev_freq during resume.
+	 * Keep the suspended vote at zero. gov_resume() exposes the saved
+	 * frequency only while restoring it under df->lock.
 	 */
 	if (!node->mon_started) {
 		*freq = node->resume_freq;

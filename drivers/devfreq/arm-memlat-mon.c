@@ -69,6 +69,7 @@ struct cpu_data {
  *
  * @is_active:			Whether or not this mon is currently running
  *				memlat.
+ * @is_suspended:		Whether private updates are suspended.
  * @cpus:			CPUs this mon votes on behalf of. Must be a
  *				subset of @cpu_grp's CPUs. If no CPUs provided,
  *				defaults to using all of @cpu_grp's CPUs.
@@ -97,6 +98,7 @@ struct cpu_data {
  */
 struct memlat_mon {
 	bool			is_active;
+	bool			is_suspended;
 	cpumask_t		cpus;
 	unsigned int		miss_ev_id;
 	unsigned int		access_ev_id;
@@ -232,6 +234,7 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 	for (i = 0; i < cpu_grp->num_mons; i++) {
 		mon = &cpu_grp->mons[i];
 
+		/* Keep suspended monitors aligned with the shared counters. */
 		if (!mon->is_active || !mon->miss_ev)
 			continue;
 
@@ -462,7 +465,7 @@ static int memlat_thread(void *data)
 
 				mon = &cpu_grp->mons[i];
 
-				if (!mon->is_active)
+				if (!mon->is_active || mon->is_suspended)
 					continue;
 
 				df = mon->hw.df;
@@ -543,6 +546,7 @@ static int start_hwmon(struct memlat_hwmon *hw)
 		}
 	}
 
+	mon->is_suspended = false;
 	mon->is_active = true;
 	cpu_grp->num_active_mons++;
 	mon->requested_update_ms = hw->df->profile->polling_ms;
@@ -583,6 +587,7 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 		goto unlock_out;
 
 	mon->is_active = false;
+	mon->is_suspended = false;
 	cpu_grp->num_active_mons--;
 	set_update_ms(cpu_grp);
 	free_mon_evs(mon);
@@ -612,7 +617,7 @@ unlock_out:
 
 /**
  * We should set update_ms to the lowest requested_update_ms of all of the
- * active mons, or UINT_MAX (i.e. stop polling) if ALL active mons have 0.
+ * running mons, or UINT_MAX (i.e. stop polling) if none requests polling.
  * This is expected to be called with cpu_grp->mons_lock taken.
  */
 static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
@@ -623,7 +628,8 @@ static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
 
 	for (i = 0; i < cpu_grp->num_mons; i++) {
 		mon = &cpu_grp->mons[i];
-		if (mon->is_active && mon->requested_update_ms)
+		if (mon->is_active && !mon->is_suspended &&
+		    mon->requested_update_ms)
 			new_update_ms =
 				min(new_update_ms, mon->requested_update_ms);
 	}
@@ -657,6 +663,32 @@ static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
 	}
 	spin_unlock_irqrestore(&cpu_grp->timer_lock, flags);
 	put_online_cpus();
+}
+
+static void suspend_hwmon(struct memlat_hwmon *hw)
+{
+	struct memlat_mon *mon = to_mon(hw);
+	struct memlat_cpu_grp *cpu_grp = mon->cpu_grp;
+
+	mutex_lock(&cpu_grp->mons_lock);
+	if (mon->is_active) {
+		mon->is_suspended = true;
+		set_update_ms(cpu_grp);
+	}
+	mutex_unlock(&cpu_grp->mons_lock);
+}
+
+static void resume_hwmon(struct memlat_hwmon *hw)
+{
+	struct memlat_mon *mon = to_mon(hw);
+	struct memlat_cpu_grp *cpu_grp = mon->cpu_grp;
+
+	mutex_lock(&cpu_grp->mons_lock);
+	if (mon->is_active) {
+		mon->is_suspended = false;
+		set_update_ms(cpu_grp);
+	}
+	mutex_unlock(&cpu_grp->mons_lock);
 }
 
 static void request_update_ms(struct memlat_hwmon *hw, unsigned int update_ms)
@@ -876,6 +908,8 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 
 	hw->start_hwmon = &start_hwmon;
 	hw->stop_hwmon = &stop_hwmon;
+	hw->suspend_hwmon = &suspend_hwmon;
+	hw->resume_hwmon = &resume_hwmon;
 	hw->get_cnt = &get_cnt;
 	if (of_get_child_count(dev->of_node))
 		hw->get_child_of_node = &parse_child_nodes;
