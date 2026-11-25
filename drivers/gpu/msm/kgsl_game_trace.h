@@ -77,10 +77,10 @@ TRACE_EVENT(kgsl_mmu_pagefault,
 
 TRACE_EVENT(kgsl_mem_sync_cache,
 
-	TP_PROTO(struct kgsl_mem_entry *entry, u64 offset, u64 length,
+	TP_PROTO(struct kgsl_mem_entry *mem_entry, u64 offset, u64 length,
 		 unsigned int op),
 
-	TP_ARGS(entry, offset, length, op),
+	TP_ARGS(mem_entry, offset, length, op),
 
 	TP_STRUCT__entry(
 		__field(u64, gpuaddr)
@@ -92,12 +92,13 @@ TRACE_EVENT(kgsl_mem_sync_cache,
 	),
 
 	TP_fast_assign(
-		__entry->gpuaddr = entry->memdesc.gpuaddr;
+		__entry->gpuaddr = mem_entry->memdesc.gpuaddr;
 		__entry->offset = offset;
 		__entry->length = length;
-		__entry->id = entry->id;
+		__entry->id = mem_entry->id;
 		__entry->op = op;
-		__entry->tgid = entry->priv ? pid_nr(entry->priv->pid) : 0;
+		__entry->tgid = mem_entry->priv ?
+			pid_nr(mem_entry->priv->pid) : 0;
 	),
 
 	TP_printk("gpuaddr=%llx offset=%llu length=%llu id=%u op=%x tgid=%d",
