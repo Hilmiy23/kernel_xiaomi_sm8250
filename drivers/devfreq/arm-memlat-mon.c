@@ -28,6 +28,7 @@
 #include <linux/mutex.h>
 #include <linux/kthread.h>
 #include <linux/freezer.h>
+#include <linux/hrtimer.h>
 
 enum common_ev_idx {
 	INST_IDX,
@@ -128,6 +129,8 @@ struct memlat_mon {
  * @mons:			All of the memlat_mon structs representing
  *				the different voters who share this cpu_grp.
  * @mons_lock:		A lock used to protect the @mons.
+ * @state_lock:		Serializes start/stop through kthread teardown.
+ * @init_mons_lock:		Serializes monitor probing.
  */
 struct memlat_cpu_grp {
 	cpumask_t		cpus;
@@ -147,6 +150,8 @@ struct memlat_cpu_grp {
 	unsigned int		num_active_mons;
 	struct memlat_mon	*mons;
 	struct mutex		mons_lock;
+	struct mutex		state_lock;
+	struct mutex		init_mons_lock;
 };
 
 struct memlat_mon_spec {
@@ -315,7 +320,7 @@ static int init_common_evs(struct memlat_cpu_grp *cpu_grp,
 			ret = set_event(&common_evs[i], cpu,
 					cpu_grp->common_ev_ids[i], attr);
 			if (ret)
-				break;
+				return ret;
 		}
 	}
 
@@ -331,6 +336,22 @@ static void free_common_evs(struct memlat_cpu_grp *cpu_grp)
 
 		for (i = 0; i < NUM_COMMON_EVS; i++)
 			delete_event(&common_evs[i]);
+	}
+}
+
+static void free_mon_evs(struct memlat_mon *mon)
+{
+	unsigned int cpu;
+
+	for_each_cpu(cpu, &mon->cpus) {
+		unsigned int idx = cpu - cpumask_first(&mon->cpus);
+
+		if (mon->miss_ev)
+			delete_event(&mon->miss_ev[idx]);
+		if (mon->access_ev)
+			delete_event(&mon->access_ev[idx]);
+		if (mon->wb_ev)
+			delete_event(&mon->wb_ev[idx]);
 	}
 }
 
@@ -355,18 +376,24 @@ static int memlat_thread(void *data)
 	set_freezable();
 
 	while (true) {
-		wait_event_freezable(cpu_grp->waitq, atomic_read(&cpu_grp->kick) ||
-				     kthread_should_stop());
+		wait_event_interruptible(cpu_grp->waitq,
+					 atomic_read(&cpu_grp->kick) ||
+					 kthread_should_stop() ||
+					 freezing(current));
 
 		if (kthread_freezable_should_stop(NULL))
 			break;
 
-		atomic_set(&cpu_grp->kick, 0);
+		if (!atomic_xchg(&cpu_grp->kick, 0))
+			continue;
 		if (oops_in_progress)
 			continue;
 
 		mutex_lock(&cpu_grp->mons_lock);
-		if (cpu_grp->num_active_mons) {
+		if (cpu_grp->num_active_mons && cpu_grp->update_ms != UINT_MAX) {
+			/* An interval change may have armed another timeout. */
+			hrtimer_cancel(&cpu_grp->timer);
+			atomic_set(&cpu_grp->kick, 0);
 			update_counts(cpu_grp);
 			for (i = 0; i < cpu_grp->num_mons; i++) {
 				struct devfreq *df;
@@ -398,25 +425,33 @@ static int memlat_thread(void *data)
 	return 0;
 }
 
+static void set_update_ms(struct memlat_cpu_grp *cpu_grp);
+
 static int start_hwmon(struct memlat_hwmon *hw)
 {
 	int ret = 0;
 	unsigned int cpu;
 	struct memlat_mon *mon = to_mon(hw);
 	struct memlat_cpu_grp *cpu_grp = mon->cpu_grp;
+	struct task_struct *thread = NULL;
 	bool should_init_cpu_grp;
 	struct perf_event_attr *attr = alloc_attr();
 
 	if (!attr)
 		return -ENOMEM;
 
+	mutex_lock(&cpu_grp->state_lock);
 	mutex_lock(&cpu_grp->mons_lock);
-	should_init_cpu_grp = !(cpu_grp->num_active_mons++);
+	if (mon->is_active)
+		goto unlock_out;
+
+	should_init_cpu_grp = !cpu_grp->num_active_mons;
 	if (should_init_cpu_grp) {
 		ret = init_common_evs(cpu_grp, attr);
 		if (ret)
-			goto unlock_out;
+			goto fail;
 
+		atomic_set(&cpu_grp->kick, 0);
 		cpu_grp->thread = kthread_run(memlat_thread, cpu_grp, "memlat_%d",
 					      cpumask_first(&cpu_grp->cpus));
 		if (IS_ERR(cpu_grp->thread)) {
@@ -424,7 +459,7 @@ static int start_hwmon(struct memlat_hwmon *hw)
 			dev_err(mon->hw.dev, "Failed to create memlat kthread: %d\n",
 				ret);
 			cpu_grp->thread = NULL;
-			goto unlock_out;
+			goto fail;
 		}
 	}
 
@@ -435,45 +470,44 @@ static int start_hwmon(struct memlat_hwmon *hw)
 			ret = set_event(&mon->miss_ev[idx], cpu,
 					mon->miss_ev_id, attr);
 			if (ret)
-				goto unlock_out;
+				goto fail;
 
 			if (mon->access_ev_id && mon->wb_ev_id) {
 				ret = set_event(&mon->access_ev[idx], cpu,
 						mon->access_ev_id, attr);
 				if (ret)
-					goto unlock_out;
+					goto fail;
 
 				ret = set_event(&mon->wb_ev[idx], cpu,
 						mon->wb_ev_id, attr);
 				if (ret)
-					goto unlock_out;
+					goto fail;
 			}
 		}
 	}
 
 	mon->is_active = true;
-
+	cpu_grp->num_active_mons++;
+	mon->requested_update_ms = hw->df->profile->polling_ms;
 	if (should_init_cpu_grp)
-		hrtimer_start(&cpu_grp->timer,
-			      ms_to_ktime(cpu_grp->update_ms),
-			      HRTIMER_MODE_REL);
+		cpu_grp->last_update_ts = ktime_get();
+	set_update_ms(cpu_grp);
+	goto unlock_out;
 
-unlock_out:
-	if (ret < 0 && should_init_cpu_grp) {
-		struct task_struct *thread = cpu_grp->thread;
+fail:
+	free_mon_evs(mon);
+	if (should_init_cpu_grp) {
+		thread = cpu_grp->thread;
 
 		cpu_grp->thread = NULL;
-		hrtimer_cancel(&cpu_grp->timer);
 		free_common_evs(cpu_grp);
-
-		mutex_unlock(&cpu_grp->mons_lock);
-
-		if (thread)
-			kthread_stop(thread);
-	} else {
-		mutex_unlock(&cpu_grp->mons_lock);
 	}
 
+unlock_out:
+	mutex_unlock(&cpu_grp->mons_lock);
+	if (thread)
+		kthread_stop(thread);
+	mutex_unlock(&cpu_grp->state_lock);
 	kfree(attr);
 
 	return ret;
@@ -484,17 +518,21 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 	unsigned int cpu;
 	struct memlat_mon *mon = to_mon(hw);
 	struct memlat_cpu_grp *cpu_grp = mon->cpu_grp;
+	struct task_struct *thread = NULL;
 
+	mutex_lock(&cpu_grp->state_lock);
 	mutex_lock(&cpu_grp->mons_lock);
+	if (!mon->is_active)
+		goto unlock_out;
+
 	mon->is_active = false;
 	cpu_grp->num_active_mons--;
+	set_update_ms(cpu_grp);
+	free_mon_evs(mon);
 
 	for_each_cpu(cpu, &mon->cpus) {
-		unsigned int idx = cpu - cpumask_first(&mon->cpus);
 		struct dev_stats *devstats = to_devstats(mon, cpu);
 
-		if (mon->miss_ev)
-			delete_event(&mon->miss_ev[idx]);
 		devstats->inst_count = 0;
 		devstats->mem_count = 0;
 		devstats->freq = 0;
@@ -503,24 +541,21 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 	}
 
 	if (!cpu_grp->num_active_mons) {
-		struct task_struct *thread;
-
-		hrtimer_cancel(&cpu_grp->timer);
 		thread = cpu_grp->thread;
 		cpu_grp->thread = NULL;
 		free_common_evs(cpu_grp);
-		mutex_unlock(&cpu_grp->mons_lock);
-
-		if (thread)
-			kthread_stop(thread);
-	} else {
-		mutex_unlock(&cpu_grp->mons_lock);
 	}
+
+unlock_out:
+	mutex_unlock(&cpu_grp->mons_lock);
+	if (thread)
+		kthread_stop(thread);
+	mutex_unlock(&cpu_grp->state_lock);
 }
 
 /**
  * We should set update_ms to the lowest requested_update_ms of all of the
- * active mons, or 0 (i.e. stop polling) if ALL active mons have 0.
+ * active mons, or UINT_MAX (i.e. stop polling) if ALL active mons have 0.
  * This is expected to be called with cpu_grp->mons_lock taken.
  */
 static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
@@ -608,7 +643,6 @@ static struct device_node *parse_child_nodes(struct device *dev)
 	return NULL;
 }
 
-#define DEFAULT_UPDATE_MS 100
 static int memlat_cpu_grp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -671,11 +705,13 @@ static int memlat_cpu_grp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&cpu_grp->mons_lock);
+	mutex_init(&cpu_grp->state_lock);
+	mutex_init(&cpu_grp->init_mons_lock);
 	hrtimer_init(&cpu_grp->timer, CLOCK_BOOTTIME, HRTIMER_MODE_REL);
 	cpu_grp->timer.function = memlat_hrtimer_handler;
 	init_waitqueue_head(&cpu_grp->waitq);
 	atomic_set(&cpu_grp->kick, 0);
-	cpu_grp->update_ms = DEFAULT_UPDATE_MS;
+	cpu_grp->update_ms = UINT_MAX;
 
 	dev_set_drvdata(dev, cpu_grp);
 
@@ -697,7 +733,7 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 		return -ENODEV;
 	}
 
-	mutex_lock_nested(&cpu_grp->mons_lock, SINGLE_DEPTH_NESTING);
+	mutex_lock(&cpu_grp->init_mons_lock);
 	mon = &cpu_grp->mons[cpu_grp->num_inited_mons];
 	mon->is_active = false;
 	mon->requested_update_ms = 0;
@@ -812,7 +848,7 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 		cpu_grp->num_inited_mons++;
 
 unlock_out:
-	mutex_unlock(&cpu_grp->mons_lock);
+	mutex_unlock(&cpu_grp->init_mons_lock);
 	return ret;
 }
 
