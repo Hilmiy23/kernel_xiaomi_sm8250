@@ -28,10 +28,40 @@ DEFINE_PER_CPU(unsigned long, freq_scale) = SCHED_CAPACITY_SCALE;
 DEFINE_PER_CPU(unsigned long, max_cpu_freq);
 DEFINE_PER_CPU(unsigned long, max_freq_scale) = SCHED_CAPACITY_SCALE;
 
+#ifdef CONFIG_SCHED_FIE
+static DEFINE_PER_CPU(raw_spinlock_t, freq_scale_lock) =
+	__RAW_SPIN_LOCK_UNLOCKED(freq_scale_lock);
+static DEFINE_PER_CPU(bool, freq_counter_active);
+static DEFINE_PER_CPU(unsigned long, cpufreq_freq_scale) = SCHED_CAPACITY_SCALE;
+
+void topology_clear_counter_freq_scale(unsigned int cpu)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, cpu), flags);
+	per_cpu(freq_counter_active, cpu) = false;
+	WRITE_ONCE(per_cpu(freq_scale, cpu), per_cpu(cpufreq_freq_scale, cpu));
+	raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, cpu), flags);
+}
+
+void topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, cpu), flags);
+	per_cpu(freq_counter_active, cpu) = true;
+	WRITE_ONCE(per_cpu(freq_scale, cpu), scale);
+	raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, cpu), flags);
+}
+#endif
+
 void arch_set_freq_scale(const struct cpumask *cpus, unsigned long cur_freq,
 			 unsigned long max_freq)
 {
 	unsigned long scale;
+#ifdef CONFIG_SCHED_FIE
+	unsigned long flags;
+#endif
 	int i;
 
 	if (WARN_ON_ONCE(!cur_freq || !max_freq))
@@ -40,8 +70,17 @@ void arch_set_freq_scale(const struct cpumask *cpus, unsigned long cur_freq,
 	scale = (cur_freq << SCHED_CAPACITY_SHIFT) / max_freq;
 
 	for_each_cpu(i, cpus) {
-		per_cpu(freq_scale, i) = scale;
+#ifdef CONFIG_SCHED_FIE
+		raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, i), flags);
+		/* Keep the fallback current while a counter owns the scale. */
+		per_cpu(cpufreq_freq_scale, i) = scale;
+		if (!per_cpu(freq_counter_active, i))
+#endif
+			WRITE_ONCE(per_cpu(freq_scale, i), scale);
 		per_cpu(max_cpu_freq, i) = max_freq;
+#ifdef CONFIG_SCHED_FIE
+		raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, i), flags);
+#endif
 	}
 }
 

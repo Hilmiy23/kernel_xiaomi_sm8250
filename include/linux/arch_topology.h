@@ -27,6 +27,11 @@ void topology_set_cpu_scale(unsigned int cpu, unsigned long capacity);
 
 DECLARE_PER_CPU(unsigned long, freq_scale);
 
+#ifdef CONFIG_SCHED_FIE
+void topology_clear_counter_freq_scale(unsigned int cpu);
+void topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale);
+#endif
+
 static inline
 unsigned long topology_get_freq_scale(int cpu)
 {
