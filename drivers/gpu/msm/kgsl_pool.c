@@ -6,6 +6,7 @@
 #include <asm/cacheflush.h>
 #include <linux/highmem.h>
 #include <linux/of.h>
+#include <linux/rcupdate.h>
 #include <linux/scatterlist.h>
 #include <linux/swap.h>
 
@@ -40,8 +41,22 @@ struct kgsl_page_pool {
 
 static struct kgsl_page_pool kgsl_pools[KGSL_MAX_POOLS];
 static int kgsl_num_pools;
-static int kgsl_pool_max_pages;
+static unsigned int kgsl_pool_max_pages;
+static bool kgsl_pools_online;
 
+static bool kgsl_pool_is_online(void)
+{
+	/* Pool configuration is published before opening the access gate. */
+	return smp_load_acquire(&kgsl_pools_online);
+}
+
+static enum node_stat_item kgsl_pool_page_stat(struct kgsl_page_pool *pool)
+{
+	if (pool->allocation_allowed)
+		return NR_KERNEL_MISC_RECLAIMABLE;
+
+	return NR_UNRECLAIMABLE_PAGES;
+}
 
 /* Returns KGSL pool corresponding to input page order*/
 static struct kgsl_page_pool *
@@ -61,11 +76,10 @@ _kgsl_get_pool_from_order(unsigned int order)
 static void
 _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 {
-
-	llist_add((struct llist_node *)&p->lru, &pool->page_list);
 	atomic_inc(&pool->page_count);
-	mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
-			    (1 << pool->pool_order));
+	mod_node_page_state(page_pgdat(p), kgsl_pool_page_stat(pool),
+			    1L << pool->pool_order);
+	llist_add((struct llist_node *)&p->lru, &pool->page_list);
 }
 
 /* Returns a page from specified pool */
@@ -83,27 +97,32 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 		atomic_dec(&pool->page_count);
 		p = container_of((struct list_head *)node, typeof(*p), lru);
 		mod_node_page_state(page_pgdat(p),
-				    NR_KERNEL_MISC_RECLAIMABLE,
-				    -(1 << pool->pool_order));
+				    kgsl_pool_page_stat(pool),
+				    -(1L << pool->pool_order));
 	}
 	return p;
 }
 
-/* Returns the number of pages in specified pool */
-static int
-kgsl_pool_size(struct kgsl_page_pool *pool)
+/* Return the number of base pages held by this pool. */
+static unsigned long kgsl_pool_size(struct kgsl_page_pool *pool)
 {
-	return atomic_read(&pool->page_count) * (1 << pool->pool_order);
+	unsigned long count = atomic_read(&pool->page_count);
+
+	return count << pool->pool_order;
 }
 
-/* Returns the number of pages in all kgsl page pools */
-static int kgsl_pool_size_total(void)
+static unsigned long kgsl_pool_size_total(bool reclaimable)
 {
+	unsigned long total = 0;
 	int i;
-	int total = 0;
 
-	for (i = 0; i < kgsl_num_pools; i++)
-		total += kgsl_pool_size(&kgsl_pools[i]);
+	for (i = 0; i < kgsl_num_pools; i++) {
+		struct kgsl_page_pool *pool = &kgsl_pools[i];
+
+		if (!reclaimable || pool->allocation_allowed)
+			total += kgsl_pool_size(pool);
+	}
+
 	return total;
 }
 
@@ -124,77 +143,30 @@ static void _kgsl_free_pages(struct page *page, int order)
 	__free_pages(page, order);
 }
 
-/*
- * This will shrink the specified pool by num_pages or its pool_size,
- * whichever is smaller.
- */
-static unsigned int
-_kgsl_pool_shrink(struct kgsl_page_pool *pool, int num_pages)
+/* Reclaim a budget in base pages, starting at the highest order. */
+static unsigned long kgsl_pool_reduce(unsigned long nr_to_scan, bool exit)
 {
-	int j;
-	unsigned int pcount = 0;
-
-	if (pool == NULL || num_pages <= 0)
-		return pcount;
-
-	for (j = 0; j < num_pages >> pool->pool_order; j++) {
-		struct page *page = _kgsl_pool_get_page(pool);
-
-		if (page != NULL) {
-			_kgsl_free_pages(page, pool->pool_order);
-			pcount += (1 << pool->pool_order);
-		} else {
-			/* Break as this pool is empty */
-			break;
-		}
-	}
-
-	return pcount;
-}
-
-/*
- * This function reduces the total pool size
- * to number of pages specified by target_pages.
- *
- * If target_pages are greater than current pool size
- * nothing needs to be done otherwise remove
- * (current_pool_size - target_pages) pages from pool
- * starting from higher order pool.
- */
-static unsigned long
-kgsl_pool_reduce(unsigned int target_pages, bool exit)
-{
-	int total_pages = 0;
+	unsigned long freed = 0;
 	int i;
-	int nr_removed;
-	struct kgsl_page_pool *pool;
-	unsigned long pcount = 0;
 
-	total_pages = kgsl_pool_size_total();
+	for (i = kgsl_num_pools - 1; i >= 0 && freed < nr_to_scan; i--) {
+		struct kgsl_page_pool *pool = &kgsl_pools[i];
+		struct page *page;
 
-	for (i = (kgsl_num_pools - 1); i >= 0; i--) {
-		pool = &kgsl_pools[i];
-
-		/*
-		 * Only reduce the pool sizes for pools which are allowed to
-		 * allocate memory unless we are at close, in which case the
-		 * reserved memory for all pools needs to be freed
-		 */
 		if (!pool->allocation_allowed && !exit)
 			continue;
 
-		nr_removed = total_pages - target_pages - pcount;
-		if (nr_removed <= 0)
-			return pcount;
+		while (freed < nr_to_scan) {
+			page = _kgsl_pool_get_page(pool);
+			if (!page)
+				break;
 
-		/* Round up to integral number of pages in this pool */
-		nr_removed = ALIGN(nr_removed, 1 << pool->pool_order);
-
-		/* Remove nr_removed pages from this pool*/
-		pcount += _kgsl_pool_shrink(pool, nr_removed);
+			_kgsl_free_pages(page, pool->pool_order);
+			freed += 1UL << pool->pool_order;
+		}
 	}
 
-	return pcount;
+	return freed;
 }
 
 /**
@@ -230,26 +202,45 @@ void kgsl_pool_free_pages(struct page **pages, unsigned int pcount)
 		kgsl_pool_free_page(p);
 	}
 }
-static int kgsl_pool_idx_lookup(unsigned int order)
+
+static unsigned int kgsl_pool_get_retry_order(unsigned int order)
 {
+	unsigned int lower = 0;
 	int i;
 
-	for (i = 0; i < kgsl_num_pools; i++)
-		if (order == kgsl_pools[i].pool_order)
-			return i;
+	for (i = 0; i < kgsl_num_pools; i++) {
+		unsigned int pool_order = kgsl_pools[i].pool_order;
 
-	return -ENOMEM;
+		if (pool_order < order)
+			lower = max(lower, pool_order);
+	}
+
+	return lower;
 }
 
-static int kgsl_pool_get_retry_order(unsigned int order)
+static struct page *kgsl_pool_take_page(unsigned int order,
+					unsigned int *retry_order,
+					bool *allocate)
 {
-	int i;
+	struct kgsl_page_pool *pool;
+	struct page *page = NULL;
 
-	for (i = kgsl_num_pools-1; i > 0; i--)
-		if (order >= kgsl_pools[i].pool_order)
-			return kgsl_pools[i].pool_order;
+	rcu_read_lock();
+	if (!kgsl_pool_is_online())
+		goto out;
 
-	return 0;
+	pool = _kgsl_get_pool_from_order(order);
+	if (pool)
+		page = _kgsl_pool_get_page(pool);
+
+	if (!page && order) {
+		*retry_order = kgsl_pool_get_retry_order(order);
+		*allocate = pool && pool->allocation_allowed;
+	}
+
+out:
+	rcu_read_unlock();
+	return page;
 }
 
 /**
@@ -265,119 +256,64 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 			unsigned int pages_len, unsigned int *align,
 			struct device *dev)
 {
-	int j;
-	int pcount = 0;
-	struct kgsl_page_pool *pool;
-	struct page *page = NULL;
-	struct page *p = NULL;
-	int order = get_order(*page_size);
-	int pool_idx;
-	size_t size = 0;
+	unsigned int order = get_order(*page_size);
+	unsigned int retry_order = order ? order - 1 : 0;
+	bool allocate = true;
+	unsigned int i, count = *page_size >> PAGE_SHIFT;
+	struct page *page;
 
-	if ((pages == NULL) || pages_len < (*page_size >> PAGE_SHIFT))
+	if (!pages || pages_len < count)
 		return -EINVAL;
 
-	/* If the pool is not configured get pages from the system */
-	if (!kgsl_num_pools) {
+	page = kgsl_pool_take_page(order, &retry_order, &allocate);
+	if (!page && allocate)
 		page = _kgsl_alloc_pages(order);
-		if (page == NULL) {
-			/* Retry with lower order pages */
-			if (order > 0) {
-				size = PAGE_SIZE << --order;
-				goto eagain;
 
-			} else
-				return -ENOMEM;
-		}
-		goto done;
+	if (!page) {
+		if (!order)
+			return -ENOMEM;
+
+		*page_size = kgsl_get_page_size(PAGE_SIZE << retry_order,
+					       PAGE_SHIFT + retry_order);
+		*align = ilog2(*page_size);
+		return -EAGAIN;
 	}
 
-	pool = _kgsl_get_pool_from_order(order);
-	if (pool == NULL) {
-		/* Retry with lower order pages */
-		if (order > 0) {
-			size = PAGE_SIZE << kgsl_pool_get_retry_order(order);
-			goto eagain;
-		} else {
-			/*
-			 * Fall back to direct allocation in case
-			 * pool with zero order is not present
-			 */
-			page = _kgsl_alloc_pages(order);
-			if (page == NULL)
-				return -ENOMEM;
-			goto done;
-		}
-	}
-
-	pool_idx = kgsl_pool_idx_lookup(order);
-	page = _kgsl_pool_get_page(pool);
-
-	/* Allocate a new page if not allocated from pool */
-	if (page == NULL) {
-		/* Only allocate non-reserved memory for certain pools */
-		if (!pool->allocation_allowed && pool_idx > 0) {
-			size = PAGE_SIZE <<
-					kgsl_pools[pool_idx-1].pool_order;
-			goto eagain;
-		}
-
-		page = _kgsl_alloc_pages(order);
-		if (!page) {
-			if (pool_idx > 0) {
-				/* Retry with lower order pages */
-				size = PAGE_SIZE <<
-					kgsl_pools[pool_idx-1].pool_order;
-				goto eagain;
-			} else
-				return -ENOMEM;
-		}
-
-	}
-
-done:
 	kgsl_zero_page(page, order, dev);
-	for (j = 0; j < (*page_size >> PAGE_SHIFT); j++) {
-		p = nth_page(page, j);
-		pages[pcount] = p;
-		pcount++;
-	}
+	for (i = 0; i < count; i++)
+		pages[i] = nth_page(page, i);
 
 	mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
-					(1 << order));
-	return pcount;
-
-eagain:
-	*page_size = kgsl_get_page_size(size,
-			ilog2(size));
-	*align = ilog2(*page_size);
-	return -EAGAIN;
+			    1L << order);
+	return count;
 }
 
 void kgsl_pool_free_page(struct page *page)
 {
-	struct kgsl_page_pool *pool;
-	int page_order;
+	struct kgsl_page_pool *pool = NULL;
+	unsigned int order;
 
-	if (page == NULL)
+	if (!page)
 		return;
 
-	page_order = compound_order(page);
-
+	order = compound_order(page);
 	mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
-					-(1 << page_order));
+			    -(1L << order));
 
-	if (!kgsl_pool_max_pages ||
-			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
-		pool = _kgsl_get_pool_from_order(page_order);
-		if (pool && (atomic_read(&pool->page_count) < pool->max_pages)) {
-			_kgsl_pool_add_page(pool, page);
-			return;
-		}
+	rcu_read_lock();
+	if (kgsl_pool_is_online())
+		pool = _kgsl_get_pool_from_order(order);
+
+	if (pool && atomic_read(&pool->page_count) < pool->max_pages &&
+	    (!kgsl_pool_max_pages || kgsl_pool_size_total(false) +
+	     (1UL << order) <= kgsl_pool_max_pages)) {
+		_kgsl_pool_add_page(pool, page);
+		page = NULL;
 	}
+	rcu_read_unlock();
 
-	/* Give back to system as not added to pool */
-	_kgsl_free_pages(page, page_order);
+	if (page)
+		_kgsl_free_pages(page, order);
 }
 
 /*
@@ -386,16 +322,14 @@ void kgsl_pool_free_page(struct page *page)
  */
 bool kgsl_pool_avaialable(int page_size)
 {
-	int i;
+	bool available;
 
-	if (!kgsl_num_pools)
-		return true;
+	rcu_read_lock();
+	available = !kgsl_pool_is_online() ||
+		    _kgsl_get_pool_from_order(get_order(page_size));
+	rcu_read_unlock();
 
-	for (i = 0; i < kgsl_num_pools; i++)
-		if (ilog2(page_size >> PAGE_SHIFT) == kgsl_pools[i].pool_order)
-			return true;
-
-	return false;
+	return available;
 }
 
 static void kgsl_pool_reserve_pages(void)
@@ -421,21 +355,12 @@ static void kgsl_pool_reserve_pages(void)
 
 static unsigned long
 kgsl_pool_shrink_scan_objects(struct shrinker *shrinker,
-					struct shrink_control *sc)
+			      struct shrink_control *sc)
 {
-	/* nr represents number of pages to be removed*/
-	int nr = sc->nr_to_scan;
-	int total_pages = kgsl_pool_size_total();
-	unsigned long ret;
+	unsigned long freed = kgsl_pool_reduce(sc->nr_to_scan, false);
 
-	/* Target pages represents new  pool size */
-	int target_pages = (nr > total_pages) ? 0 : (total_pages - nr);
-
-	/* Reduce pool size to target_pages */
-	ret = kgsl_pool_reduce(target_pages, false);
-
-	/* If we are unable to shrink more, stop trying */
-	return (ret == 0) ? SHRINK_STOP : ret;
+	sc->nr_scanned = min(freed, sc->nr_to_scan);
+	return freed ? freed : SHRINK_STOP;
 }
 
 static unsigned long
@@ -445,8 +370,7 @@ kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 	/* Trigger mem_workqueue flush to free memory */
 	kgsl_schedule_work(&kgsl_driver.mem_work);
 
-	/* Return total pool size as everything in pool can be freed */
-	return kgsl_pool_size_total();
+	return kgsl_pool_size_total(true);
 }
 
 /* Shrinker callback data*/
@@ -466,11 +390,13 @@ static void kgsl_pool_config(unsigned int order, unsigned int reserved_pages,
 		return;
 	}
 #endif
-	if ((order > KGSL_MAX_POOL_ORDER) ||
-			(reserved_pages > KGSL_MAX_RESERVED_PAGES))
+	if (kgsl_num_pools >= KGSL_MAX_POOLS || order > KGSL_MAX_POOL_ORDER ||
+	    reserved_pages > KGSL_MAX_RESERVED_PAGES ||
+	    _kgsl_get_pool_from_order(order))
 		return;
 
 	kgsl_pools[kgsl_num_pools].pool_order = order;
+	atomic_set(&kgsl_pools[kgsl_num_pools].page_count, 0);
 	kgsl_pools[kgsl_num_pools].reserved_pages = reserved_pages;
 	kgsl_pools[kgsl_num_pools].allocation_allowed = allocation_allowed;
 	kgsl_pools[kgsl_num_pools].max_pages = max_pages;
@@ -482,21 +408,18 @@ static void kgsl_pool_config(unsigned int order, unsigned int reserved_pages,
 static void kgsl_of_parse_mempools(struct device_node *node)
 {
 	struct device_node *child;
-	unsigned int page_size, reserved_pages = 0, max_pages = UINT_MAX;
-	bool allocation_allowed;
 
-	for_each_child_of_node(node, child) {
-		unsigned int index;
+	for_each_available_child_of_node(node, child) {
+		unsigned int reserved_pages = 0, max_pages = UINT_MAX;
+		unsigned int index, page_size;
+		bool allocation_allowed;
 
-		if (of_property_read_u32(child, "reg", &index))
-			return;
-
-		if (index >= KGSL_MAX_POOLS)
+		if (of_property_read_u32(child, "reg", &index) ||
+		    index >= KGSL_MAX_POOLS ||
+		    of_property_read_u32(child, "qcom,mempool-page-size",
+					 &page_size) ||
+		    page_size < PAGE_SIZE || !is_power_of_2(page_size))
 			continue;
-
-		if (of_property_read_u32(child, "qcom,mempool-page-size",
-					&page_size))
-			return;
 
 		of_property_read_u32(child, "qcom,mempool-reserved",
 				&reserved_pages);
@@ -507,7 +430,7 @@ static void kgsl_of_parse_mempools(struct device_node *node)
 		of_property_read_u32(child, "qcom,mempool-max-pages",
 				&max_pages);
 
-		kgsl_pool_config(ilog2(page_size >> PAGE_SHIFT), reserved_pages,
+		kgsl_pool_config(get_order(page_size), reserved_pages,
 				allocation_allowed, max_pages);
 	}
 }
@@ -523,40 +446,52 @@ static void kgsl_of_get_mempools(struct device_node *parent)
 	 * then fallback to default pool configuration.
 	 */
 	if (totalram_pages < (SZ_2G >> PAGE_SHIFT))
-		node = of_find_compatible_node(parent, NULL,
-				"qcom,gpu-mempools-lowmem");
+		node = of_get_compatible_child(parent,
+					       "qcom,gpu-mempools-lowmem");
 
 	if (node == NULL)
-		node = of_find_compatible_node(parent, NULL,
-				"qcom,gpu-mempools");
+		node = of_get_compatible_child(parent, "qcom,gpu-mempools");
 
 	if (node != NULL) {
 		/* Get Max pages limit for mempool */
 		of_property_read_u32(node, "qcom,mempool-max-pages",
 				&kgsl_pool_max_pages);
 		kgsl_of_parse_mempools(node);
+		of_node_put(node);
 	}
 }
 
 void kgsl_init_page_pools(struct platform_device *pdev)
 {
+	int ret;
 
-	/* Get GPU mempools data and configure pools */
+	kgsl_pool_max_pages = 0;
 	kgsl_of_get_mempools(pdev->dev.of_node);
+	if (!kgsl_num_pools)
+		return;
 
-	/* Reserve the appropriate number of pages for each pool */
+	ret = register_shrinker(&kgsl_pool_shrinker);
+	if (ret) {
+		dev_warn(&pdev->dev, "GPU page pools unavailable: %d\n", ret);
+		kgsl_num_pools = 0;
+		return;
+	}
+
 	kgsl_pool_reserve_pages();
-
-	/* Initialize shrinker */
-	register_shrinker(&kgsl_pool_shrinker);
+	/* Readers can use the pool or return pages to it after publication. */
+	smp_store_release(&kgsl_pools_online, true);
 }
 
 void kgsl_exit_page_pools(void)
 {
-	/* Release all pages in pools, if any.*/
-	kgsl_pool_reduce(0, true);
+	if (!kgsl_pool_is_online())
+		return;
 
-	/* Unregister shrinker */
+	/* Deferred frees after this point return pages to the allocator. */
+	WRITE_ONCE(kgsl_pools_online, false);
+	synchronize_rcu();
 	unregister_shrinker(&kgsl_pool_shrinker);
-}
 
+	kgsl_pool_reduce(ULONG_MAX, true);
+	kgsl_num_pools = 0;
+}
