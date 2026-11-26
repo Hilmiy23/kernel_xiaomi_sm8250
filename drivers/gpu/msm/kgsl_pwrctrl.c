@@ -298,7 +298,7 @@ int kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 		pwr->bus_ab_mbytes = 0;
 	}
 	_ab_buslevel_update(pwr, buslevel, &ab);
-	trace_kgsl_buslevel(device, pwr->active_pwrlevel, buslevel);
+	trace_kgsl_buslevel(device, buslevel, ab);
 
 	ret = kgsl_bus_scale_request(device, buslevel);
 	if (on && ret) {
