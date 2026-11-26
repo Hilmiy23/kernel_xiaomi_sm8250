@@ -48,6 +48,7 @@ struct adreno_dispatcher_drawqueue {
  * @fault: Non-zero if a fault was detected.
  * @pending: Priority list of contexts waiting to submit drawobjs
  * @plist_lock: Spin lock to protect the pending queue
+ * @work_lock: Lock that serializes work submission with dispatcher close
  * @work: work_struct to put the dispatcher in a work queue
  * @kobj: kobject for the dispatcher directory in the device sysfs node
  * @idle_gate: Gate to wait on for dispatcher to idle
@@ -61,6 +62,7 @@ struct adreno_dispatcher {
 	atomic_t fault;
 	struct plist_head pending;
 	spinlock_t plist_lock;
+	spinlock_t work_lock;
 	struct kthread_work work;
 	struct kobject kobj;
 	struct completion idle_gate;
@@ -69,6 +71,7 @@ struct adreno_dispatcher {
 enum adreno_dispatcher_flags {
 	ADRENO_DISPATCHER_POWER = 0,
 	ADRENO_DISPATCHER_ACTIVE = 1,
+	ADRENO_DISPATCHER_CLOSED,
 };
 
 struct adreno_device;

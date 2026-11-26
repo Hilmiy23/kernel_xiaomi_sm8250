@@ -269,7 +269,8 @@ enum adreno_preempt_states {
  * @scratch: Memory descriptor for the memory where the GPU writes the
  * current ctxt record address and preemption counters on switch
  * @timer: A timer to make sure preemption doesn't stall
- * @work: A work struct for the preemption worker (for 5XX)
+ * @work: Work for handling a missed preemption interrupt
+ * @initialized: Whether all preemption records were allocated successfully
  * preempt_level: The level of preemption (for 6XX)
  * skipsaverestore: To skip saverestore during L1 preemption (for 6XX)
  * usesgmem: enable GMEM save/restore across preemption (for 6XX)
@@ -280,6 +281,7 @@ struct adreno_preemption {
 	struct kgsl_memdesc scratch;
 	struct timer_list timer;
 	struct work_struct work;
+	bool initialized;
 	unsigned int preempt_level;
 	bool skipsaverestore;
 	bool usesgmem;

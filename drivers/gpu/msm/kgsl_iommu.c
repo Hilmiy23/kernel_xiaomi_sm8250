@@ -152,13 +152,19 @@ void kgsl_iommu_unmap_global_secure_pt_entry(struct kgsl_device *device,
 	if (!kgsl_mmu_is_secured(&device->mmu) || memdesc == NULL)
 		return;
 
-	/* Check if an empty memdesc got passed in */
-	if ((memdesc->gpuaddr == 0) || (memdesc->size == 0))
+	if (!(memdesc->priv & KGSL_MEMDESC_MAPPED))
 		return;
 
-	if (memdesc->pagetable) {
-		if (memdesc->pagetable->name == KGSL_MMU_SECURE_PT)
-			kgsl_mmu_unmap(memdesc->pagetable, memdesc);
+	if (memdesc->pagetable &&
+	    memdesc->pagetable->name == KGSL_MMU_SECURE_PT) {
+		u64 offset = memdesc->gpuaddr - KGSL_IOMMU_SECURE_BASE(&device->mmu);
+
+		if (!kgsl_mmu_unmap(memdesc->pagetable, memdesc) &&
+		    offset + memdesc->size == secure_global_size)
+			secure_global_size -= memdesc->size;
+		/* Static secure mappings have no allocation in the address tree. */
+		memdesc->gpuaddr = 0;
+		memdesc->pagetable = NULL;
 	}
 }
 
@@ -178,8 +184,12 @@ int kgsl_iommu_map_global_secure_pt_entry(struct kgsl_device *device,
 			secure_global_size;
 
 		ret = kgsl_mmu_map(pagetable, entry);
-		if (ret == 0)
+		if (ret == 0) {
 			secure_global_size += entry->size;
+		} else {
+			entry->gpuaddr = 0;
+			entry->pagetable = NULL;
+		}
 	}
 	return ret;
 }
@@ -213,12 +223,17 @@ static void kgsl_iommu_add_global(struct kgsl_mmu *mmu,
 {
 	u32 bit;
 	u64 size = kgsl_memdesc_footprint(memdesc);
+	int entry;
 	int start = 0;
 
 	if (memdesc->gpuaddr != 0)
 		return;
 
-	if (WARN_ON(global_pt_count >= GLOBAL_PT_ENTRIES))
+	for (entry = 0; entry < global_pt_count; entry++)
+		if (!global_pt_entries[entry].memdesc)
+			break;
+
+	if (WARN_ON(entry >= GLOBAL_PT_ENTRIES))
 		return;
 
 	if (WARN_ON(size > KGSL_IOMMU_GLOBAL_MEM_SIZE))
@@ -250,10 +265,11 @@ static void kgsl_iommu_add_global(struct kgsl_mmu *mmu,
 
 	memdesc->priv |= KGSL_MEMDESC_GLOBAL;
 
-	global_pt_entries[global_pt_count].memdesc = memdesc;
-	strlcpy(global_pt_entries[global_pt_count].name, name,
-			sizeof(global_pt_entries[global_pt_count].name));
-	global_pt_count++;
+	global_pt_entries[entry].memdesc = memdesc;
+	strlcpy(global_pt_entries[entry].name, name,
+			sizeof(global_pt_entries[entry].name));
+	if (entry == global_pt_count)
+		global_pt_count++;
 }
 
 struct kgsl_memdesc *kgsl_iommu_get_qdss_global_entry(void)

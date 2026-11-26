@@ -645,26 +645,22 @@ static int a6xx_preemption_ringbuffer_init(struct adreno_device *adreno_dev,
 	if (ret)
 		return ret;
 
-	/*
-	 * Reserve CP context record size as
-	 * GMEM size + GPU HW state size i.e 0x110000
-	 */
-	ret = kgsl_allocate_user(device, &rb->secure_preemption_desc,
-		adreno_dev->gpucore->gmem_size + 0x110000,
-		KGSL_MEMFLAGS_SECURE | KGSL_MEMDESC_PRIVILEGED);
-	if (ret)
-		return ret;
-
-	ret = kgsl_iommu_map_global_secure_pt_entry(device,
-				&rb->secure_preemption_desc);
-	if (ret)
-		return ret;
-
 	ret = kgsl_allocate_global(device, &rb->perfcounter_save_restore_desc,
 		A6XX_CP_PERFCOUNTER_SAVE_RESTORE_SIZE, 0,
 		KGSL_MEMDESC_PRIVILEGED, "perfcounter_save_restore_desc");
 	if (ret)
-		return ret;
+		goto free_preemption;
+
+	ret = kgsl_allocate_user(device, &rb->secure_preemption_desc,
+		adreno_dev->gpucore->gmem_size + 0x110000,
+		KGSL_MEMFLAGS_SECURE | KGSL_MEMDESC_PRIVILEGED);
+	if (ret)
+		goto free_perfcounters;
+
+	ret = kgsl_iommu_map_global_secure_pt_entry(device,
+			&rb->secure_preemption_desc);
+	if (ret)
+		goto free_secure;
 
 	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(magic), A6XX_CP_CTXRECORD_MAGIC_REF);
@@ -687,6 +683,14 @@ static int a6xx_preemption_ringbuffer_init(struct adreno_device *adreno_dev,
 		PREEMPT_RECORD(counter), 0);
 
 	return 0;
+
+free_secure:
+	kgsl_sharedmem_free(&rb->secure_preemption_desc);
+free_perfcounters:
+	kgsl_free_global(device, &rb->perfcounter_save_restore_desc);
+free_preemption:
+	kgsl_free_global(device, &rb->preemption_desc);
+	return ret;
 }
 
 #ifdef CONFIG_QCOM_KGSL_IOMMU
@@ -719,66 +723,74 @@ static void a6xx_preemption_iommu_close(struct adreno_device *adreno_dev)
 }
 #endif
 
-static void _preemption_close(struct adreno_device *adreno_dev)
+static void a6xx_preemption_ringbuffer_close(struct kgsl_device *device,
+		struct adreno_ringbuffer *rb)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct adreno_preemption *preempt = &adreno_dev->preempt;
-	struct adreno_ringbuffer *rb;
-	unsigned int i;
-
-	del_timer(&preempt->timer);
-	kgsl_free_global(device, &preempt->scratch);
-	a6xx_preemption_iommu_close(adreno_dev);
-
-	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
-		kgsl_free_global(device, &rb->preemption_desc);
-		kgsl_free_global(device, &rb->perfcounter_save_restore_desc);
-		kgsl_iommu_unmap_global_secure_pt_entry(device,
-				&rb->secure_preemption_desc);
-		kgsl_sharedmem_free(&rb->secure_preemption_desc);
-	}
+	kgsl_iommu_unmap_global_secure_pt_entry(device,
+			&rb->secure_preemption_desc);
+	kgsl_sharedmem_free(&rb->secure_preemption_desc);
+	kgsl_free_global(device, &rb->perfcounter_save_restore_desc);
+	kgsl_free_global(device, &rb->preemption_desc);
 }
 
 void a6xx_preemption_close(struct adreno_device *adreno_dev)
 {
-	if (!test_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv))
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_preemption *preempt = &adreno_dev->preempt;
+	int i;
+
+	if (!preempt->initialized)
 		return;
 
-	_preemption_close(adreno_dev);
+	clear_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
+	synchronize_irq(device->pwrctrl.interrupt_num);
+	del_timer_sync(&preempt->timer);
+	cancel_work_sync(&preempt->work);
+
+	for (i = adreno_dev->num_ringbuffers - 1; i >= 0; i--)
+		a6xx_preemption_ringbuffer_close(device, &adreno_dev->ringbuffers[i]);
+	a6xx_preemption_iommu_close(adreno_dev);
+	kgsl_free_global(device, &preempt->scratch);
 }
 
 int a6xx_preemption_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_preemption *preempt = &adreno_dev->preempt;
-	struct adreno_ringbuffer *rb;
-	int ret;
-	unsigned int i;
+	int i, ret;
 
 	/* We are dependent on IOMMU to make preemption go on the CP side */
 	if (kgsl_mmu_get_mmutype(device) != KGSL_MMU_TYPE_IOMMU)
 		return -ENODEV;
 
-	INIT_WORK(&preempt->work, _a6xx_preemption_worker);
-
-	timer_setup(&preempt->timer, _a6xx_preemption_timer, 0);
-
 	ret = kgsl_allocate_global(device, &preempt->scratch, PAGE_SIZE, 0, 0,
 			"preemption_scratch");
-
-	/* Allocate mem for storing preemption switch record */
-	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
-		ret = a6xx_preemption_ringbuffer_init(adreno_dev, rb);
-		if (ret)
-			goto err;
-	}
+	if (ret)
+		return ret;
 
 	ret = a6xx_preemption_iommu_init(adreno_dev);
-
-err:
 	if (ret)
-		_preemption_close(adreno_dev);
+		goto free_scratch;
 
+	/* Allocate mem for storing preemption switch record */
+	for (i = 0; i < adreno_dev->num_ringbuffers; i++) {
+		ret = a6xx_preemption_ringbuffer_init(adreno_dev,
+				&adreno_dev->ringbuffers[i]);
+		if (ret)
+			goto free_ringbuffers;
+	}
+
+	INIT_WORK(&preempt->work, _a6xx_preemption_worker);
+	timer_setup(&preempt->timer, _a6xx_preemption_timer, 0);
+	return 0;
+
+free_ringbuffers:
+	while (i--)
+		a6xx_preemption_ringbuffer_close(device, &adreno_dev->ringbuffers[i]);
+	a6xx_preemption_iommu_close(adreno_dev);
+
+free_scratch:
+	kgsl_free_global(device, &preempt->scratch);
 	return ret;
 }
 

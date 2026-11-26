@@ -65,6 +65,8 @@ int kgsl_allocate_global(struct kgsl_device *device,
 
 	if (ret == 0)
 		kgsl_mmu_add_global(device, memdesc, name);
+	else
+		memset(memdesc, 0, sizeof(*memdesc));
 
 	return ret;
 }
@@ -74,6 +76,7 @@ void kgsl_free_global(struct kgsl_device *device,
 {
 	kgsl_mmu_remove_global(device, memdesc);
 	kgsl_sharedmem_free(memdesc);
+	memset(memdesc, 0, sizeof(*memdesc));
 }
 
 /* An attribute for showing per-process memory statistics */
@@ -466,6 +469,9 @@ int kgsl_allocate_user(struct kgsl_device *device,
 		ret = kgsl_allocate_secure(device, memdesc, size);
 	else
 		ret = kgsl_sharedmem_page_alloc_user(device, memdesc, size);
+
+	if (ret)
+		memset(memdesc, 0, sizeof(*memdesc));
 
 	return ret;
 }

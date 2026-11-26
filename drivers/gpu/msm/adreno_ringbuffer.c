@@ -362,46 +362,39 @@ int adreno_ringbuffer_probe(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
-	int i;
-	int status = -ENOMEM;
+	int i, num_ringbuffers, ret;
 
 	if (!adreno_is_a3xx(adreno_dev)) {
 		unsigned int priv =
 			KGSL_MEMDESC_RANDOM | KGSL_MEMDESC_PRIVILEGED;
 
-		status = kgsl_allocate_global(device, &device->scratch,
+		ret = kgsl_allocate_global(device, &device->scratch,
 				PAGE_SIZE, 0, priv, "scratch");
-		if (status != 0)
-			return status;
+		if (ret)
+			return ret;
 	}
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION))
-		adreno_dev->num_ringbuffers = gpudev->num_prio_levels;
-	else
-		adreno_dev->num_ringbuffers = 1;
-
-	for (i = 0; i < adreno_dev->num_ringbuffers; i++) {
-		status = _adreno_ringbuffer_probe(adreno_dev, i);
-		if (status != 0)
-			break;
+	num_ringbuffers = ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION) ?
+			gpudev->num_prio_levels : 1;
+	for (i = 0; i < num_ringbuffers; i++) {
+		ret = _adreno_ringbuffer_probe(adreno_dev, i);
+		/* The ring's event group is linked even when allocation failed. */
+		adreno_dev->num_ringbuffers++;
+		if (ret)
+			return ret;
 	}
 
-	if (!status && ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION)) {
-		int r = 0;
-
-		if (gpudev->preemption_init)
-			r = gpudev->preemption_init(adreno_dev);
-
-		if (!WARN(r, "adreno: GPU preemption is disabled\n"))
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION) &&
+	    gpudev->preemption_init) {
+		ret = gpudev->preemption_init(adreno_dev);
+		if (!WARN(ret, "adreno: GPU preemption is disabled\n")) {
+			adreno_dev->preempt.initialized = true;
 			set_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
+		}
 	}
 
-	if (status)
-		adreno_ringbuffer_close(adreno_dev);
-	else
-		adreno_dev->cur_rb = &(adreno_dev->ringbuffers[0]);
-
-	return status;
+	adreno_dev->cur_rb = &adreno_dev->ringbuffers[0];
+	return 0;
 }
 
 static void _adreno_ringbuffer_close(struct adreno_device *adreno_dev,
@@ -409,10 +402,11 @@ static void _adreno_ringbuffer_close(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
+	kgsl_cancel_events(device, &rb->events);
+	kgsl_del_event_group(&rb->events);
 	kgsl_free_global(device, &rb->pagetable_desc);
 	kgsl_free_global(device, &rb->profile_desc);
 	kgsl_free_global(device, &rb->buffer_desc);
-	kgsl_del_event_group(&rb->events);
 	memset(rb, 0, sizeof(struct adreno_ringbuffer));
 }
 
@@ -423,15 +417,21 @@ void adreno_ringbuffer_close(struct adreno_device *adreno_dev)
 	struct adreno_ringbuffer *rb;
 	int i;
 
-	if (!adreno_is_a3xx(adreno_dev))
-		kgsl_free_global(device, &device->scratch);
+	if (adreno_dev->preempt.initialized && gpudev->preemption_close)
+		gpudev->preemption_close(adreno_dev);
+	adreno_dev->preempt.initialized = false;
+	clear_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
 
 	FOR_EACH_RINGBUFFER(adreno_dev, rb, i)
 		_adreno_ringbuffer_close(adreno_dev, rb);
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION))
-		if (gpudev->preemption_close)
-			gpudev->preemption_close(adreno_dev);
+	if (!adreno_is_a3xx(adreno_dev))
+		kgsl_free_global(device, &device->scratch);
+
+	adreno_dev->num_ringbuffers = 0;
+	adreno_dev->cur_rb = NULL;
+	adreno_dev->next_rb = NULL;
+	adreno_dev->prev_rb = NULL;
 }
 
 /*
