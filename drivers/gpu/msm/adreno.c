@@ -31,6 +31,11 @@ static void adreno_pwr_on_work(struct work_struct *work);
 static unsigned int counter_delta(struct kgsl_device *device,
 	unsigned int reg, unsigned int *counter);
 
+static void adreno_remove_opp_table(void *data)
+{
+	dev_pm_opp_of_remove_table(data);
+}
+
 static struct devfreq_msm_adreno_tz_data adreno_tz_data = {
 	.bus = {
 		.max = 350,
@@ -840,6 +845,11 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 				"Unable to set the GPU OPP table: %d\n", ret);
 			return ret;
 		}
+		ret = devm_add_action_or_reset(&device->pdev->dev,
+					      adreno_remove_opp_table,
+					      &device->pdev->dev);
+		if (ret)
+			return ret;
 	}
 
 	pwr->num_pwrlevels = 0;
@@ -1465,6 +1475,7 @@ static int adreno_probe(struct platform_device *pdev)
 
 	status = kgsl_device_platform_probe(device);
 	if (status) {
+		gmu_core_remove(device);
 		device->pdev = NULL;
 		return status;
 	}
@@ -1512,12 +1523,19 @@ static int adreno_probe(struct platform_device *pdev)
 	if (status)
 		goto out;
 
+	status = kgsl_pwrscale_init(&pdev->dev,
+				    CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
+	if (status) {
+		dev_err(device->dev, "Failed to initialize GPU scaling (%d)\n",
+			status);
+		adreno_dispatcher_close(adreno_dev);
+		goto out;
+	}
+
 	adreno_debugfs_init(adreno_dev);
 	adreno_profile_init(adreno_dev);
 
 	adreno_sysfs_init(adreno_dev);
-
-	kgsl_pwrscale_init(&pdev->dev, CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
 
 	/* Get the system cache slice descriptor for GPU */
 	adreno_dev->gpu_llc_slice = adreno_llc_getd(LLCC_GPU);
@@ -1540,6 +1558,7 @@ out:
 		adreno_ringbuffer_close(adreno_dev);
 		kgsl_free_global(device, &device->memstore);
 		kgsl_device_platform_remove(device);
+		gmu_core_remove(device);
 		device->pdev = NULL;
 	}
 

@@ -223,7 +223,9 @@ EXPORT_SYMBOL(kgsl_pwrscale_midframe_timer_cancel);
 
 static void kgsl_pwrscale_midframe_timer_check(struct work_struct *work)
 {
-	struct kgsl_device *device = kgsl_midframe->device;
+	struct kgsl_midframe_info *midframe = container_of(work,
+			struct kgsl_midframe_info, timer_check_ws);
+	struct kgsl_device *device = midframe->device;
 
 	mutex_lock(&device->mutex);
 	if (device->state == KGSL_STATE_ACTIVE)
@@ -233,10 +235,11 @@ static void kgsl_pwrscale_midframe_timer_check(struct work_struct *work)
 
 static enum hrtimer_restart kgsl_pwrscale_midframe_timer(struct hrtimer *timer)
 {
-	struct kgsl_device *device = kgsl_midframe->device;
+	struct kgsl_midframe_info *midframe = container_of(timer,
+			struct kgsl_midframe_info, timer);
 
-	queue_work(device->pwrscale.devfreq_wq,
-			&kgsl_midframe->timer_check_ws);
+	queue_work(midframe->device->pwrscale.devfreq_wq,
+			&midframe->timer_check_ws);
 
 	return HRTIMER_NORESTART;
 }
@@ -921,6 +924,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	struct kgsl_pwrctrl *pwr;
 	struct devfreq *devfreq;
 	struct devfreq *bus_devfreq = NULL;
+	struct kgsl_midframe_info *midframe = NULL;
 	struct msm_adreno_extended_profile *gpu_profile;
 	struct devfreq_dev_profile *profile;
 	struct devfreq_msm_adreno_tz_data *data;
@@ -936,11 +940,19 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	gpu_profile = &pwrscale->gpu_profile;
 	profile = &pwrscale->gpu_profile.profile;
 
-	pwr->nb.notifier_call = opp_notify;
+	pwrscale->devfreq_wq = create_freezable_workqueue("kgsl_devfreq_wq");
+	if (!pwrscale->devfreq_wq)
+		return -ENOMEM;
 
-	dev_pm_opp_register_notifier(dev, &pwr->nb);
-
+	INIT_WORK(&pwrscale->devfreq_suspend_ws, do_devfreq_suspend);
+	INIT_WORK(&pwrscale->devfreq_resume_ws, do_devfreq_resume);
+	INIT_WORK(&pwrscale->devfreq_notify_ws, do_devfreq_notify);
 	srcu_init_notifier_head(&pwrscale->nh);
+
+	pwr->nb.notifier_call = opp_notify;
+	ret = dev_pm_opp_register_notifier(dev, &pwr->nb);
+	if (ret)
+		goto err_srcu;
 
 	profile->initial_freq =
 		pwr->pwrlevels[pwr->default_pwrlevel].gpu_freq;
@@ -977,21 +989,6 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 			pwrscale->ctxt_aware_busy_penalty;
 	}
 
-	if (of_property_read_bool(device->pdev->dev.of_node,
-			"qcom,enable-midframe-timer")) {
-		kgsl_midframe = kzalloc(
-				sizeof(struct kgsl_midframe_info), GFP_KERNEL);
-		if (kgsl_midframe) {
-			hrtimer_init(&kgsl_midframe->timer,
-					CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-			kgsl_midframe->timer.function =
-					kgsl_pwrscale_midframe_timer;
-			kgsl_midframe->device = device;
-		} else
-			dev_err(device->dev,
-				     "Failed to enable-midframe-timer feature\n");
-	}
-
 	/*
 	 * If there is a separate GX power rail, allow
 	 * independent modification to its voltage through
@@ -1014,70 +1011,98 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	} else
 		data->bus.num = 0;
 
-	devfreq = devfreq_add_device(dev, &pwrscale->gpu_profile.profile,
-			governor, pwrscale->gpu_profile.private_data);
+	devfreq = devfreq_add_device(dev, profile, governor, NULL);
+	if (IS_ERR(devfreq) && !strcmp(governor, "msm-adreno-tz")) {
+		dev_warn(dev, "GPU TZ governor failed (%ld), using %s\n",
+			 PTR_ERR(devfreq), DEVFREQ_GOV_SIMPLE_ONDEMAND);
+		devfreq = devfreq_add_device(dev, profile,
+					    DEVFREQ_GOV_SIMPLE_ONDEMAND, NULL);
+	}
 	if (IS_ERR(devfreq)) {
-		device->pwrscale.enabled = false;
-		return PTR_ERR(devfreq);
+		ret = PTR_ERR(devfreq);
+		goto err_notifier;
 	}
 
-	pwrscale->devfreqptr = devfreq;
-	pwrscale->cooling_dev = of_devfreq_cooling_register(
-					device->pdev->dev.of_node, devfreq);
-	if (IS_ERR(pwrscale->cooling_dev))
-		pwrscale->cooling_dev = NULL;
+	if (of_property_read_bool(dev->of_node, "qcom,enable-midframe-timer")) {
+		midframe = kzalloc(sizeof(*midframe), GFP_KERNEL);
+		if (midframe) {
+			hrtimer_init(&midframe->timer, CLOCK_MONOTONIC,
+				     HRTIMER_MODE_REL);
+			midframe->timer.function = kgsl_pwrscale_midframe_timer;
+			midframe->device = device;
+			INIT_WORK(&midframe->timer_check_ws,
+				  kgsl_pwrscale_midframe_timer_check);
+		} else {
+			dev_warn(dev, "GPU midframe timer unavailable\n");
+		}
+	}
 
-	pwrscale->gpu_profile.bus_devfreq = NULL;
-	if (data->bus.num) {
-		pwrscale->bus_profile.profile.max_state
-					= pwr->num_pwrlevels - 1;
-		pwrscale->bus_profile.profile.freq_table
-					= pwrscale->freq_table;
+	if (data->bus.num && device->busmondev) {
+		struct devfreq_dev_profile *bus = &pwrscale->bus_profile.profile;
+
+		bus->max_state = profile->max_state;
+		bus->freq_table = profile->freq_table;
+		bus->initial_freq = profile->initial_freq;
 
 		/*
-		 * This is needed because devfreq expects the device
-		 * to have an opp table handle to calculate the min/max
-		 * frequency.
+		 * Restrict the companion profile to the same speed bin as the
+		 * GPU. Its OPP table belongs to the bus monitor device.
 		 */
 		ret = dev_pm_opp_of_add_table(device->busmondev);
-		/*
-		 * Disable OPP which are not supported as per GPU freq plan.
-		 * This is need to ensure freq_table specified in bus_profile
-		 * above matches OPP table.
-		 */
-		kgsl_pwrctrl_disable_unused_opp(device, device->busmondev);
-		if (!ret)
-			bus_devfreq = devfreq_add_device(device->busmondev,
-				&pwrscale->bus_profile.profile, "gpubw_mon",
-				NULL);
-
-		if (IS_ERR_OR_NULL(bus_devfreq))
-			dev_err(device->dev, "Bus scaling not enabled\n");
-		else
-			pwrscale->gpu_profile.bus_devfreq = bus_devfreq;
+		if (!ret) {
+			kgsl_pwrctrl_disable_unused_opp(device, device->busmondev);
+			bus_devfreq = devfreq_add_device(device->busmondev, bus,
+							"gpubw_mon", NULL);
+			if (IS_ERR(bus_devfreq)) {
+				ret = PTR_ERR(bus_devfreq);
+				bus_devfreq = NULL;
+				dev_pm_opp_of_remove_table(device->busmondev);
+			}
+		}
+		if (ret)
+			dev_warn(dev, "GPU bandwidth monitor unavailable (%d)\n", ret);
+	} else if (data->bus.num) {
+		dev_warn(dev, "GPU bandwidth monitor device missing\n");
 	}
 
 	ret = sysfs_create_link(&device->dev->kobj,
 			&devfreq->dev.kobj, "devfreq");
+	if (ret)
+		dev_warn(dev, "Failed to link GPU devfreq (%d)\n", ret);
 
-	pwrscale->devfreq_wq = create_freezable_workqueue("kgsl_devfreq_wq");
-	INIT_WORK(&pwrscale->devfreq_suspend_ws, do_devfreq_suspend);
-	INIT_WORK(&pwrscale->devfreq_resume_ws, do_devfreq_resume);
-	INIT_WORK(&pwrscale->devfreq_notify_ws, do_devfreq_notify);
-	if (kgsl_midframe)
-		INIT_WORK(&kgsl_midframe->timer_check_ws,
-				kgsl_pwrscale_midframe_timer_check);
-
-	pwrscale->next_governor_call = ktime_add_us(ktime_get(),
-			KGSL_GOVERNOR_CALL_INTERVAL);
-
-	/* history tracking */
-	for (i = 0; i < KGSL_PWREVENT_MAX; i++) {
-		pwrscale->history[i].events = kcalloc(
-				pwrscale->history[i].size,
-				sizeof(struct kgsl_pwr_event), GFP_KERNEL);
-		pwrscale->history[i].type = i;
+	if (IS_ENABLED(CONFIG_DEVFREQ_THERMAL) &&
+	    of_property_read_bool(dev->of_node, "#cooling-cells")) {
+		pwrscale->cooling_dev = of_devfreq_cooling_register(dev->of_node,
+								 devfreq);
+		if (IS_ERR(pwrscale->cooling_dev)) {
+			dev_warn(dev, "Failed to register GPU cooling device (%ld)\n",
+				 PTR_ERR(pwrscale->cooling_dev));
+			pwrscale->cooling_dev = NULL;
+		}
 	}
+
+	/* Set up the history and optional timer before publishing devfreq. */
+	for (i = 0; i < KGSL_PWREVENT_MAX; i++) {
+		struct kgsl_pwr_history *history = &pwrscale->history[i];
+		struct kgsl_pwr_event *events;
+
+		events = kcalloc(history->size, sizeof(*events), GFP_KERNEL);
+		mutex_lock(&device->mutex);
+		history->type = i;
+		history->index = 0;
+		history->events = events;
+		mutex_unlock(&device->mutex);
+	}
+
+	mutex_lock(&device->mutex);
+	kgsl_midframe = midframe;
+	pwrscale->time = ktime_get();
+	pwrscale->next_governor_call = ktime_add_us(pwrscale->time,
+						KGSL_GOVERNOR_CALL_INTERVAL);
+	gpu_profile->bus_devfreq = bus_devfreq;
+	WRITE_ONCE(pwrscale->devfreqptr, devfreq);
+	pwrscale->enabled = true;
+	mutex_unlock(&device->mutex);
 
 	/* Add links to the devfreq sysfs nodes */
 	kgsl_gpu_sysfs_add_link(device->gpu_sysfs_kobj,
@@ -1088,6 +1113,14 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 			"available_governors", "gpu_available_governor");
 
 	return 0;
+
+err_notifier:
+	dev_pm_opp_unregister_notifier(dev, &pwr->nb);
+err_srcu:
+	srcu_cleanup_notifier_head(&pwrscale->nh);
+	destroy_workqueue(pwrscale->devfreq_wq);
+	pwrscale->devfreq_wq = NULL;
+	return ret;
 }
 EXPORT_SYMBOL(kgsl_pwrscale_init);
 
@@ -1095,32 +1128,56 @@ EXPORT_SYMBOL(kgsl_pwrscale_init);
  * kgsl_pwrscale_close - clean up pwrscale
  * @device: the device
  *
- * This function should be called with the device mutex locked.
+ * May wait for work which takes the device mutex.
  */
 void kgsl_pwrscale_close(struct kgsl_device *device)
 {
 	int i;
-	struct kgsl_pwrscale *pwrscale;
-	struct kgsl_pwrctrl *pwr;
+	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
+	struct devfreq *devfreq;
+	struct kgsl_midframe_info *midframe;
 
-	pwr = &device->pwrctrl;
-	pwrscale = &device->pwrscale;
-	if (!pwrscale->devfreqptr)
+	mutex_lock(&device->mutex);
+	devfreq = pwrscale->devfreqptr;
+	if (!devfreq) {
+		mutex_unlock(&device->mutex);
 		return;
+	}
+	pwrscale->enabled = false;
+	WRITE_ONCE(pwrscale->devfreqptr, NULL);
+	kgsl_pwrscale_midframe_timer_cancel(device);
+	midframe = kgsl_midframe;
+	kgsl_midframe = NULL;
+	mutex_unlock(&device->mutex);
+
+	sysfs_remove_link(&device->dev->kobj, "devfreq");
+	if (device->gpu_sysfs_kobj) {
+		sysfs_remove_link(device->gpu_sysfs_kobj, "gpu_governor");
+		sysfs_remove_link(device->gpu_sysfs_kobj, "gpu_available_governor");
+	}
+
 	if (pwrscale->cooling_dev)
 		devfreq_cooling_unregister(pwrscale->cooling_dev);
+	pwrscale->cooling_dev = NULL;
+	dev_pm_opp_unregister_notifier(&device->pdev->dev, &device->pwrctrl.nb);
 
-	kgsl_pwrscale_midframe_timer_cancel(device);
-	flush_workqueue(pwrscale->devfreq_wq);
 	destroy_workqueue(pwrscale->devfreq_wq);
-	devfreq_remove_device(device->pwrscale.devfreqptr);
-	kfree(kgsl_midframe);
-	kgsl_midframe = NULL;
-	device->pwrscale.devfreqptr = NULL;
-	srcu_cleanup_notifier_head(&device->pwrscale.nh);
-	dev_pm_opp_unregister_notifier(&device->pdev->dev, &pwr->nb);
-	for (i = 0; i < KGSL_PWREVENT_MAX; i++)
+	pwrscale->devfreq_wq = NULL;
+	devfreq_remove_device(devfreq);
+	if (pwrscale->gpu_profile.bus_devfreq) {
+		devfreq_remove_device(pwrscale->gpu_profile.bus_devfreq);
+		pwrscale->gpu_profile.bus_devfreq = NULL;
+		dev_pm_opp_of_remove_table(device->busmondev);
+	}
+	srcu_cleanup_notifier_head(&pwrscale->nh);
+	kfree(midframe);
+
+	mutex_lock(&device->mutex);
+	for (i = 0; i < KGSL_PWREVENT_MAX; i++) {
 		kfree(pwrscale->history[i].events);
+		pwrscale->history[i].events = NULL;
+	}
+	mutex_unlock(&device->mutex);
 }
 EXPORT_SYMBOL(kgsl_pwrscale_close);
 
@@ -1128,27 +1185,48 @@ static void do_devfreq_suspend(struct work_struct *work)
 {
 	struct kgsl_pwrscale *pwrscale = container_of(work,
 			struct kgsl_pwrscale, devfreq_suspend_ws);
-	struct devfreq *devfreq = pwrscale->devfreqptr;
+	struct devfreq *devfreq = READ_ONCE(pwrscale->devfreqptr);
 
+	if (!devfreq)
+		return;
 	devfreq_suspend_device(devfreq);
+	if (pwrscale->gpu_profile.bus_devfreq)
+		devfreq_suspend_device(pwrscale->gpu_profile.bus_devfreq);
 }
 
 static void do_devfreq_resume(struct work_struct *work)
 {
 	struct kgsl_pwrscale *pwrscale = container_of(work,
 			struct kgsl_pwrscale, devfreq_resume_ws);
-	struct devfreq *devfreq = pwrscale->devfreqptr;
+	struct devfreq *devfreq = READ_ONCE(pwrscale->devfreqptr);
 
+	if (!devfreq)
+		return;
 	devfreq_resume_device(devfreq);
+	if (pwrscale->gpu_profile.bus_devfreq)
+		devfreq_resume_device(pwrscale->gpu_profile.bus_devfreq);
 }
 
 static void do_devfreq_notify(struct work_struct *work)
 {
 	struct kgsl_pwrscale *pwrscale = container_of(work,
 			struct kgsl_pwrscale, devfreq_notify_ws);
-	struct devfreq *devfreq = pwrscale->devfreqptr;
+	struct devfreq *devfreq = READ_ONCE(pwrscale->devfreqptr);
+	struct devfreq *bus = pwrscale->gpu_profile.bus_devfreq;
 
+	if (!devfreq)
+		return;
 	srcu_notifier_call_chain(&pwrscale->nh,
 				 ADRENO_DEVFREQ_NOTIFY_RETIRE,
 				 devfreq);
+
+	if (bus) {
+		mutex_lock(&bus->event_lock);
+		if (!bus->dev_suspended) {
+			mutex_lock(&bus->lock);
+			update_devfreq(bus);
+			mutex_unlock(&bus->lock);
+		}
+		mutex_unlock(&bus->event_lock);
+	}
 }

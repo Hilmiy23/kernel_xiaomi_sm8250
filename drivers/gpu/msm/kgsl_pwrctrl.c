@@ -1676,6 +1676,8 @@ int kgsl_pwrctrl_init_sysfs(struct kgsl_device *device)
 
 void kgsl_pwrctrl_uninit_sysfs(struct kgsl_device *device)
 {
+	kobject_put(device->gpu_sysfs_kobj);
+	device->gpu_sysfs_kobj = NULL;
 	sysfs_remove_files(&device->dev->kobj, pwrctrl_attr_list);
 }
 
@@ -2448,6 +2450,12 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int i;
+
+	mutex_lock(&device->mutex);
+	pwr->thermal_cycle = CYCLE_DISABLE;
+	del_timer_sync(&pwr->thermal_timer);
+	mutex_unlock(&device->mutex);
+	cancel_work_sync(&pwr->thermal_cycle_ws);
 
 	kgsl_pwr_limits_del(pwr->cx_ipeak_pwr_limit);
 	pwr->cx_ipeak_pwr_limit = NULL;
