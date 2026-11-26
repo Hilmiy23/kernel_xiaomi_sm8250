@@ -58,6 +58,8 @@ bool arm_pmu_read_event(struct perf_event *event, u64 *value)
 	armpmu = this_cpu_read(cpu_armpmu);
 	if (!armpmu || event->pmu != &armpmu->pmu)
 		return false;
+	if (READ_ONCE(*this_cpu_ptr(armpmu->pmu.pmu_disable_count)))
+		return false;
 	if (!event->attr.pinned || event->attr.inherit ||
 	    event->attach_state & PERF_ATTACH_TASK || event->cpu != cpu ||
 	    READ_ONCE(event->state) != PERF_EVENT_STATE_ACTIVE ||
@@ -70,7 +72,8 @@ bool arm_pmu_read_event(struct perf_event *event, u64 *value)
 	    idx < 0 || idx >= armpmu->num_events || idx >= ARMPMU_MAX_HWEVENTS)
 		return false;
 	hw_events = this_cpu_ptr(armpmu->hw_events);
-	if (!test_bit(idx, hw_events->used_mask) ||
+	if (READ_ONCE(hw_events->irq_active) ||
+	    !test_bit(idx, hw_events->used_mask) ||
 	    READ_ONCE(hw_events->events[idx]) != event)
 		return false;
 
@@ -384,6 +387,7 @@ validate_group(struct perf_event *event)
 static irqreturn_t armpmu_dispatch_irq(int irq, void *dev)
 {
 	struct arm_pmu *armpmu;
+	struct pmu_hw_events *hw_events;
 	int ret;
 	u64 start_clock, finish_clock;
 
@@ -397,11 +401,14 @@ static irqreturn_t armpmu_dispatch_irq(int irq, void *dev)
 	if (WARN_ON_ONCE(!armpmu))
 		return IRQ_NONE;
 
+	hw_events = this_cpu_ptr(armpmu->hw_events);
+	WRITE_ONCE(hw_events->irq_active, true);
 	start_clock = sched_clock();
 	ret = armpmu->handle_irq(armpmu);
 	finish_clock = sched_clock();
 
 	perf_sample_event_took(finish_clock - start_clock);
+	WRITE_ONCE(hw_events->irq_active, false);
 	return ret;
 }
 

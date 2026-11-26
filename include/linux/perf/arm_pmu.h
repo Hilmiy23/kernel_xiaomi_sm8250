@@ -64,6 +64,9 @@ struct pmu_hw_events {
 	 */
 	raw_spinlock_t		pmu_lock;
 
+	/* Overflow callbacks run while the backend may have stopped the PMU. */
+	bool			irq_active;
+
 	/*
 	 * When using percpu IRQs, we need a percpu dev_id. Place it here as we
 	 * already have to allocate this struct per cpu.
