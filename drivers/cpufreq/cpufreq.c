@@ -22,6 +22,7 @@
 #include <linux/cpufreq_times.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/fie.h>
 #include <linux/init.h>
 #include <linux/kernel_stat.h>
 #include <linux/module.h>
@@ -1319,6 +1320,12 @@ static int cpufreq_online(unsigned int cpu)
 				__func__, policy->cpu, policy->cur);
 		}
 	}
+
+	/* Publish the validated normalization before enabling counter scales. */
+	if (policy->cur)
+		arch_set_freq_scale(policy->related_cpus, policy->cur,
+				    policy->cpuinfo.max_freq);
+	fie_init_cpu_domain(policy->related_cpus, policy->cpuinfo.max_freq);
 
 	if (new_policy) {
 		ret = cpufreq_add_dev_interface(policy);
