@@ -164,21 +164,19 @@ static void _ab_buslevel_update(struct kgsl_pwrctrl *pwr,
  * Apply thermal and max/min limits first.  Then force the level with a
  * constraint if one exists.
  */
-static unsigned int _adjust_pwrlevel(struct kgsl_pwrctrl *pwr, int level,
-					struct kgsl_pwr_constraint *pwrc,
-					int popp)
+static unsigned int _adjust_pwrlevel(struct kgsl_pwrctrl *pwr,
+				unsigned int level,
+				struct kgsl_pwr_constraint *pwrc, int popp)
 {
-	unsigned int max_pwrlevel = max_t(unsigned int, pwr->thermal_pwrlevel,
-					pwr->max_pwrlevel);
-	unsigned int min_pwrlevel = min_t(unsigned int,
-					pwr->thermal_pwrlevel_floor,
+	unsigned int max_pwrlevel = max(pwr->thermal_pwrlevel,
+					pwr->devfreq_max_pwrlevel);
+	unsigned int min_pwrlevel = min(pwr->thermal_pwrlevel_floor,
 					pwr->min_pwrlevel);
 
-	/* Ensure that max/min pwrlevels are within thermal max/min limits */
-	max_pwrlevel = min_t(unsigned int, max_pwrlevel,
-					pwr->thermal_pwrlevel_floor);
-	min_pwrlevel = max_t(unsigned int, min_pwrlevel,
-					pwr->thermal_pwrlevel);
+	max_pwrlevel = max(max_pwrlevel, pwr->max_pwrlevel);
+	min_pwrlevel = min(min_pwrlevel, pwr->devfreq_min_pwrlevel);
+	/* A ceiling takes precedence if the requested ranges do not overlap. */
+	min_pwrlevel = max(min_pwrlevel, max_pwrlevel);
 
 	switch (pwrc->type) {
 	case KGSL_CONSTRAINT_PWRLEVEL: {
@@ -194,15 +192,11 @@ static unsigned int _adjust_pwrlevel(struct kgsl_pwrctrl *pwr, int level,
 	break;
 	}
 
-	if (popp && (max_pwrlevel < pwr->active_pwrlevel))
-		max_pwrlevel = pwr->active_pwrlevel;
+	if (popp)
+		max_pwrlevel = clamp(pwr->active_pwrlevel, max_pwrlevel,
+					min_pwrlevel);
 
-	if (level < max_pwrlevel)
-		return max_pwrlevel;
-	if (level > min_pwrlevel)
-		return min_pwrlevel;
-
-	return level;
+	return clamp(level, max_pwrlevel, min_pwrlevel);
 }
 
 #ifdef CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON
@@ -531,22 +525,22 @@ void kgsl_pwrctrl_set_thermal_cycle(struct kgsl_device *device,
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	if ((new_level != pwr->thermal_pwrlevel) || !pwr->sysfs_pwr_limit)
-		return;
-	if (pwr->thermal_pwrlevel == pwr->sysfs_pwr_limit->level) {
-		/* Thermal cycle for sysfs pwr limit, start cycling*/
-		if (pwr->thermal_cycle == CYCLE_ENABLE) {
-			pwr->thermal_cycle = CYCLE_ACTIVE;
-			mod_timer(&pwr->thermal_timer, jiffies +
-					(TH_HZ - pwr->thermal_timeout));
-			pwr->thermal_highlow = 1;
-		}
-	} else {
-		/* Non sysfs pwr limit, stop thermal cycle if active*/
+	if (IS_ERR_OR_NULL(pwr->sysfs_pwr_limit) ||
+	    pwr->thermal_pwrlevel != pwr->sysfs_pwr_limit->level ||
+	    pwr->devfreq_max_pwrlevel > pwr->thermal_pwrlevel) {
 		if (pwr->thermal_cycle == CYCLE_ACTIVE) {
 			pwr->thermal_cycle = CYCLE_ENABLE;
 			del_timer_sync(&pwr->thermal_timer);
 		}
+		return;
+	}
+
+	if (new_level == pwr->thermal_pwrlevel &&
+	    pwr->thermal_cycle == CYCLE_ENABLE) {
+		pwr->thermal_cycle = CYCLE_ACTIVE;
+		pwr->thermal_highlow = 1;
+		mod_timer(&pwr->thermal_timer, jiffies +
+				(TH_HZ - pwr->thermal_timeout));
 	}
 }
 
@@ -575,6 +569,29 @@ unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
 	 */
 	return _adjust_pwrlevel(pwr, new_level, &pwr->constraint,
 					device->pwrscale.popp_level);
+}
+
+/* The caller holds device->mutex across the vote and frequency update. */
+void kgsl_pwrctrl_apply_thermal_limits(struct kgsl_device *device)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	pwr->thermal_pwrlevel = max3(pwr->thermal_opp_pwrlevel,
+			pwr->thermal_sysfs_pwrlevel, pwr->thermal_limits_pwrlevel);
+	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+}
+
+static void _apply_limit_votes(struct kgsl_device *device)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct kgsl_pwr_limit *limit;
+	unsigned int level = 0;
+
+	list_for_each_entry(limit, &pwr->limits, node)
+		level = max(level, limit->level);
+
+	pwr->thermal_limits_pwrlevel = level;
+	kgsl_pwrctrl_apply_thermal_limits(device);
 }
 
 /**
@@ -760,10 +777,8 @@ static ssize_t thermal_pwrlevel_store(struct device *dev,
 	if (level > pwr->num_pwrlevels - 2)
 		level = pwr->num_pwrlevels - 2;
 
-	pwr->thermal_pwrlevel = level;
-
-	/* Update the current level using the new limit */
-	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+	pwr->thermal_sysfs_pwrlevel = level;
+	kgsl_pwrctrl_apply_thermal_limits(device);
 	mutex_unlock(&device->mutex);
 
 	return count;
@@ -896,6 +911,9 @@ static void kgsl_pwrctrl_max_clock_set(struct kgsl_device *device, int val)
 	pwr = &device->pwrctrl;
 
 	mutex_lock(&device->mutex);
+	if (IS_ERR_OR_NULL(pwr->sysfs_pwr_limit))
+		goto out;
+
 	level = _get_nearest_pwrlevel(pwr, val);
 	/* If the requested power level is not supported by hw, try cycling */
 	if (level < 0) {
@@ -903,7 +921,7 @@ static void kgsl_pwrctrl_max_clock_set(struct kgsl_device *device, int val)
 
 		if ((val < pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq) ||
 			(val > pwr->pwrlevels[0].gpu_freq))
-			goto err;
+			goto out;
 
 		/* Find the neighboring frequencies */
 		for (i = 0; i < pwr->num_pwrlevels - 1; i++) {
@@ -914,7 +932,7 @@ static void kgsl_pwrctrl_max_clock_set(struct kgsl_device *device, int val)
 			}
 		}
 		if (i == pwr->num_pwrlevels - 1)
-			goto err;
+			goto out;
 		hfreq = pwr->pwrlevels[i].gpu_freq;
 		diff =  hfreq - pwr->pwrlevels[i + 1].gpu_freq;
 		udiff = hfreq - val;
@@ -924,14 +942,10 @@ static void kgsl_pwrctrl_max_clock_set(struct kgsl_device *device, int val)
 		pwr->thermal_cycle = CYCLE_DISABLE;
 		del_timer_sync(&pwr->thermal_timer);
 	}
-	mutex_unlock(&device->mutex);
+	pwr->sysfs_pwr_limit->level = level;
+	_apply_limit_votes(device);
 
-	if (pwr->sysfs_pwr_limit)
-		kgsl_pwr_limits_set_freq(pwr->sysfs_pwr_limit,
-					pwr->pwrlevels[level].gpu_freq);
-	return;
-
-err:
+out:
 	mutex_unlock(&device->mutex);
 }
 
@@ -962,7 +976,9 @@ static unsigned int kgsl_pwrctrl_max_clock_get(struct kgsl_device *device)
 	pwr = &device->pwrctrl;
 	freq = pwr->pwrlevels[pwr->thermal_pwrlevel].gpu_freq;
 	/* Calculate the effective frequency if we're cycling */
-	if (pwr->thermal_cycle) {
+	if (pwr->thermal_cycle && !IS_ERR_OR_NULL(pwr->sysfs_pwr_limit) &&
+	    pwr->thermal_pwrlevel == pwr->sysfs_pwr_limit->level &&
+	    pwr->devfreq_max_pwrlevel <= pwr->thermal_pwrlevel) {
 		unsigned int hfreq = freq;
 		unsigned int lfreq =
 			pwr->pwrlevels[pwr->thermal_pwrlevel + 1].gpu_freq;
@@ -2269,6 +2285,11 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	pwr->min_pwrlevel = pwr->num_pwrlevels - 2;
 	pwr->thermal_pwrlevel = 0;
 	pwr->thermal_pwrlevel_floor = pwr->min_pwrlevel;
+	pwr->thermal_opp_pwrlevel = 0;
+	pwr->thermal_sysfs_pwrlevel = 0;
+	pwr->thermal_limits_pwrlevel = 0;
+	pwr->devfreq_max_pwrlevel = 0;
+	pwr->devfreq_min_pwrlevel = pwr->min_pwrlevel;
 
 	pwr->wakeup_maxpwrlevel = 0;
 
@@ -2394,7 +2415,6 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	}
 
 	INIT_LIST_HEAD(&pwr->limits);
-	spin_lock_init(&pwr->limits_lock);
 
 	result = kgsl_pwrctrl_cx_ipeak_init(device);
 	if (result)
@@ -3186,18 +3206,14 @@ static void _update_limits(struct kgsl_pwr_limit *limit, unsigned int reason,
 {
 	struct kgsl_device *device = limit->device;
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	struct kgsl_pwr_limit *temp_limit;
-	unsigned int max_level = 0;
 
-	spin_lock(&pwr->limits_lock);
+	mutex_lock(&device->mutex);
 	switch (reason) {
 	case KGSL_PWR_ADD_LIMIT:
 		list_add(&limit->node, &pwr->limits);
 		break;
 	case KGSL_PWR_DEL_LIMIT:
 		list_del(&limit->node);
-		if (list_empty(&pwr->limits))
-			goto done;
 		break;
 	case KGSL_PWR_SET_LIMIT:
 		limit->level = level;
@@ -3206,16 +3222,7 @@ static void _update_limits(struct kgsl_pwr_limit *limit, unsigned int reason,
 		break;
 	}
 
-	list_for_each_entry(temp_limit, &pwr->limits, node) {
-		max_level = max_t(unsigned int, max_level, temp_limit->level);
-	}
-
-done:
-	spin_unlock(&pwr->limits_lock);
-
-	mutex_lock(&device->mutex);
-	pwr->thermal_pwrlevel = max_level;
-	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+	_apply_limit_votes(device);
 	mutex_unlock(&device->mutex);
 }
 

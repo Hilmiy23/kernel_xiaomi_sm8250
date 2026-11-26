@@ -126,6 +126,11 @@ struct gpu_cx_ipeak_client {
  * @previous_pwrlevel - The power level before transition
  * @thermal_pwrlevel - maximum powerlevel constraint from thermal
  * @thermal_pwrlevel_floor - minimum powerlevel constraint from thermal
+ * @thermal_opp_pwrlevel - maximum level allowed by available OPPs
+ * @thermal_sysfs_pwrlevel - maximum level requested via thermal_pwrlevel
+ * @thermal_limits_pwrlevel - maximum level requested by KGSL limit clients
+ * @devfreq_max_pwrlevel - maximum level requested by GPU devfreq
+ * @devfreq_min_pwrlevel - minimum level requested by GPU devfreq
  * @default_pwrlevel - device wake up power level
  * @max_pwrlevel - maximum allowable powerlevel per the user
  * @min_pwrlevel - minimum allowable powerlevel per the user
@@ -159,7 +164,6 @@ struct gpu_cx_ipeak_client {
  * @thermal_cycle - Is thermal cycling enabled
  * @thermal_highlow - flag for switching between high and low frequency
  * @limits - list head for limits
- * @limits_lock - spin lock to protect limits list
  * @sysfs_pwr_limit - pointer to the sysfs limits node
  * @cx_ipeak_pwr_limit - pointer to the cx_ipeak limits node
  * isense_clk_indx - index of isense clock, 0 if no isense
@@ -181,6 +185,11 @@ struct kgsl_pwrctrl {
 	unsigned int previous_pwrlevel;
 	unsigned int thermal_pwrlevel;
 	unsigned int thermal_pwrlevel_floor;
+	unsigned int thermal_opp_pwrlevel;
+	unsigned int thermal_sysfs_pwrlevel;
+	unsigned int thermal_limits_pwrlevel;
+	unsigned int devfreq_max_pwrlevel;
+	unsigned int devfreq_min_pwrlevel;
 	unsigned int default_pwrlevel;
 	unsigned int wakeup_maxpwrlevel;
 	unsigned int max_pwrlevel;
@@ -215,7 +224,6 @@ struct kgsl_pwrctrl {
 	uint32_t thermal_cycle;
 	uint32_t thermal_highlow;
 	struct list_head limits;
-	spinlock_t limits_lock;
 	struct kgsl_pwr_limit *sysfs_pwr_limit;
 	struct kgsl_pwr_limit *cx_ipeak_pwr_limit;
 	unsigned int gpu_bimc_int_clk_freq;
@@ -241,6 +249,7 @@ unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
 	unsigned int new_level);
 void kgsl_pwrctrl_set_thermal_cycle(struct kgsl_device *device,
 	unsigned int new_level);
+void kgsl_pwrctrl_apply_thermal_limits(struct kgsl_device *device);
 
 static inline unsigned long kgsl_get_clkrate(struct clk *clk)
 {

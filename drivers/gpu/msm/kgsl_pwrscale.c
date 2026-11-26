@@ -501,6 +501,25 @@ static inline bool _check_maxfreq(u32 flags)
 }
 #endif
 
+static unsigned int kgsl_freq_to_pwrlevel(struct kgsl_pwrctrl *pwr,
+					unsigned long freq, bool floor)
+{
+	int level;
+	int bottom = pwr->num_pwrlevels - 2;
+
+	if (floor) {
+		for (level = 0; level < bottom; level++)
+			if (pwr->pwrlevels[level].gpu_freq <= freq)
+				break;
+	} else {
+		for (level = bottom; level > 0; level--)
+			if (pwr->pwrlevels[level].gpu_freq >= freq)
+				break;
+	}
+
+	return level;
+}
+
 /*
  * kgsl_devfreq_target - devfreq_dev_profile.target callback
  * @dev: see devfreq.h
@@ -512,58 +531,68 @@ static inline bool _check_maxfreq(u32 flags)
 int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
+	struct devfreq *devfreq;
 	struct kgsl_pwrctrl *pwr;
-	struct kgsl_pwrlevel *pwr_level;
-	int level;
-	unsigned int i;
-	unsigned long cur_freq, rec_freq;
+	struct dev_pm_opp *opp;
+	unsigned int level;
+	unsigned long rec_freq;
+	bool limits_changed = false;
 
 	if (device == NULL)
 		return -ENODEV;
 	if (freq == NULL)
 		return -EINVAL;
-	if (!device->pwrscale.enabled)
-		return 0;
 
 	pwr = &device->pwrctrl;
+	mutex_lock(&device->mutex);
+	devfreq = device->pwrscale.devfreqptr;
+	if (devfreq) {
+		unsigned int max_level, min_level;
+
+		max_level = kgsl_freq_to_pwrlevel(pwr, devfreq->max_freq, true);
+		min_level = kgsl_freq_to_pwrlevel(pwr, devfreq->min_freq, false);
+		limits_changed = max_level != pwr->devfreq_max_pwrlevel ||
+				 min_level != pwr->devfreq_min_pwrlevel;
+		pwr->devfreq_max_pwrlevel = max_level;
+		pwr->devfreq_min_pwrlevel = min_level;
+	}
+
+	if (!device->pwrscale.enabled) {
+		if (limits_changed)
+			kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+		goto out;
+	}
+
 	if (_check_maxfreq(flags)) {
 		/*
 		 * The GPU is about to get suspended,
 		 * but it needs to be at the max power level when waking up
 		 */
 		pwr->wakeup_maxpwrlevel = 1;
-		return 0;
+		goto out;
 	}
 
 	rec_freq = *freq;
+	opp = devfreq_recommended_opp(dev, &rec_freq, flags);
+	if (IS_ERR(opp)) {
+		mutex_unlock(&device->mutex);
+		return PTR_ERR(opp);
+	}
+	dev_pm_opp_put(opp);
 
-	mutex_lock(&device->mutex);
-	cur_freq = kgsl_pwrctrl_active_freq(pwr);
-	level = pwr->active_pwrlevel;
-	pwr_level = &pwr->pwrlevels[level];
-
-	/* If the governor recommends a new frequency, update it here */
-	if (rec_freq != cur_freq) {
-		level = pwr->max_pwrlevel;
-		/*
-		 * Array index of pwrlevels[] should be within the permitted
-		 * power levels, i.e., from max_pwrlevel to min_pwrlevel.
-		 */
-		for (i = pwr->min_pwrlevel; (i >= pwr->max_pwrlevel
-					  && i <= pwr->min_pwrlevel); i--)
-			if (rec_freq <= pwr->pwrlevels[i].gpu_freq) {
-				if (pwr->thermal_cycle == CYCLE_ACTIVE)
-					level = _thermal_adjust(pwr, i);
-				else
-					level = popp_trans2(device, i);
-				break;
-			}
-		if (level != pwr->active_pwrlevel)
-			kgsl_pwrctrl_pwrlevel_change(device, level);
+	level = kgsl_freq_to_pwrlevel(pwr, rec_freq,
+					flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND);
+	if (level != pwr->active_pwrlevel || limits_changed) {
+		if (pwr->thermal_cycle == CYCLE_ACTIVE)
+			level = _thermal_adjust(pwr, level);
+		else
+			level = popp_trans2(device, level);
+		kgsl_pwrctrl_pwrlevel_change(device, level);
 	} else if (popp_stable(device)) {
 		popp_trans1(device);
 	}
 
+out:
 	*freq = kgsl_pwrctrl_active_freq(pwr);
 
 	mutex_unlock(&device->mutex);
@@ -844,7 +873,6 @@ int kgsl_busmon_get_cur_freq(struct device *dev, unsigned long *freq)
 static int opp_notify(struct notifier_block *nb,
 	unsigned long type, void *in_opp)
 {
-	int level, min_level, max_level;
 	struct kgsl_pwrctrl *pwr = container_of(nb, struct kgsl_pwrctrl, nb);
 	struct kgsl_device *device = container_of(pwr,
 			struct kgsl_device, pwrctrl);
@@ -853,42 +881,29 @@ static int opp_notify(struct notifier_block *nb,
 	unsigned long min_freq = 0, max_freq = pwr->pwrlevels[0].gpu_freq;
 
 	if (type != OPP_EVENT_ENABLE && type != OPP_EVENT_DISABLE)
-		return -EINVAL;
+		return NOTIFY_DONE;
 
+	mutex_lock(&device->mutex);
 	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
 	if (IS_ERR(opp))
-		return PTR_ERR(opp);
+		goto out;
 
 	dev_pm_opp_put(opp);
 
 	opp = dev_pm_opp_find_freq_ceil(dev, &min_freq);
 	if (IS_ERR(opp))
-		min_freq = pwr->pwrlevels[pwr->min_pwrlevel].gpu_freq;
-	else
-		dev_pm_opp_put(opp);
+		goto out;
+	dev_pm_opp_put(opp);
 
 	trace_kgsl_opp_notify(min_freq, max_freq);
-	mutex_lock(&device->mutex);
+	pwr->thermal_opp_pwrlevel = kgsl_freq_to_pwrlevel(pwr, max_freq, true);
+	pwr->thermal_pwrlevel_floor = kgsl_freq_to_pwrlevel(pwr, min_freq, false);
 
-	max_level = pwr->thermal_pwrlevel;
-	min_level = pwr->thermal_pwrlevel_floor;
+	kgsl_pwrctrl_apply_thermal_limits(device);
 
-	/* Thermal limit cannot be lower than lowest non-zero operating freq */
-	for (level = 0; level < (pwr->num_pwrlevels - 1); level++) {
-		if (pwr->pwrlevels[level].gpu_freq == max_freq)
-			max_level = level;
-		if (pwr->pwrlevels[level].gpu_freq == min_freq)
-			min_level = level;
-	}
-
-	pwr->thermal_pwrlevel = max_level;
-	pwr->thermal_pwrlevel_floor = min_level;
-
-	/* Update the current level using the new limit */
-	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+out:
 	mutex_unlock(&device->mutex);
-
-	return 0;
+	return NOTIFY_OK;
 }
 
 
