@@ -834,6 +834,8 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct device_node *child;
+	unsigned long levels = 0;
+	unsigned int i;
 	int ret;
 
 	/* ADD the GPU OPP table if we define it */
@@ -854,28 +856,34 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 
 	pwr->num_pwrlevels = 0;
 
-	for_each_child_of_node(node, child) {
+	for_each_available_child_of_node(node, child) {
 		unsigned int index;
 		struct kgsl_pwrlevel *level;
 
-		if (adreno_of_read_property(device->dev, child, "reg", &index))
-			return -EINVAL;
+		ret = adreno_of_read_property(device->dev, child, "reg",
+					     &index);
+		if (ret)
+			goto put_child;
 
-		if (index >= KGSL_MAX_PWRLEVELS) {
+		if (index >= KGSL_MAX_PWRLEVELS || (levels & BIT(index))) {
 			dev_err(device->dev,
-				"%pOF: Pwrlevel index %d is out of range\n",
+				"%pOF: Invalid or duplicate GPU level %u\n",
 					child, index);
-			continue;
+			ret = -EINVAL;
+			goto put_child;
 		}
+		levels |= BIT(index);
 
 		if (index >= pwr->num_pwrlevels)
 			pwr->num_pwrlevels = index + 1;
 
 		level = &pwr->pwrlevels[index];
+		memset(level, 0, sizeof(*level));
 
-		if (adreno_of_read_property(device->dev, child, "qcom,gpu-freq",
-			&level->gpu_freq))
-			return -EINVAL;
+		ret = adreno_of_read_property(device->dev, child,
+					     "qcom,gpu-freq", &level->gpu_freq);
+		if (ret)
+			goto put_child;
 
 		of_property_read_u32(child, "qcom,acd-level",
 			&level->acd_level);
@@ -886,7 +894,7 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			dev_err(device->dev,
 				"%pOF: Couldn't read the bus frequency for power level %d\n",
 				child, index);
-			return ret;
+			goto put_child;
 		}
 
 		level->bus_min = level->bus_freq;
@@ -898,7 +906,27 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			"qcom,bus-max", &level->bus_max);
 	}
 
+	if (pwr->num_pwrlevels < 2 || levels != BIT(pwr->num_pwrlevels) - 1) {
+		dev_err(&device->pdev->dev, "%pOF: Incomplete GPU power table\n",
+			node);
+		return -EINVAL;
+	}
+
+	for (i = 0; i + 1 < pwr->num_pwrlevels; i++) {
+		if (pwr->pwrlevels[i].gpu_freq <=
+		    pwr->pwrlevels[i + 1].gpu_freq) {
+			dev_err(&device->pdev->dev,
+				"%pOF: GPU frequencies must descend at level %u\n",
+				node, i);
+			return -EINVAL;
+		}
+	}
+
 	return 0;
+
+put_child:
+	of_node_put(child);
+	return ret;
 }
 
 static void adreno_of_get_bimc_iface_clk(struct adreno_device *adreno_dev,
@@ -926,12 +954,12 @@ static void adreno_of_get_initial_pwrlevel(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int init_level = 1;
+	u32 init_level = 1;
 
 	of_property_read_u32(node, "qcom,initial-pwrlevel", &init_level);
 
-	if (init_level < 0 || init_level > pwr->num_pwrlevels)
-		init_level = 1;
+	if (init_level >= pwr->num_pwrlevels - 1)
+		init_level = min(1U, pwr->num_pwrlevels - 2);
 
 	pwr->active_pwrlevel = init_level;
 	pwr->default_pwrlevel = init_level;
@@ -971,6 +999,7 @@ static int adreno_of_get_legacy_pwrlevels(struct adreno_device *adreno_dev,
 	}
 
 	ret = adreno_of_parse_pwrlevels(adreno_dev, node);
+	of_node_put(node);
 	if (ret)
 		return ret;
 
@@ -993,7 +1022,7 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 	if (node == NULL)
 		return adreno_of_get_legacy_pwrlevels(adreno_dev, parent);
 
-	for_each_child_of_node(node, child) {
+	for_each_available_child_of_node(node, child) {
 
 		if (of_property_read_u32(child, "qcom,speed-bin", &bin))
 			continue;
@@ -1002,8 +1031,11 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 			int ret;
 
 			ret = adreno_of_parse_pwrlevels(adreno_dev, child);
-			if (ret)
+			if (ret) {
+				of_node_put(child);
+				of_node_put(node);
 				return ret;
+			}
 
 			adreno_of_get_initial_pwrlevel(adreno_dev, child);
 
@@ -1016,10 +1048,13 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 			adreno_of_get_limits(adreno_dev, parent);
 			adreno_of_get_limits(adreno_dev, child);
 
+			of_node_put(child);
+			of_node_put(node);
 			return 0;
 		}
 	}
 
+	of_node_put(node);
 	dev_err(KGSL_DEVICE(adreno_dev)->dev,
 		"GPU speed_bin:%d mismatch for efused bin:%d\n",
 		adreno_dev->speed_bin, bin);
