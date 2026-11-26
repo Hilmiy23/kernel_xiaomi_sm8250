@@ -7,6 +7,8 @@
 #include <linux/devfreq.h>
 #include <linux/math64.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/io.h>
 #include <linux/ftrace.h>
@@ -56,13 +58,8 @@ static u64 suspend_time;
 static u64 suspend_start;
 static u64 acc_total, acc_relative_busy;
 
-static struct msm_adreno_extended_profile *partner_gpu_profile;
-static void do_partner_start_event(struct work_struct *work);
-static void do_partner_stop_event(struct work_struct *work);
-static void do_partner_suspend_event(struct work_struct *work);
-static void do_partner_resume_event(struct work_struct *work);
-
-static struct workqueue_struct *workqueue;
+static DEFINE_MUTEX(tz_governor_lock);
+static struct devfreq *tz_devfreq;
 
 /*
  * Returns GPU suspend time in millisecond.
@@ -190,8 +187,8 @@ static int __secure_tz_reset_entry2(unsigned int *scm_data, u32 size_scm_data,
 	return ret;
 }
 
-static int __secure_tz_update_entry3(unsigned int *scm_data, u32 size_scm_data,
-		int *val, u32 size_val, struct devfreq_msm_adreno_tz_data *priv)
+static int __secure_tz_update_entry3(unsigned int *scm_data, int *val,
+		struct devfreq_msm_adreno_tz_data *priv)
 {
 	int ret;
 	/* sync memory before sending the commands to tz */
@@ -208,7 +205,9 @@ static int __secure_tz_update_entry3(unsigned int *scm_data, u32 size_scm_data,
 		ret = scm_call2_atomic(SCM_SIP_FNID(SCM_SVC_IO, TZ_UPDATE_ID),
 			&desc);
 		spin_unlock(&tz_lock);
+		/* The legacy command returns the level delta directly. */
 		*val = ret;
+		return 0;
 	} else {
 		unsigned int cmd_id;
 		struct scm_desc desc = {0};
@@ -226,8 +225,8 @@ static int __secure_tz_update_entry3(unsigned int *scm_data, u32 size_scm_data,
 			desc.arginfo = SCM_ARGS(4);
 			cmd_id =  TZ_V2_UPDATE_WITH_CA_ID_64;
 		}
-			ret = scm_call2(SCM_SIP_FNID(SCM_SVC_DCVS, cmd_id),
-						&desc);
+		ret = scm_call2(SCM_SIP_FNID(SCM_SVC_DCVS, cmd_id), &desc);
+		if (!ret)
 			*val = desc.ret[0];
 	}
 	return ret;
@@ -280,14 +279,12 @@ static int tz_init_ca(struct devfreq_msm_adreno_tz_data *priv)
 }
 
 static int tz_init(struct devfreq_msm_adreno_tz_data *priv,
-			unsigned int *tz_pwrlevels, u32 size_pwrlevels,
-			unsigned int *version, u32 size_version)
+		   unsigned int *tz_pwrlevels, u32 size_pwrlevels)
 {
 	int ret;
-	/* Make sure all CMD IDs are avaialble */
-	if (scm_is_call_available(SCM_SVC_DCVS, TZ_INIT_ID_64) &&
-			scm_is_call_available(SCM_SVC_DCVS, TZ_UPDATE_ID_64) &&
-			scm_is_call_available(SCM_SVC_DCVS, TZ_RESET_ID_64)) {
+	if (scm_is_call_available(SCM_SVC_DCVS, TZ_INIT_ID_64) > 0 &&
+	    scm_is_call_available(SCM_SVC_DCVS, TZ_UPDATE_ID_64) > 0 &&
+	    scm_is_call_available(SCM_SVC_DCVS, TZ_RESET_ID_64) > 0) {
 		struct scm_desc desc = {0};
 		u8 *tz_buf;
 		struct qtee_shm shm;
@@ -317,23 +314,28 @@ static int tz_init(struct devfreq_msm_adreno_tz_data *priv,
 
 		ret = scm_call2(SCM_SIP_FNID(SCM_SVC_DCVS, TZ_V2_INIT_ID_64),
 				&desc);
-		*version = desc.ret[0];
-		if (!ret)
-			priv->is_64 = true;
 		if (!qtee_shmbridge_is_enabled())
 			kzfree(tz_buf);
 		else
 			qtee_shmbridge_free_shm(&shm);
-	} else
-		ret = -EINVAL;
+		if (ret)
+			return ret;
+		if (desc.ret[0] > MAX_TZ_VERSION) {
+			pr_err(TAG "unsupported firmware version %llu\n",
+			       desc.ret[0]);
+			return -EOPNOTSUPP;
+		}
+		priv->is_64 = true;
+	} else {
+		return -EOPNOTSUPP;
+	}
 
-	 /* Initialize context aware feature, if enabled. */
-	if (!ret && priv->ctxt_aware_enable) {
-		if (priv->is_64 &&
-			(scm_is_call_available(SCM_SVC_DCVS,
-				TZ_V2_INIT_CA_ID_64)) &&
-			(scm_is_call_available(SCM_SVC_DCVS,
-				TZ_V2_UPDATE_WITH_CA_ID_64))) {
+	/* Initialize context aware feature, if enabled. */
+	if (priv->ctxt_aware_enable) {
+		if (scm_is_call_available(SCM_SVC_DCVS,
+					  TZ_V2_INIT_CA_ID_64) > 0 &&
+		    scm_is_call_available(SCM_SVC_DCVS,
+					  TZ_V2_UPDATE_WITH_CA_ID_64) > 0) {
 			ret = tz_init_ca(priv);
 			/*
 			 * If context aware feature initialization fails,
@@ -371,11 +373,13 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	int result = 0;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	struct devfreq_dev_status *stats = &devfreq->last_status;
-	int val, level = 0;
+	int val = 0, level;
 	unsigned int scm_data[4];
 	int context_count = 0;
 
-	/* keeps stats.private_data == NULL   */
+	if (!priv)
+		return -ENODEV;
+
 	result = devfreq_update_stats(devfreq);
 	if (result) {
 		pr_err(TAG "get_status failed %d\n", result);
@@ -429,22 +433,19 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 			scm_data[2] = priv->bin.busy_time;
 		}
 		scm_data[3] = context_count;
-		__secure_tz_update_entry3(scm_data, sizeof(scm_data),
-					&val, sizeof(val), priv);
+		result = __secure_tz_update_entry3(scm_data, &val, priv);
 	}
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
 
-	/*
-	 * If the decision is to move to a different level, make sure the GPU
-	 * frequency changes.
-	 */
-	if (val) {
-		level += val;
-		level = max(level, 0);
-		level = min_t(int, level, devfreq->profile->max_state - 1);
+	if (result) {
+		pr_err_ratelimited(TAG "frequency decision failed: %d\n",
+				   result);
+		return 0;
 	}
 
+	level = clamp_t(s64, (s64)level + val, 0,
+			devfreq->profile->max_state - 1);
 	*freq = devfreq->profile->freq_table[level];
 	return 0;
 }
@@ -460,12 +461,6 @@ static int tz_notify(struct notifier_block *nb, unsigned long type, void *devp)
 		mutex_lock(&devfreq->lock);
 		result = update_devfreq(devfreq);
 		mutex_unlock(&devfreq->lock);
-		/* Nofifying partner bus governor if any */
-		if (partner_gpu_profile && partner_gpu_profile->bus_devfreq) {
-			mutex_lock(&partner_gpu_profile->bus_devfreq->lock);
-			update_devfreq(partner_gpu_profile->bus_devfreq);
-			mutex_unlock(&partner_gpu_profile->bus_devfreq->lock);
-		}
 		break;
 	/* ignored by this governor */
 	case ADRENO_DEVFREQ_NOTIFY_SUBMIT:
@@ -477,200 +472,135 @@ static int tz_notify(struct notifier_block *nb, unsigned long type, void *devp)
 
 static int tz_start(struct devfreq *devfreq)
 {
-	struct devfreq_msm_adreno_tz_data *priv;
-	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1];
-	int i, out, ret;
-	unsigned int version;
 	struct msm_adreno_extended_profile *gpu_profile;
+	struct devfreq_msm_adreno_tz_data *priv;
+	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1] = {};
+	int i, ret;
 
-	if (partner_gpu_profile)
+	if (tz_devfreq)
 		return -EEXIST;
 
-	gpu_profile = container_of(devfreq->profile,
-			struct msm_adreno_extended_profile,
-			profile);
-
-	/*
-	 * Assuming that we have only one instance of the adreno device
-	 * connected to this governor,
-	 * can safely restore the pointer to the governor private data
-	 * from the container of the device profile
-	 */
-	devfreq->data = gpu_profile->private_data;
-	partner_gpu_profile = gpu_profile;
-
-	priv = devfreq->data;
-	priv->nb.notifier_call = tz_notify;
-
-	out = 1;
-	if (devfreq->profile->max_state < MSM_ADRENO_MAX_PWRLEVELS) {
-		for (i = 0; i < devfreq->profile->max_state; i++)
-			tz_pwrlevels[out++] = devfreq->profile->freq_table[i];
-		tz_pwrlevels[0] = i;
-	} else {
-		pr_err(TAG "tz_pwrlevels[] is too short\n");
-		partner_gpu_profile = NULL;
+	if (!of_device_is_compatible(devfreq->dev.parent->of_node,
+				     "qcom,kgsl-3d0"))
 		return -EINVAL;
-	}
 
-	INIT_WORK(&gpu_profile->partner_start_event_ws,
-					do_partner_start_event);
-	INIT_WORK(&gpu_profile->partner_stop_event_ws,
-					do_partner_stop_event);
-	INIT_WORK(&gpu_profile->partner_suspend_event_ws,
-					do_partner_suspend_event);
-	INIT_WORK(&gpu_profile->partner_resume_event_ws,
-					do_partner_resume_event);
+	if (!devfreq->profile->freq_table || !devfreq->profile->max_state ||
+	    devfreq->profile->max_state >= MSM_ADRENO_MAX_PWRLEVELS)
+		return -EINVAL;
 
-	ret = tz_init(priv, tz_pwrlevels, sizeof(tz_pwrlevels), &version,
-				sizeof(version));
-	if (ret != 0 || version > MAX_TZ_VERSION) {
-		pr_err(TAG "tz_init failed\n");
-		partner_gpu_profile = NULL;
+	gpu_profile = container_of(devfreq->profile,
+				   struct msm_adreno_extended_profile, profile);
+	priv = gpu_profile->private_data;
+	if (!priv)
+		return -EINVAL;
+
+	tz_pwrlevels[0] = devfreq->profile->max_state;
+	for (i = 0; i < devfreq->profile->max_state; i++)
+		tz_pwrlevels[i + 1] = devfreq->profile->freq_table[i];
+
+	ret = tz_init(priv, tz_pwrlevels, sizeof(tz_pwrlevels));
+	if (ret)
 		return ret;
-	}
 
+	priv->nb.notifier_call = tz_notify;
+	priv->bin.total_time = 0;
+	priv->bin.busy_time = 0;
+	mutex_lock(&devfreq->lock);
+	devfreq->data = priv;
+
+	ret = kgsl_devfreq_add_notifier(devfreq->dev.parent, &priv->nb);
+	if (ret)
+		devfreq->data = NULL;
+	mutex_unlock(&devfreq->lock);
+	if (ret)
+		return ret;
+
+	tz_devfreq = devfreq;
 	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
 		device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
 
-	return kgsl_devfreq_add_notifier(devfreq->dev.parent, &priv->nb);
+	return 0;
 }
 
-static int tz_stop(struct devfreq *devfreq)
+static void tz_stop(struct devfreq *devfreq)
 {
-	int i;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
+	unsigned long flags;
+	int i;
 
 	kgsl_devfreq_del_notifier(devfreq->dev.parent, &priv->nb);
 
 	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);
 
-	flush_workqueue(workqueue);
+	spin_lock_irqsave(&suspend_lock, flags);
+	suspend_time += suspend_time_ms_locked();
+	suspend_start = 0;
+	spin_unlock_irqrestore(&suspend_lock, flags);
 
-	/* leaving the governor and cleaning the pointer to private data */
+	/*
+	 * Any update outside the notifier chain must finish before
+	 * its governor data is cleared.
+	 */
+	mutex_lock(&devfreq->lock);
 	devfreq->data = NULL;
-	partner_gpu_profile = NULL;
-	return 0;
+	mutex_unlock(&devfreq->lock);
+
+	tz_devfreq = NULL;
 }
 
-static int tz_suspend(struct devfreq *devfreq)
+static void tz_suspend(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-	unsigned int scm_data[2] = {0, 0};
+	unsigned int scm_data[2] = {};
+	int ret;
 
-	__secure_tz_reset_entry2(scm_data, sizeof(scm_data), priv->is_64);
-
+	mutex_lock(&devfreq->lock);
+	ret = __secure_tz_reset_entry2(scm_data, sizeof(scm_data), priv->is_64);
+	if (ret)
+		pr_err_ratelimited(TAG "frequency reset failed: %d\n", ret);
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
-	return 0;
+	mutex_unlock(&devfreq->lock);
 }
 
 static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 {
-	int result;
 	unsigned long flags;
+	int ret = 0;
 
-	struct msm_adreno_extended_profile *gpu_profile = container_of(
-					(devfreq->profile),
-					struct msm_adreno_extended_profile,
-					profile);
+	mutex_lock(&tz_governor_lock);
+	if (event == DEVFREQ_GOV_START) {
+		ret = tz_start(devfreq);
+		goto out;
+	}
+
+	/* The devfreq core also calls STOP when START fails. */
+	if (tz_devfreq != devfreq)
+		goto out;
 
 	switch (event) {
-	case DEVFREQ_GOV_START:
-		result = tz_start(devfreq);
-		break;
-
 	case DEVFREQ_GOV_STOP:
-		/* Queue the stop work before the TZ is stopped */
-		if (partner_gpu_profile && partner_gpu_profile->bus_devfreq)
-			queue_work(workqueue,
-				&gpu_profile->partner_stop_event_ws);
-		spin_lock_irqsave(&suspend_lock, flags);
-		suspend_time += suspend_time_ms_locked();
-		suspend_start = 0;
-		spin_unlock_irqrestore(&suspend_lock, flags);
-		result = tz_stop(devfreq);
+		tz_stop(devfreq);
 		break;
-
 	case DEVFREQ_GOV_SUSPEND:
-		result = tz_suspend(devfreq);
-		if (!result) {
-			/* Collect the start sample for suspend time */
-			spin_lock_irqsave(&suspend_lock, flags);
-			suspend_start = ktime_to_ms(ktime_get());
-			spin_unlock_irqrestore(&suspend_lock, flags);
-		}
+		tz_suspend(devfreq);
+		spin_lock_irqsave(&suspend_lock, flags);
+		suspend_start = ktime_to_ms(ktime_get());
+		spin_unlock_irqrestore(&suspend_lock, flags);
 		break;
-
 	case DEVFREQ_GOV_RESUME:
 		spin_lock_irqsave(&suspend_lock, flags);
 		suspend_time += suspend_time_ms_locked();
-		/* Reset the suspend_start when gpu resumes */
 		suspend_start = 0;
 		spin_unlock_irqrestore(&suspend_lock, flags);
-		/* fallthrough */
-	case DEVFREQ_GOV_INTERVAL:
-		/* fallthrough, this governor doesn't use polling */
-	default:
-		result = 0;
 		break;
 	}
 
-	if (!result && partner_gpu_profile && partner_gpu_profile->bus_devfreq)
-		switch (event) {
-		case DEVFREQ_GOV_START:
-			queue_work(workqueue,
-					&gpu_profile->partner_start_event_ws);
-			break;
-		case DEVFREQ_GOV_SUSPEND:
-			queue_work(workqueue,
-					&gpu_profile->partner_suspend_event_ws);
-			break;
-		case DEVFREQ_GOV_RESUME:
-			queue_work(workqueue,
-					&gpu_profile->partner_resume_event_ws);
-			break;
-		}
-
-	return result;
+out:
+	mutex_unlock(&tz_governor_lock);
+	return ret;
 }
-
-static void _do_partner_event(struct work_struct *work, unsigned int event)
-{
-	struct devfreq *bus_devfreq;
-
-	if (partner_gpu_profile == NULL)
-		return;
-
-	bus_devfreq = partner_gpu_profile->bus_devfreq;
-
-	if (bus_devfreq != NULL &&
-		bus_devfreq->governor &&
-		bus_devfreq->governor->event_handler)
-		bus_devfreq->governor->event_handler(bus_devfreq, event, NULL);
-}
-
-static void do_partner_start_event(struct work_struct *work)
-{
-	_do_partner_event(work, DEVFREQ_GOV_START);
-}
-
-static void do_partner_stop_event(struct work_struct *work)
-{
-	_do_partner_event(work, DEVFREQ_GOV_STOP);
-}
-
-static void do_partner_suspend_event(struct work_struct *work)
-{
-	_do_partner_event(work, DEVFREQ_GOV_SUSPEND);
-}
-
-static void do_partner_resume_event(struct work_struct *work)
-{
-	_do_partner_event(work, DEVFREQ_GOV_RESUME);
-}
-
 
 static struct devfreq_governor msm_adreno_tz = {
 	.name = "msm-adreno-tz",
@@ -680,11 +610,6 @@ static struct devfreq_governor msm_adreno_tz = {
 
 static int __init msm_adreno_tz_init(void)
 {
-	workqueue = create_freezable_workqueue("governor_msm_adreno_tz_wq");
-
-	if (workqueue == NULL)
-		return -ENOMEM;
-
 	return devfreq_add_governor(&msm_adreno_tz);
 }
 subsys_initcall(msm_adreno_tz_init);
@@ -695,9 +620,6 @@ static void __exit msm_adreno_tz_exit(void)
 
 	if (ret)
 		pr_err(TAG "failed to remove governor %d\n", ret);
-
-	if (workqueue != NULL)
-		destroy_workqueue(workqueue);
 }
 
 module_exit(msm_adreno_tz_exit);
