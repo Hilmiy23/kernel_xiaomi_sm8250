@@ -106,6 +106,7 @@ struct msm_watchdog_data {
 	struct notifier_block panic_blk;
 
 	bool enabled;
+	bool bark_fired;
 	bool user_pet_enabled;
 
 	struct task_struct *watchdog_task;
@@ -217,7 +218,9 @@ static int panic_wdog_handler(struct notifier_block *this,
 {
 	struct msm_watchdog_data *wdog_dd = container_of(this,
 				struct msm_watchdog_data, panic_blk);
-	if (panic_timeout == 0) {
+
+	/* A watchdog timeout must still reset if generic panics only halt. */
+	if (panic_timeout == 0 && !READ_ONCE(wdog_dd->bark_fired)) {
 		__raw_writel(0, wdog_dd->base + WDT0_EN);
 		/* Make sure watchdog is enabled before notifying the caller */
 		mb();
@@ -763,8 +766,12 @@ static irqreturn_t wdog_bark_handler(int irq, void *dev_id)
 	if (wdog_dd->do_ipi_ping)
 		dump_cpu_alive_mask(wdog_dd);
 
-	msm_trigger_wdog_bite();
-	return IRQ_HANDLED;
+	/*
+	 * Run the panic dumpers before reset. A direct bite skips pstore's
+	 * crash record; the hardware bite remains armed if panic gets stuck.
+	 */
+	WRITE_ONCE(wdog_dd->bark_fired, true);
+	panic("Watchdog bark on CPU%d", raw_smp_processor_id());
 }
 
 static irqreturn_t wdog_ppi_bark(int irq, void *dev_id)
