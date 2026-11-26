@@ -64,7 +64,18 @@ static inline bool drawqueue_is_current(
 	struct adreno_ringbuffer *rb = DRAWQUEUE_RB(drawqueue);
 	struct adreno_device *adreno_dev = ADRENO_RB_DEVICE(rb);
 
-	return (adreno_dev->cur_rb == rb);
+	return READ_ONCE(adreno_dev->cur_rb) == rb;
+}
+
+static void reset_drawqueue_timeout(struct adreno_dispatcher_drawqueue *drawqueue)
+{
+	struct adreno_ringbuffer *rb = DRAWQUEUE_RB(drawqueue);
+	unsigned long flags;
+
+	spin_lock_irqsave(&rb->preempt_lock, flags);
+	WRITE_ONCE(drawqueue->expires,
+		   jiffies + msecs_to_jiffies(adreno_drawobj_timeout));
+	spin_unlock_irqrestore(&rb->preempt_lock, flags);
 }
 
 static void _add_context(struct adreno_device *adreno_dev,
@@ -617,8 +628,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	 */
 
 	if (dispatch_q->inflight == 1)
-		dispatch_q->expires = jiffies +
-			msecs_to_jiffies(adreno_drawobj_timeout);
+		reset_drawqueue_timeout(dispatch_q);
 
 	mutex_unlock(&device->mutex);
 
@@ -633,7 +643,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	 */
 	if (adreno_in_preempt_state(adreno_dev, ADRENO_PREEMPT_NONE)) {
 		if (drawqueue_is_current(dispatch_q))
-			mod_timer(&dispatcher->timer, dispatch_q->expires);
+			mod_timer(&dispatcher->timer, READ_ONCE(dispatch_q->expires));
 	}
 
 
@@ -2346,11 +2356,12 @@ static void _adreno_dispatch_check_timeout(struct adreno_device *adreno_dev,
 		struct adreno_dispatcher_drawqueue *drawqueue)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_ringbuffer *rb = DRAWQUEUE_RB(drawqueue);
 	struct kgsl_drawobj *drawobj =
 			DRAWOBJ(drawqueue->cmd_q[drawqueue->head]);
+	unsigned long flags;
 
-	/* Don't timeout if the timer hasn't expired yet (duh) */
-	if (time_is_after_jiffies(drawqueue->expires))
+	if (time_is_after_jiffies(READ_ONCE(drawqueue->expires)))
 		return;
 
 	/* Don't timeout if the IB timeout is disabled globally */
@@ -2361,16 +2372,24 @@ static void _adreno_dispatch_check_timeout(struct adreno_device *adreno_dev,
 	if (drawobj->context->flags & KGSL_CONTEXT_NO_FAULT_TOLERANCE)
 		return;
 
-	pr_context(device, drawobj->context, "gpu timeout ctx %d ts %d\n",
-		drawobj->context->id, drawobj->timestamp);
+	spin_lock_irqsave(&rb->preempt_lock, flags);
+	/* Preemption publishes the new ring before it sets the new deadline. */
+	if (atomic_read_acquire(&adreno_dev->preempt.state) != ADRENO_PREEMPT_NONE ||
+	    !drawqueue_is_current(drawqueue) ||
+	    time_is_after_jiffies(READ_ONCE(drawqueue->expires))) {
+		spin_unlock_irqrestore(&rb->preempt_lock, flags);
+		return;
+	}
 
 	adreno_set_gpu_fault(adreno_dev, ADRENO_TIMEOUT_FAULT);
 
-	/*
-	 * This makes sure dispatcher doesn't run endlessly in cases where
-	 * we couldn't run recovery
-	 */
-	drawqueue->expires = jiffies + msecs_to_jiffies(adreno_drawobj_timeout);
+	/* Rearm in case fault recovery cannot run yet. */
+	WRITE_ONCE(drawqueue->expires,
+		   jiffies + msecs_to_jiffies(adreno_drawobj_timeout));
+	spin_unlock_irqrestore(&rb->preempt_lock, flags);
+
+	pr_context(device, drawobj->context, "gpu timeout ctx %d ts %d\n",
+		drawobj->context->id, drawobj->timestamp);
 }
 
 static int adreno_dispatch_process_drawqueue(struct adreno_device *adreno_dev,
@@ -2392,8 +2411,7 @@ static int adreno_dispatch_process_drawqueue(struct adreno_device *adreno_dev,
 	 */
 
 	if (count) {
-		drawqueue->expires = jiffies +
-			msecs_to_jiffies(adreno_drawobj_timeout);
+		reset_drawqueue_timeout(drawqueue);
 		return count;
 	}
 
@@ -2425,7 +2443,7 @@ static void _dispatcher_update_timers(struct adreno_device *adreno_dev)
 			DRAWQUEUE(adreno_dev->cur_rb);
 
 		if (!adreno_drawqueue_is_empty(drawqueue))
-			mod_timer(&dispatcher->timer, drawqueue->expires);
+			mod_timer(&dispatcher->timer, READ_ONCE(drawqueue->expires));
 	}
 }
 
