@@ -69,6 +69,8 @@ static LIST_HEAD(cpufreq_governor_list);
 static struct cpufreq_driver *cpufreq_driver;
 static DEFINE_PER_CPU(struct cpufreq_policy *, cpufreq_cpu_data);
 static DEFINE_RWLOCK(cpufreq_driver_lock);
+/* Serialize boost changes with driver registration and teardown. */
+static DEFINE_MUTEX(cpufreq_boost_lock);
 
 static DEFINE_STATIC_KEY_FALSE(cpufreq_freq_invariance);
 bool cpufreq_supports_freq_invariance(void)
@@ -580,10 +582,16 @@ static ssize_t store_boost(struct kobject *kobj, struct kobj_attribute *attr,
 	if (ret != 1 || enable < 0 || enable > 1)
 		return -EINVAL;
 
-	if (cpufreq_boost_trigger_state(enable)) {
+	/* Sysfs teardown may hold the CPU read lock behind a hotplug writer. */
+	if (!cpus_read_trylock())
+		return -EBUSY;
+
+	ret = cpufreq_boost_trigger_state(enable);
+	cpus_read_unlock();
+	if (ret) {
 		pr_err("%s: Cannot %s BOOST!\n",
 		       __func__, enable ? "enable" : "disable");
-		return -EINVAL;
+		return ret;
 	}
 
 	pr_debug("%s: cpufreq BOOST %s\n",
@@ -1321,7 +1329,7 @@ static int cpufreq_online(unsigned int cpu)
 		}
 	}
 
-	/* Publish the validated normalization before enabling counter scales. */
+	/* Set the fallback reference before enabling counter scales. */
 	if (policy->cur)
 		arch_set_freq_scale(policy->related_cpus, policy->cur,
 				    policy->cpuinfo.max_freq);
@@ -2459,22 +2467,36 @@ EXPORT_SYMBOL(cpufreq_update_policy);
 static int cpufreq_boost_set_sw(int state)
 {
 	struct cpufreq_policy *policy;
+	struct cpufreq_policy new_policy;
 	int ret = -EINVAL;
 
 	for_each_active_policy(policy) {
-		if (!policy->freq_table)
+		down_write(&policy->rwsem);
+		if (!policy->freq_table) {
+			up_write(&policy->rwsem);
 			continue;
+		}
 
-		ret = cpufreq_frequency_table_cpuinfo(policy,
+		memcpy(&new_policy, policy, sizeof(new_policy));
+		ret = cpufreq_frequency_table_cpuinfo(&new_policy,
 						      policy->freq_table);
 		if (ret) {
+			up_write(&policy->rwsem);
 			pr_err("%s: Policy frequency update failed\n",
 			       __func__);
 			break;
 		}
 
-		down_write(&policy->rwsem);
+		policy->cpuinfo = new_policy.cpuinfo;
+		policy->min = new_policy.min;
+		policy->max = new_policy.max;
 		policy->user_policy.max = policy->max;
+		policy->cached_target_freq = UINT_MAX;
+		fie_init_cpu_domain(policy->related_cpus,
+				    policy->cpuinfo.max_freq);
+		arch_set_max_freq_scale(policy->related_cpus, policy->max);
+		arch_set_min_freq_scale(policy->related_cpus, policy->min,
+					policy->cpuinfo.max_freq);
 		cpufreq_governor_limits(policy);
 		up_write(&policy->rwsem);
 	}
@@ -2487,8 +2509,17 @@ int cpufreq_boost_trigger_state(int state)
 	unsigned long flags;
 	int ret = 0;
 
+	/* Lifecycle operations may be draining this sysfs callback. */
+	if (!mutex_trylock(&cpufreq_boost_lock))
+		return -EBUSY;
+
+	if (!cpufreq_driver || !cpufreq_driver->set_boost) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
 	if (cpufreq_driver->boost_enabled == state)
-		return 0;
+		goto unlock;
 
 	write_lock_irqsave(&cpufreq_driver_lock, flags);
 	cpufreq_driver->boost_enabled = state;
@@ -2504,6 +2535,8 @@ int cpufreq_boost_trigger_state(int state)
 		       __func__, state ? "enable" : "disable");
 	}
 
+unlock:
+	mutex_unlock(&cpufreq_boost_lock);
 	return ret;
 }
 
@@ -2605,6 +2638,7 @@ int cpufreq_register_driver(struct cpufreq_driver *driver_data)
 
 	pr_debug("trying to register driver %s\n", driver_data->name);
 
+	mutex_lock(&cpufreq_boost_lock);
 	/* Protect against concurrent CPU online/offline. */
 	cpus_read_lock();
 
@@ -2669,6 +2703,7 @@ err_null_driver:
 	write_unlock_irqrestore(&cpufreq_driver_lock, flags);
 out:
 	cpus_read_unlock();
+	mutex_unlock(&cpufreq_boost_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(cpufreq_register_driver);
@@ -2684,9 +2719,13 @@ EXPORT_SYMBOL_GPL(cpufreq_register_driver);
 int cpufreq_unregister_driver(struct cpufreq_driver *driver)
 {
 	unsigned long flags;
+	int ret = 0;
 
-	if (!cpufreq_driver || (driver != cpufreq_driver))
-		return -EINVAL;
+	mutex_lock(&cpufreq_boost_lock);
+	if (!cpufreq_driver || driver != cpufreq_driver) {
+		ret = -EINVAL;
+		goto unlock;
+	}
 
 	pr_info("unregistering driver %s\n", driver->name);
 
@@ -2704,7 +2743,9 @@ int cpufreq_unregister_driver(struct cpufreq_driver *driver)
 	write_unlock_irqrestore(&cpufreq_driver_lock, flags);
 	cpus_read_unlock();
 
-	return 0;
+unlock:
+	mutex_unlock(&cpufreq_boost_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(cpufreq_unregister_driver);
 
