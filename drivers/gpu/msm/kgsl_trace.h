@@ -14,6 +14,8 @@
 #define trace_kgsl_buslevel(...) ((void)0)
 #define trace_kgsl_gmu_dcvs(...) ((void)0)
 #define trace_kgsl_pwr_set_state(...) ((void)0)
+#define trace_kgsl_pool_alloc(...) ((void)0)
+#define trace_kgsl_pool_reclaim(...) ((void)0)
 #endif
 
 #define trace_gpu_frequency(...) ((void)0)

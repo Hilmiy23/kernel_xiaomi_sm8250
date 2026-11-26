@@ -157,6 +157,52 @@ TRACE_EVENT(kgsl_pwrlevel,
 		  __entry->prev_pwrlevel, __entry->prev_freq)
 );
 
+TRACE_EVENT(kgsl_pool_alloc,
+
+	TP_PROTO(unsigned int order, unsigned int next_order, bool pooled,
+		 int status),
+
+	TP_ARGS(order, next_order, pooled, status),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, order)
+		__field(unsigned int, next_order)
+		__field(bool, pooled)
+		__field(int, status)
+	),
+
+	TP_fast_assign(
+		__entry->order = order;
+		__entry->next_order = next_order;
+		__entry->pooled = pooled;
+		__entry->status = status;
+	),
+
+	TP_printk("order=%u next_order=%u pooled=%u status=%d",
+		  __entry->order, __entry->next_order, __entry->pooled,
+		  __entry->status)
+);
+
+TRACE_EVENT(kgsl_pool_reclaim,
+
+	TP_PROTO(unsigned long requested_pages, unsigned long freed_pages),
+
+	TP_ARGS(requested_pages, freed_pages),
+
+	TP_STRUCT__entry(
+		__field(unsigned long, requested_pages)
+		__field(unsigned long, freed_pages)
+	),
+
+	TP_fast_assign(
+		__entry->requested_pages = requested_pages;
+		__entry->freed_pages = freed_pages;
+	),
+
+	TP_printk("requested_pages=%lu freed_pages=%lu",
+		  __entry->requested_pages, __entry->freed_pages)
+);
+
 TRACE_EVENT(adreno_cmdbatch_queued,
 
 	TP_PROTO(struct kgsl_drawobj *drawobj, unsigned int queued),

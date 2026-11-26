@@ -13,6 +13,7 @@
 #include "kgsl_device.h"
 #include "kgsl_pool.h"
 #include "kgsl_sharedmem.h"
+#include "kgsl_trace.h"
 
 #define KGSL_MAX_POOLS 4
 #define KGSL_MAX_POOL_ORDER 8
@@ -260,22 +261,27 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	unsigned int retry_order = order ? order - 1 : 0;
 	bool allocate = true;
 	unsigned int i, count = *page_size >> PAGE_SHIFT;
-	struct page *page;
+	struct page *page, *pooled_page;
 
 	if (!pages || pages_len < count)
 		return -EINVAL;
 
-	page = kgsl_pool_take_page(order, &retry_order, &allocate);
+	pooled_page = kgsl_pool_take_page(order, &retry_order, &allocate);
+	page = pooled_page;
 	if (!page && allocate)
 		page = _kgsl_alloc_pages(order);
 
 	if (!page) {
-		if (!order)
+		if (!order) {
+			trace_kgsl_pool_alloc(order, order, false, -ENOMEM);
 			return -ENOMEM;
+		}
 
 		*page_size = kgsl_get_page_size(PAGE_SIZE << retry_order,
 					       PAGE_SHIFT + retry_order);
 		*align = ilog2(*page_size);
+		trace_kgsl_pool_alloc(order, get_order(*page_size), false,
+				      -EAGAIN);
 		return -EAGAIN;
 	}
 
@@ -285,6 +291,7 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 
 	mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
 			    1L << order);
+	trace_kgsl_pool_alloc(order, order, !!pooled_page, 0);
 	return count;
 }
 
@@ -360,6 +367,7 @@ kgsl_pool_shrink_scan_objects(struct shrinker *shrinker,
 	unsigned long freed = kgsl_pool_reduce(sc->nr_to_scan, false);
 
 	sc->nr_scanned = min(freed, sc->nr_to_scan);
+	trace_kgsl_pool_reclaim(sc->nr_to_scan, freed);
 	return freed ? freed : SHRINK_STOP;
 }
 
