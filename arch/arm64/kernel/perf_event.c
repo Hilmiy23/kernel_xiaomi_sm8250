@@ -544,12 +544,18 @@ static inline u32 armv8pmu_read_evcntr(int idx)
 static inline u64 armv8pmu_read_hw_counter(struct perf_event *event)
 {
 	int idx = event->hw.idx;
-	u64 val = 0;
+	u32 high, low;
 
-	val = armv8pmu_read_evcntr(idx);
-	if (armv8pmu_event_is_chained(event))
-		val = (val << 32) | armv8pmu_read_evcntr(idx - 1);
-	return val;
+	if (!armv8pmu_event_is_chained(event))
+		return armv8pmu_read_evcntr(idx);
+
+	/* The lower counter may overflow while the pair is being read. */
+	do {
+		high = armv8pmu_read_evcntr(idx);
+		low = armv8pmu_read_evcntr(idx - 1);
+	} while (high != armv8pmu_read_evcntr(idx));
+
+	return ((u64)high << 32) | low;
 }
 
 static inline u64 armv8pmu_read_counter(struct perf_event *event)
