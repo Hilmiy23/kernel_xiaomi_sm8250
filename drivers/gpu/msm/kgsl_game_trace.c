@@ -12,4 +12,5 @@ EXPORT_TRACEPOINT_SYMBOL(kgsl_mem_sync_cache);
 EXPORT_TRACEPOINT_SYMBOL(kgsl_gpubusy);
 EXPORT_TRACEPOINT_SYMBOL(kgsl_pwrlevel);
 EXPORT_TRACEPOINT_SYMBOL(adreno_cmdbatch_queued);
+EXPORT_TRACEPOINT_SYMBOL(adreno_cmdbatch_submitted);
 EXPORT_TRACEPOINT_SYMBOL(kgsl_drawobj_retired);

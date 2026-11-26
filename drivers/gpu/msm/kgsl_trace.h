@@ -11,12 +11,14 @@
 #define trace_kgsl_mem_sync_cache(...) ((void)0)
 #define trace_kgsl_mmu_pagefault(...) ((void)0)
 #define trace_kgsl_pwrlevel(...) ((void)0)
+#define trace_kgsl_buslevel(...) ((void)0)
+#define trace_kgsl_gmu_dcvs(...) ((void)0)
+#define trace_kgsl_pwr_set_state(...) ((void)0)
 #endif
 
 #define trace_gpu_frequency(...) ((void)0)
 #define trace_kgsl_active_count(...) ((void)0)
 #define trace_kgsl_aux_command(...) ((void)0)
-#define trace_kgsl_buslevel(...) ((void)0)
 #define trace_kgsl_bus(...) ((void)0)
 #define trace_kgsl_clk(...) ((void)0)
 #define trace_kgsl_clock_throttling(...) ((void)0)
@@ -52,7 +54,6 @@
 #define trace_kgsl_popp_nap(...) ((void)0)
 #define trace_kgsl_pwrstats(...) ((void)0)
 #define trace_kgsl_pwr_request_state(...) ((void)0)
-#define trace_kgsl_pwr_set_state(...) ((void)0)
 #define trace_kgsl_rail(...) ((void)0)
 #define trace_kgsl_readtimestamp(...) ((void)0)
 #define trace_kgsl_register_event(...) ((void)0)

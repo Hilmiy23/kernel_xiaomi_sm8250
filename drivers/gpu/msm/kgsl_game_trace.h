@@ -217,6 +217,102 @@ TRACE_EVENT(kgsl_drawobj_retired,
 		  __entry->flags, __entry->tgid)
 );
 
+TRACE_EVENT(adreno_cmdbatch_submitted,
+
+	TP_PROTO(struct kgsl_drawobj *drawobj, unsigned int ring_id),
+
+	TP_ARGS(drawobj, ring_id),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, context_id)
+		__field(unsigned int, timestamp)
+		__field(unsigned int, ring_id)
+	),
+
+	TP_fast_assign(
+		__entry->context_id = drawobj->context->id;
+		__entry->timestamp = drawobj->timestamp;
+		__entry->ring_id = ring_id;
+	),
+
+	TP_printk("ctx=%u ts=%u ring=%u", __entry->context_id,
+		  __entry->timestamp, __entry->ring_id)
+);
+
+TRACE_EVENT(kgsl_buslevel,
+
+	TP_PROTO(struct kgsl_device *device, unsigned int buslevel,
+		 unsigned long ab_mbytes),
+
+	TP_ARGS(device, buslevel, ab_mbytes),
+
+	TP_STRUCT__entry(
+		__string(device_name, device->name)
+		__field(unsigned int, buslevel)
+		__field(unsigned long, ab_mbytes)
+		__field(unsigned int, pwrlevel)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name, device->name);
+		__entry->buslevel = buslevel;
+		__entry->ab_mbytes = ab_mbytes;
+		__entry->pwrlevel = device->pwrctrl.active_pwrlevel;
+	),
+
+	TP_printk("d_name=%s pwrlevel=%u ib_level=%u ab_mib=%lu",
+		  __get_str(device_name), __entry->pwrlevel, __entry->buslevel,
+		  __entry->ab_mbytes)
+);
+
+TRACE_EVENT(kgsl_gmu_dcvs,
+
+	TP_PROTO(struct kgsl_device *device, unsigned int freq_index,
+		 unsigned int bw_index, int result),
+
+	TP_ARGS(device, freq_index, bw_index, result),
+
+	TP_STRUCT__entry(
+		__string(device_name, device->name)
+		__field(unsigned int, freq_index)
+		__field(unsigned int, bw_index)
+		__field(int, result)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name, device->name);
+		__entry->freq_index = freq_index;
+		__entry->bw_index = bw_index;
+		__entry->result = result;
+	),
+
+	TP_printk("d_name=%s freq_index=%u bw_index=%u ret=%d",
+		  __get_str(device_name), __entry->freq_index,
+		  __entry->bw_index, __entry->result)
+);
+
+TRACE_EVENT(kgsl_pwr_set_state,
+
+	TP_PROTO(struct kgsl_device *device, unsigned int state),
+
+	TP_ARGS(device, state),
+
+	TP_STRUCT__entry(
+		__string(device_name, device->name)
+		__field(unsigned int, old_state)
+		__field(unsigned int, state)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name, device->name);
+		__entry->old_state = device->state;
+		__entry->state = state;
+	),
+
+	TP_printk("d_name=%s old_state=%#x state=%#x", __get_str(device_name),
+		  __entry->old_state, __entry->state)
+);
+
 #endif /* _KGSL_GAME_TRACE_H */
 
 #undef TRACE_INCLUDE_PATH

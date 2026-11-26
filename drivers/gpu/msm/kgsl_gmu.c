@@ -18,6 +18,7 @@
 #include "adreno.h"
 #include "kgsl_device.h"
 #include "kgsl_gmu.h"
+#include "kgsl_trace.h"
 
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX "kgsl."
@@ -539,8 +540,10 @@ static int gmu_dcvs_set(struct kgsl_device *device,
 	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_HFI_USE_REG))
 		ret = gmu_dev_ops->rpmh_gpu_pwrctrl(device,
 			GMU_DCVS_NOHFI, req.freq, req.bw);
-	else if (test_bit(GMU_HFI_ON, &device->gmu_core.flags))
+	else
 		ret = hfi_send_req(gmu, H2F_MSG_GX_BW_PERF_VOTE, &req);
+
+	trace_kgsl_gmu_dcvs(device, req.freq, req.bw, ret);
 
 	if (ret) {
 		dev_err_ratelimited(&gmu->pdev->dev,

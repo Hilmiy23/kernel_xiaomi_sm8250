@@ -1204,6 +1204,7 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 	if (!ret) {
 		set_bit(KGSL_CONTEXT_PRIV_SUBMITTED, &context->priv);
 		cmdobj->global_ts = drawctxt->internal_timestamp;
+		trace_adreno_cmdbatch_submitted(drawobj, rb->id);
 	}
 
 done:
