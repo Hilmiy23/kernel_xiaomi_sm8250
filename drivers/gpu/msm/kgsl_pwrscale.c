@@ -954,7 +954,8 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	gpu_profile = &pwrscale->gpu_profile;
 	profile = &pwrscale->gpu_profile.profile;
 
-	pwrscale->devfreq_wq = create_freezable_workqueue("kgsl_devfreq_wq");
+	pwrscale->devfreq_wq = alloc_ordered_workqueue("kgsl_devfreq_wq",
+						WQ_FREEZABLE | WQ_MEM_RECLAIM);
 	if (!pwrscale->devfreq_wq)
 		return -ENOMEM;
 

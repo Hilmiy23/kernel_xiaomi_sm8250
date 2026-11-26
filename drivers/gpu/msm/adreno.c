@@ -1638,23 +1638,20 @@ static int adreno_remove(struct platform_device *pdev)
 	device = KGSL_DEVICE(adreno_dev);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
+	adreno_sysfs_close(adreno_dev);
+	kgsl_pwrscale_close(device);
+	adreno_dispatcher_close(adreno_dev);
+
 	if (gpudev->remove != NULL)
 		gpudev->remove(adreno_dev);
 
-	/* The memory is fading */
 	_adreno_free_memories(adreno_dev);
-
-	adreno_sysfs_close(adreno_dev);
-
 	adreno_profile_close(adreno_dev);
 
 	/* Release the system cache slice descriptor */
 	adreno_llc_putd(adreno_dev->gpu_llc_slice);
 	adreno_llc_putd(adreno_dev->gpuhtw_llc_slice);
 
-	kgsl_pwrscale_close(device);
-
-	adreno_dispatcher_close(adreno_dev);
 	adreno_ringbuffer_close(adreno_dev);
 
 	adreno_fault_detect_stop(adreno_dev);
