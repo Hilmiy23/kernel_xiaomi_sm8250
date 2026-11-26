@@ -27,8 +27,6 @@
 /* Number of jiffies for a full thermal cycle */
 #define TH_HZ			(HZ/5)
 
-#define KGSL_MAX_BUSLEVELS	20
-
 #define DEFAULT_BUS_P 25
 
 /* Order deeply matters here because reasons. New entries go on the end */
@@ -136,10 +134,10 @@ static void kgsl_get_bw(unsigned long *ib, unsigned long *ab, void *data)
  * @pwr: Pointer to the kgsl_pwrctrl struct
  * @ab: Pointer to be updated with the calculated AB vote
  */
-static void _ab_buslevel_update(struct kgsl_pwrctrl *pwr,
+static void _ab_buslevel_update(struct kgsl_pwrctrl *pwr, unsigned int buslevel,
 				unsigned long *ab)
 {
-	unsigned long ib = ib_votes[last_vote_buslevel];
+	unsigned long ib = ib_votes[buslevel];
 	unsigned long max_bw = ib_votes[max_vote_buslevel];
 
 	if (!ab)
@@ -262,47 +260,74 @@ int kgsl_clk_set_rate(struct kgsl_device *device,
 	return ret;
 }
 
+unsigned int kgsl_pwrctrl_clamp_buslevel(const struct kgsl_pwrlevel *level,
+				      int vote)
+{
+	return clamp_t(int, vote, max(1U, level->bus_min),
+				      max(1U, level->bus_max));
+}
+
 /**
  * kgsl_pwrctrl_buslevel_update() - Recalculate the bus vote and send it
  * @device: Pointer to the kgsl_device struct
  * @on: true for setting and active bus vote, false to turn off the vote
  */
-void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
+int kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 			bool on)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int cur = pwr->pwrlevels[pwr->active_pwrlevel].bus_freq;
-	int buslevel = 0;
+	struct kgsl_pwrlevel *level = &pwr->pwrlevels[pwr->active_pwrlevel];
+	unsigned int buslevel = 0;
+	int ret;
 	unsigned long ab;
 
 	/* the bus should be ON to update the active frequency */
 	if (on && !(test_bit(KGSL_PWRFLAGS_AXI_ON, &pwr->power_flags)))
-		return;
+		return 0;
 	/*
 	 * If the bus should remain on calculate our request and submit it,
 	 * otherwise request bus level 0, off.
 	 */
 	if (on) {
-		buslevel = min_t(int, pwr->pwrlevels[0].bus_max,
-				cur + pwr->bus_mod);
-		buslevel = max_t(int, buslevel, 1);
+		buslevel = kgsl_pwrctrl_clamp_buslevel(level,
+				(int)level->bus_freq + pwr->bus_mod);
 	} else {
 		/* If the bus is being turned off, reset to default level */
 		pwr->bus_mod = 0;
 		pwr->bus_percent_ab = 0;
 		pwr->bus_ab_mbytes = 0;
 	}
+	_ab_buslevel_update(pwr, buslevel, &ab);
 	trace_kgsl_buslevel(device, pwr->active_pwrlevel, buslevel);
+
+	ret = kgsl_bus_scale_request(device, buslevel);
+	if (on && ret) {
+		/*
+		 * Keep the previous vote on a failed request. Retry the new
+		 * range when there is no prior vote or it is outside it.
+		 */
+		pwr->bus_vote_valid = pwr->bus_vote_valid &&
+			pwr->bus_vote ==
+			kgsl_pwrctrl_clamp_buslevel(level, pwr->bus_vote);
+		return ret;
+	}
+
 	last_vote_buslevel = buslevel;
-
-	/* buslevel is the IB vote, update the AB */
-	_ab_buslevel_update(pwr, &ab);
-
 	last_ab = ab;
-
-	kgsl_bus_scale_request(device, buslevel);
+	pwr->bus_vote_valid = on && !ret &&
+		(!gmu_core_scales_bandwidth(device) ||
+		 !test_bit(GMU_DCVS_REPLAY, &device->gmu_core.flags));
+	if (!on)
+		pwr->bus_vote = 0;
+	else {
+		pwr->bus_mod = (int)buslevel - (int)level->bus_freq;
+		if (pwr->bus_vote_valid)
+			pwr->bus_vote = buslevel;
+	}
 
 	kgsl_pwrctrl_vbif_update();
+
+	return ret;
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_buslevel_update);
 
@@ -611,6 +636,10 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct kgsl_pwrlevel *pwrlevel;
 	unsigned int old_level = pwr->active_pwrlevel;
+	unsigned int prev_level = pwr->previous_pwrlevel;
+	unsigned int old_percent_ab = pwr->bus_percent_ab;
+	int old_bus_mod = pwr->bus_mod;
+	int ret;
 
 	new_level = kgsl_pwrctrl_adjust_pwrlevel(device, new_level);
 
@@ -621,8 +650,12 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	kgsl_pwrctrl_set_thermal_cycle(device, new_level);
 
 	if (new_level == old_level &&
-		!test_bit(GMU_DCVS_REPLAY, &device->gmu_core.flags))
+	    !test_bit(GMU_DCVS_REPLAY, &device->gmu_core.flags)) {
+		if (!pwr->bus_vote_valid &&
+		    !test_bit(GMU_FAULT, &device->gmu_core.flags))
+			kgsl_pwrctrl_buslevel_update(device, true);
 		return;
+	}
 
 	/*
 	 * If new freq is equal or above CX Ipeak threshold set the vote
@@ -657,12 +690,27 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	 * Update the bus before the GPU clock to prevent underrun during
 	 * frequency increases.
 	 */
-	kgsl_pwrctrl_buslevel_update(device, true);
+	if (new_level <= old_level &&
+	    kgsl_pwrctrl_buslevel_update(device, true)) {
+		kgsl_pwrctrl_cx_ipeak_unvote(device,
+				pwr->pwrlevels[new_level].gpu_freq,
+				pwr->pwrlevels[old_level].gpu_freq);
+		goto restore_level;
+	}
 
 	pwrlevel = &pwr->pwrlevels[pwr->active_pwrlevel];
 	/* Change register settings if any  BEFORE pwrlevel change*/
 	kgsl_pwrctrl_pwrlevel_change_settings(device, 0);
-	kgsl_clk_set_rate(device, pwr->active_pwrlevel);
+	ret = kgsl_clk_set_rate(device, pwr->active_pwrlevel);
+	if (ret) {
+		/* Keep the pre-raise vote until recovery resolves the clock. */
+		pwr->bus_vote_valid = false;
+		goto restore_level;
+	}
+
+	/* Keep the current bandwidth until the lower clock takes effect. */
+	if (new_level > old_level)
+		kgsl_pwrctrl_buslevel_update(device, true);
 	_isense_clk_set_rate(pwr, pwr->active_pwrlevel);
 
 	trace_kgsl_pwrlevel(device,
@@ -709,6 +757,13 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	kgsl_pwrctrl_cx_ipeak_unvote(device,
 			pwr->pwrlevels[old_level].gpu_freq,
 			pwr->pwrlevels[new_level].gpu_freq);
+	return;
+
+restore_level:
+	pwr->active_pwrlevel = old_level;
+	pwr->previous_pwrlevel = prev_level;
+	pwr->bus_mod = old_bus_mod;
+	pwr->bus_percent_ab = old_percent_ab;
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_pwrlevel_change);
 
@@ -1310,6 +1365,8 @@ static ssize_t bus_split_store(struct device *dev,
 
 	mutex_lock(&device->mutex);
 	device->pwrctrl.bus_control = val ? true : false;
+	device->pwrscale.bus_status.total_time = 0;
+	device->pwrscale.bus_sample.epoch++;
 	mutex_unlock(&device->mutex);
 
 	return count;
@@ -2238,20 +2295,9 @@ void kgsl_pwrctrl_disable_unused_opp(struct kgsl_device *device,
 	}
 }
 
-static bool pwrlevel_uses_ib(struct msm_bus_scale_pdata *bus_scale_table,
-				struct msm_bus_vectors *vector,
-				struct kgsl_pwrctrl *pwr, int m)
-{
-	if (bus_scale_table->usecase[pwr->pwrlevels[m].bus_freq].vectors[0].ib
-		 == vector->ib)
-		return true;
-	else
-		return false;
-}
-
 int kgsl_pwrctrl_init(struct kgsl_device *device)
 {
-	int i, k, m, n = 0, result, freq;
+	int i, k, n = 0, result, freq;
 	struct platform_device *pdev = device->pdev;
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct device_node *gpu_cfg_node;
@@ -2261,8 +2307,23 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	struct platform_device *p2dev;
 
 	bus_scale_table = kgsl_get_bus_scale_table(device);
-	if (bus_scale_table == NULL)
+	if (!bus_scale_table || bus_scale_table->num_usecases < 2 ||
+	    bus_scale_table->num_usecases > KGSL_MAX_BUSLEVELS) {
+		dev_err(&pdev->dev, "Invalid GPU bandwidth table\n");
 		return -EINVAL;
+	}
+
+	for (i = 0; i + 1 < pwr->num_pwrlevels; i++) {
+		struct kgsl_pwrlevel *level = &pwr->pwrlevels[i];
+
+		if (level->bus_min > level->bus_freq ||
+		    level->bus_freq > level->bus_max ||
+		    level->bus_max >= bus_scale_table->num_usecases) {
+			dev_err(&pdev->dev, "Invalid bus range for GPU level %d\n",
+				i);
+			return -EINVAL;
+		}
+	}
 
 	result = _get_clocks(device);
 	if (result)
@@ -2321,6 +2382,8 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		goto error_cleanup_regulators;
 
 	pwr->power_flags = 0;
+	pwr->bus_vote = 0;
+	pwr->bus_vote_valid = false;
 
 	pm_runtime_enable(&pdev->dev);
 
@@ -2380,6 +2443,9 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	 * Pull the BW vote out of the bus table.  They will be used to
 	 * calculate the ratio between the votes.
 	 */
+	memset(ib_votes, 0, sizeof(ib_votes));
+	memset(pwr->bus_index, 0xff, sizeof(pwr->bus_index));
+	max_vote_buslevel = 0;
 	for (i = 0; i < bus_scale_table->num_usecases; i++) {
 		struct msm_bus_paths *usecase =
 				&bus_scale_table->usecase[i];
@@ -2388,14 +2454,10 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		if (vector->dst == MSM_BUS_SLAVE_EBI_CH0 &&
 				vector->ib != 0) {
 
-			if (i < KGSL_MAX_BUSLEVELS) {
-				/* Convert bytes to Mbytes. */
-				ib_votes[i] =
-					DIV_ROUND_UP_ULL(vector->ib, 1048576)
-					- 1;
-				if (ib_votes[i] > ib_votes[max_vote_buslevel])
-					max_vote_buslevel = i;
-			}
+			/* Convert bytes to Mbytes. */
+			ib_votes[i] = DIV_ROUND_UP_ULL(vector->ib, 1048576) - 1;
+			if (ib_votes[i] > ib_votes[max_vote_buslevel])
+				max_vote_buslevel = i;
 
 			/* check for duplicate values */
 			for (k = 0; k < n; k++)
@@ -2406,15 +2468,11 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 			if (k == n) {
 				pwr->bus_ib[k] = vector->ib;
 				n++;
-				/* find which pwrlevels use this ib */
-				for (m = 0; m < pwr->num_pwrlevels - 1; m++) {
-					if (pwrlevel_uses_ib(bus_scale_table,
-						vector, pwr, m))
-						pwr->bus_index[m] = k;
-				}
 			}
+			pwr->bus_index[i] = k;
 		}
 	}
+	pwr->num_bus_ib = n;
 
 	INIT_LIST_HEAD(&pwr->limits);
 

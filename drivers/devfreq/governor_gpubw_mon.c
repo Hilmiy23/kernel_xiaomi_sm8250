@@ -4,6 +4,7 @@
  */
 
 #include <linux/devfreq.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/msm_adreno_devfreq.h>
 #include <linux/slab.h>
@@ -11,7 +12,6 @@
 #include "devfreq_trace.h"
 #include "governor.h"
 
-#define MIN_BUSY                1000
 #define LONG_FLOOR              50000
 #define HIST                    5
 #define TARGET                  80
@@ -27,8 +27,10 @@ static void _update_cutoff(struct devfreq_msm_adreno_tz_data *priv,
 
 	priv->bus.max = norm_max;
 	for (i = 0; i < priv->bus.num; i++) {
-		priv->bus.up[i] = priv->bus.p_up[i] * norm_max / 100;
-		priv->bus.down[i] = priv->bus.p_down[i] * norm_max / 100;
+		priv->bus.up[i] = div_u64((u64)priv->bus.p_up[i] * norm_max,
+					 100);
+		priv->bus.down[i] = div_u64((u64)priv->bus.p_down[i] * norm_max,
+					   100);
 	}
 }
 
@@ -54,7 +56,8 @@ static ssize_t cur_ab_show(struct device *dev,
 					struct msm_busmon_extended_profile,
 					profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%lu\n", bus_profile->ab_mbytes);
+	return scnprintf(buf, PAGE_SIZE, "%lu\n",
+			 READ_ONCE(bus_profile->ab_mbytes));
 }
 
 static ssize_t sampling_interval_show(struct device *dev,
@@ -66,7 +69,8 @@ static ssize_t sampling_interval_show(struct device *dev,
 					struct msm_busmon_extended_profile,
 					profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", bus_profile->sampling_ms);
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(bus_profile->sampling_ms));
 }
 
 static ssize_t sampling_interval_store(struct device *dev,
@@ -85,7 +89,7 @@ static ssize_t sampling_interval_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	bus_profile->sampling_ms = value;
+	WRITE_ONCE(bus_profile->sampling_ms, value);
 
 	return count;
 }
@@ -99,25 +103,29 @@ static const struct device_attribute *gpubw_attr_list[] = {
 	NULL
 };
 
-static u32 generate_hint(struct devfreq_msm_adreno_tz_data *priv, int level,
-		unsigned long freq, unsigned long minfreq)
+static void reset_sample(struct devfreq_msm_adreno_tz_data *priv)
 {
-	int act_level;
-	int norm_max_cycles;
-	int norm_cycles;
-	int wait_active_percent;
-	int gpu_percent;
+	priv->bus.total_time = 0;
+	priv->bus.gpu_time = 0;
+	priv->bus.ram_time = 0;
+	priv->bus.ram_wait = 0;
+}
 
-	level = 0;
+static u32 generate_hint(struct devfreq_msm_adreno_tz_data *priv, int gpu_level,
+			 unsigned int bus_level, bool at_min_freq,
+			 u32 norm_ab)
+{
+	u64 norm_cycles, wait_active_percent, gpu_percent;
 
-	norm_max_cycles = (unsigned int)(priv->bus.ram_time) /
-			(unsigned int) priv->bus.total_time;
-	norm_cycles = (unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
-			(unsigned int) priv->bus.total_time;
-	wait_active_percent = (100 * (unsigned int)priv->bus.ram_wait) /
-			(unsigned int) priv->bus.ram_time;
-	gpu_percent = (100 * (unsigned int)priv->bus.gpu_time) /
-			(unsigned int) priv->bus.total_time;
+	norm_cycles = div64_u64(priv->bus.ram_time + priv->bus.ram_wait,
+			       priv->bus.total_time);
+	if (priv->bus.ram_time)
+		wait_active_percent = div64_u64(100 * priv->bus.ram_wait,
+						priv->bus.ram_time);
+	else
+		wait_active_percent = priv->bus.ram_wait ? 100 : 0;
+	gpu_percent = div64_u64(100 * priv->bus.gpu_time,
+				priv->bus.total_time);
 
 	/*
 	 * If there's a new high watermark, update the cutoffs and send the
@@ -125,142 +133,152 @@ static u32 generate_hint(struct devfreq_msm_adreno_tz_data *priv, int level,
 	 * Otherwise check the current value against the current
 	 * cutoffs.
 	 */
-	if (norm_max_cycles > priv->bus.max && priv->bus.floating) {
-		_update_cutoff(priv, norm_max_cycles);
+	if (norm_ab > priv->bus.max && priv->bus.floating) {
+		_update_cutoff(priv, norm_ab);
 		return BUSMON_FLAG_FAST_HINT;
 	}
 
-	if (minfreq == freq && wait_active_percent > 40)
+	if (at_min_freq && wait_active_percent > 40)
 		return BUSMON_FLAG_SUPER_FAST_HINT;
 
-	if (minfreq == freq && wait_active_percent > 20)
+	if (at_min_freq && wait_active_percent > 20)
 		return BUSMON_FLAG_FAST_HINT;
 
 	/* GPU votes for IB not AB so don't under vote the system */
-	norm_cycles = (100 * norm_cycles) / TARGET;
-	act_level = max_t(int, priv->bus.index[level], 0);
-	act_level = min_t(int, act_level, priv->bus.num - 1);
+	norm_cycles = div_u64(100 * norm_cycles, TARGET);
 
-	if ((norm_cycles > priv->bus.up[act_level] ||
+	if ((norm_cycles > priv->bus.up[bus_level] ||
 			wait_active_percent > WAIT_THRESHOLD) &&
 			gpu_percent > CAP)
 		return BUSMON_FLAG_FAST_HINT;
 
-	if (norm_cycles < priv->bus.down[act_level] && level)
+	if (norm_cycles < priv->bus.down[bus_level] && gpu_level)
 		return BUSMON_FLAG_SLOW_HINT;
 
 	return 0;
 }
 
-static int devfreq_gpubw_get_target(struct devfreq *df,
-		unsigned long *freq)
+static int devfreq_gpubw_get_target(struct devfreq *df, unsigned long *freq)
 {
-
 	struct devfreq_msm_adreno_tz_data *priv = df->data;
 	struct msm_busmon_extended_profile *bus_profile = container_of(
 			(df->profile),
 			struct msm_busmon_extended_profile,
 			profile);
 	struct devfreq_dev_status *stats = &df->last_status;
-	struct xstats b;
+	struct xstats b = { 0 };
 	int result;
-	int level = 0;
-	int norm_ab;
+	int level;
+	u64 norm_ab;
 	unsigned long ab_mbytes = 0;
 
 	/*
 	 * Normalized AB should at max usage be the gpu_bimc frequency in MHz.
 	 * Start with a reasonable value and let the system push it up to max.
 	 */
-	static int norm_ab_max = 300;
+	static u32 norm_ab_max = 300;
 
-	if (priv == NULL)
-		return 0;
+	bus_profile->vote_pending = false;
+	if (!priv)
+		return -ENODEV;
 
 	stats->private_data = &b;
-
 	result = devfreq_update_stats(df);
+	stats->private_data = NULL;
+	if (result)
+		return result;
 
 	*freq = stats->current_frequency;
+
+	level = devfreq_get_freq_level(df, *freq);
+	if (!stats->total_time || level < 0 || b.bus_level >= priv->bus.num)
+		return 0;
+
+	if (b.epoch != priv->bus.epoch) {
+		reset_sample(priv);
+		priv->bus.epoch = b.epoch;
+	}
 
 	priv->bus.total_time += stats->total_time;
 	priv->bus.gpu_time += stats->busy_time;
 	priv->bus.ram_time += b.ram_time;
 	priv->bus.ram_wait += b.ram_wait;
 
-	level = devfreq_get_freq_level(df, stats->current_frequency);
+	if (priv->bus.total_time < READ_ONCE(bus_profile->sampling_ms))
+		return 0;
 
-	if (priv->bus.total_time < bus_profile->sampling_ms)
-		return result;
-
-	bus_profile->flag = generate_hint(priv, priv->bus.index[level], *freq,
-			b.gpu_minfreq);
+	norm_ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
+	norm_ab = min_t(u64, norm_ab, U32_MAX);
+	bus_profile->flag = generate_hint(priv, level, b.bus_level,
+					  *freq == b.gpu_minfreq, norm_ab);
 
 	/* Calculate the AB vote based on bus width if defined */
 	if (priv->bus.width) {
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
 		/* Calculate AB in Mega Bytes and roundup in BW_STEP */
-		ab_mbytes = (norm_ab * priv->bus.width * 1000000ULL) >> 20;
-		bus_profile->ab_mbytes = roundup(ab_mbytes, BW_STEP);
+		ab_mbytes = ((u64)norm_ab * priv->bus.width * 1000000) >> 20;
+		WRITE_ONCE(bus_profile->ab_mbytes, roundup(ab_mbytes, BW_STEP));
 	} else if (bus_profile->flag) {
 		/* Re-calculate the AB percentage for a new IB vote */
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
 		if (norm_ab > norm_ab_max)
 			norm_ab_max = norm_ab;
-		bus_profile->percent_ab = (100 * norm_ab) / norm_ab_max;
+		bus_profile->percent_ab = div_u64(100 * norm_ab, norm_ab_max);
 	}
 
-	priv->bus.total_time = 0;
-	priv->bus.gpu_time = 0;
-	priv->bus.ram_time = 0;
-	priv->bus.ram_wait = 0;
+	bus_profile->bus_vote = b.bus_vote;
+	bus_profile->epoch = b.epoch;
+	bus_profile->vote_pending = true;
 
-	return result;
+	reset_sample(priv);
+	return 0;
 }
 
 static int gpubw_start(struct devfreq *devfreq)
 {
-	struct devfreq_msm_adreno_tz_data *priv;
-
 	struct msm_busmon_extended_profile *bus_profile = container_of(
 					(devfreq->profile),
 					struct msm_busmon_extended_profile,
 					profile);
+	struct devfreq_msm_adreno_tz_data *priv = bus_profile->private_data;
 	unsigned int t1, t2 = 2 * HIST;
-	int i, bus_size;
+	u64 max_ib;
+	u32 *cutoffs;
+	int i;
 
+	if (devfreq->data)
+		return 0;
+	if (!priv || !priv->bus.num || !priv->bus.ib[priv->bus.num - 1])
+		return -EINVAL;
 
-	devfreq->data = bus_profile->private_data;
-	priv = devfreq->data;
-
-	bus_size = sizeof(u32) * priv->bus.num;
-	priv->bus.up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.down = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_down = kzalloc(bus_size, GFP_KERNEL);
-	if (priv->bus.up == NULL || priv->bus.down == NULL ||
-		priv->bus.p_up == NULL || priv->bus.p_down == NULL)
+	cutoffs = kcalloc(priv->bus.num, 4 * sizeof(*cutoffs), GFP_KERNEL);
+	if (!cutoffs)
 		return -ENOMEM;
 
+	priv->bus.up = cutoffs;
+	priv->bus.down = priv->bus.up + priv->bus.num;
+	priv->bus.p_up = priv->bus.down + priv->bus.num;
+	priv->bus.p_down = priv->bus.p_up + priv->bus.num;
+
 	/* Set up the cut-over percentages for the bus calculation. */
+	max_ib = priv->bus.ib[priv->bus.num - 1];
 	for (i = 0; i < priv->bus.num; i++) {
-		t1 = (u32)(100 * priv->bus.ib[i]) /
-				(u32)priv->bus.ib[priv->bus.num - 1];
-		priv->bus.p_up[i] = t1 - HIST;
-		priv->bus.p_down[i] = t2 - 2 * HIST;
+		t1 = div64_u64(100 * min(priv->bus.ib[i], max_ib), max_ib);
+		priv->bus.p_up[i] = max_t(int, (int)t1 - HIST, 0);
+		priv->bus.p_down[i] = max_t(int, (int)t2 - 2 * HIST, 0);
 		t2 = t1;
 	}
 	/* Set the upper-most and lower-most bounds correctly. */
 	priv->bus.p_down[0] = 0;
-	priv->bus.p_down[1] = (priv->bus.p_down[1] > (2 * HIST)) ?
-				priv->bus.p_down[1] : (2 * HIST);
-	if (priv->bus.num >= 1)
-		priv->bus.p_up[priv->bus.num - 1] = 100;
+	if (priv->bus.num > 1)
+		priv->bus.p_down[1] = max(priv->bus.p_down[1], 2U * HIST);
+	priv->bus.p_up[priv->bus.num - 1] = 100;
 	_update_cutoff(priv, priv->bus.max);
 
+	reset_sample(priv);
+	bus_profile->vote_pending = false;
+	bus_profile->percent_ab = 0;
+	bus_profile->ab_mbytes = 0;
 	bus_profile->sampling_ms = LONG_FLOOR;
+	devfreq->data = priv;
 
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
 		device_create_file(&devfreq->dev, gpubw_attr_list[i]);
@@ -273,15 +291,13 @@ static int gpubw_stop(struct devfreq *devfreq)
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	int i;
 
+	if (!priv)
+		return 0;
+
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
 
-	if (priv) {
-		kfree(priv->bus.up);
-		kfree(priv->bus.down);
-		kfree(priv->bus.p_up);
-		kfree(priv->bus.p_down);
-	}
+	kfree(priv->bus.up);
 	devfreq->data = NULL;
 	return 0;
 }
@@ -289,11 +305,11 @@ static int gpubw_stop(struct devfreq *devfreq)
 static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 				unsigned int event, void *data)
 {
+	struct devfreq_msm_adreno_tz_data *priv;
 	int result = 0;
-	unsigned long freq;
 
 	mutex_lock(&devfreq->lock);
-	freq = devfreq->previous_freq;
+	priv = devfreq->data;
 	switch (event) {
 	case DEVFREQ_GOV_START:
 		result = gpubw_start(devfreq);
@@ -301,19 +317,9 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 	case DEVFREQ_GOV_STOP:
 		result = gpubw_stop(devfreq);
 		break;
-	case DEVFREQ_GOV_RESUME:
-		/* TODO ..... */
-		/* ret = update_devfreq(devfreq); */
-		break;
 	case DEVFREQ_GOV_SUSPEND:
-		{
-			struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-			if (priv) {
-				priv->bus.total_time = 0;
-				priv->bus.gpu_time = 0;
-				priv->bus.ram_time = 0;
-			}
-		}
+		if (priv)
+			reset_sample(priv);
 		break;
 	default:
 		result = 0;

@@ -67,6 +67,8 @@ struct kgsl_pwr_history {
  * @freq_table - GPU frequencies for the DCVS algorithm
  * @last_governor - Prior devfreq governor
  * @accum_stats - Accumulated statistics for various frequency calculations
+ * @bus_status - Last GPU sample available to the bandwidth governor
+ * @bus_sample - Bandwidth data for that sample
  * @enabled - Whether or not power scaling is enabled
  * @time - Last submitted sample timestamp
  * @on_time - Timestamp when gpu busy begins
@@ -95,6 +97,8 @@ struct kgsl_pwrscale {
 	unsigned long freq_table[KGSL_MAX_PWRLEVELS];
 	char last_governor[DEVFREQ_NAME_LEN];
 	struct kgsl_power_stats accum_stats;
+	struct devfreq_dev_status bus_status;
+	struct xstats bus_sample;
 	bool enabled;
 	ktime_t time;
 	s64 on_time;

@@ -45,13 +45,6 @@ static void do_devfreq_resume(struct work_struct *work);
 static void do_devfreq_notify(struct work_struct *work);
 
 /*
- * These variables are used to keep the latest data
- * returned by kgsl_devfreq_get_dev_status
- */
-static struct xstats last_xstats;
-static struct devfreq_dev_status last_status = { .private_data = &last_xstats };
-
-/*
  * kgsl_pwrscale_sleep - notify governor that device is going off
  * @device: The device
  *
@@ -60,6 +53,9 @@ static struct devfreq_dev_status last_status = { .private_data = &last_xstats };
 void kgsl_pwrscale_sleep(struct kgsl_device *device)
 {
 	struct kgsl_pwrscale *psc = &device->pwrscale;
+
+	psc->bus_status.total_time = 0;
+	psc->bus_sample.epoch++;
 
 	if (!device->pwrscale.enabled)
 		return;
@@ -89,7 +85,7 @@ void kgsl_pwrscale_wake(struct kgsl_device *device)
 		return;
 	/* clear old stats before waking */
 	memset(&psc->accum_stats, 0, sizeof(psc->accum_stats));
-	memset(&last_xstats, 0, sizeof(last_xstats));
+	psc->bus_status.total_time = 0;
 
 	/* and any hw activity from waking up*/
 	device->ftbl->power_stats(device, &stats);
@@ -255,6 +251,8 @@ static enum hrtimer_restart kgsl_pwrscale_midframe_timer(struct hrtimer *timer)
  */
 void kgsl_pwrscale_disable(struct kgsl_device *device, bool turbo)
 {
+	struct kgsl_pwrscale *psc = &device->pwrscale;
+
 	if (WARN_ON(!mutex_is_locked(&device->mutex)))
 		return;
 
@@ -262,6 +260,8 @@ void kgsl_pwrscale_disable(struct kgsl_device *device, bool turbo)
 		queue_work(device->pwrscale.devfreq_wq,
 			&device->pwrscale.devfreq_suspend_ws);
 	device->pwrscale.enabled = false;
+	psc->bus_status.total_time = 0;
+	psc->bus_sample.epoch++;
 	if (turbo)
 		kgsl_pwrctrl_pwrlevel_change(device, KGSL_PWRLEVEL_TURBO);
 }
@@ -617,6 +617,7 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 	struct kgsl_device *device = dev_get_drvdata(dev);
 	struct kgsl_pwrctrl *pwrctrl;
 	struct kgsl_pwrscale *pwrscale;
+	struct devfreq_dev_status *bus_status;
 	ktime_t tmp1, tmp2;
 
 	if (device == NULL)
@@ -626,6 +627,7 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 
 	pwrscale = &device->pwrscale;
 	pwrctrl = &device->pwrctrl;
+	bus_status = &pwrscale->bus_status;
 
 	mutex_lock(&device->mutex);
 
@@ -647,22 +649,22 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 
 	stat->private_data = &device->active_context_count;
 
-	/*
-	 * keep the latest devfreq_dev_status values
-	 * and vbif counters data
-	 * to be (re)used by kgsl_busmon_get_dev_status()
-	 */
-	if (pwrctrl->bus_control) {
-		struct xstats *last_b =
-			(struct xstats *)last_status.private_data;
+	bus_status->total_time = 0;
+	if (pwrctrl->bus_control && pwrscale->enabled &&
+	    pwrctrl->bus_vote_valid &&
+	    device->state == KGSL_STATE_ACTIVE) {
+		struct xstats *sample = &pwrscale->bus_sample;
+		unsigned int min_level = kgsl_pwrctrl_adjust_pwrlevel(device,
+						pwrctrl->num_pwrlevels - 2);
 
-		last_status.total_time = stat->total_time;
-		last_status.busy_time = stat->busy_time;
-		last_status.current_frequency = stat->current_frequency;
-
-		last_b->ram_time = device->pwrscale.accum_stats.ram_time;
-		last_b->ram_wait = device->pwrscale.accum_stats.ram_wait;
-		last_b->mod = device->pwrctrl.bus_mod;
+		bus_status->total_time = stat->total_time;
+		bus_status->busy_time = stat->busy_time;
+		bus_status->current_frequency = stat->current_frequency;
+		sample->ram_time = pwrscale->accum_stats.ram_time;
+		sample->ram_wait = pwrscale->accum_stats.ram_wait;
+		sample->bus_vote = pwrctrl->bus_vote;
+		sample->bus_level = pwrctrl->bus_index[sample->bus_vote];
+		sample->gpu_minfreq = pwrctrl->pwrlevels[min_level].gpu_freq;
 	}
 
 	kgsl_pwrctrl_busy_time(device, stat->total_time, stat->busy_time);
@@ -757,19 +759,31 @@ EXPORT_SYMBOL(kgsl_devfreq_del_notifier);
 int kgsl_busmon_get_dev_status(struct device *dev,
 			struct devfreq_dev_status *stat)
 {
-	struct xstats *b;
+	struct kgsl_device *device = dev_get_drvdata(dev);
+	struct kgsl_pwrscale *psc;
+	struct kgsl_pwrctrl *pwr;
 
-	stat->total_time = last_status.total_time;
-	stat->busy_time = last_status.busy_time;
-	stat->current_frequency = last_status.current_frequency;
-	if (stat->private_data) {
-		struct xstats *last_b =
-			(struct xstats *)last_status.private_data;
-		b = (struct xstats *)stat->private_data;
-		b->ram_time = last_b->ram_time;
-		b->ram_wait = last_b->ram_wait;
-		b->mod = last_b->mod;
+	if (!device)
+		return -ENODEV;
+
+	psc = &device->pwrscale;
+	pwr = &device->pwrctrl;
+	mutex_lock(&device->mutex);
+	stat->total_time = 0;
+	stat->busy_time = 0;
+	stat->current_frequency = kgsl_pwrctrl_active_freq(pwr);
+	if (psc->enabled && pwr->bus_control && pwr->bus_vote_valid &&
+	    device->state == KGSL_STATE_ACTIVE &&
+	    stat->current_frequency == psc->bus_status.current_frequency &&
+	    pwr->bus_vote == psc->bus_sample.bus_vote) {
+		stat->total_time = psc->bus_status.total_time;
+		stat->busy_time = psc->bus_status.busy_time;
+		if (stat->private_data)
+			*(struct xstats *)stat->private_data = psc->bus_sample;
 	}
+	psc->bus_status.total_time = 0;
+	mutex_unlock(&device->mutex);
+
 	return 0;
 }
 
@@ -798,65 +812,65 @@ static int _read_hint(u32 flags)
 int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
+	struct msm_busmon_extended_profile *profile;
 	struct kgsl_pwrctrl *pwr;
-	struct kgsl_pwrlevel *pwr_level;
-	int  level, b;
-	u32 bus_flag;
-	unsigned long ab_mbytes;
+	struct kgsl_pwrlevel *level;
+	unsigned long ab_mbytes, old_ab;
+	unsigned int old_percent;
+	bool vote_pending;
+	unsigned int vote;
+	int old_mod;
 
 	if (device == NULL)
 		return -ENODEV;
 	if (freq == NULL)
 		return -EINVAL;
-	if (!device->pwrscale.enabled)
-		return 0;
 
 	pwr = &device->pwrctrl;
-
-	if (!pwr->bus_control)
-		return 0;
+	profile = &device->pwrscale.bus_profile;
 
 	mutex_lock(&device->mutex);
-	level = pwr->active_pwrlevel;
-	pwr_level = &pwr->pwrlevels[level];
-	bus_flag = device->pwrscale.bus_profile.flag;
-	device->pwrscale.bus_profile.flag = 0;
-	ab_mbytes = device->pwrscale.bus_profile.ab_mbytes;
+	level = &pwr->pwrlevels[pwr->active_pwrlevel];
+	vote_pending = profile->vote_pending;
+	profile->vote_pending = false;
 
-	/*
-	 * Bus devfreq governor has calculated its recomendations
-	 * when gpu was running with *freq frequency.
-	 * If the gpu frequency is different now it's better to
-	 * ignore the call
-	 */
-	if (pwr_level->gpu_freq != *freq) {
-		mutex_unlock(&device->mutex);
-		return 0;
-	}
+	/* Drop recommendations from a different power or bandwidth state. */
+	if (!vote_pending || !device->pwrscale.enabled || !pwr->bus_control ||
+	    !pwr->bus_vote_valid ||
+	    device->state != KGSL_STATE_ACTIVE || level->gpu_freq != *freq ||
+	    pwr->bus_vote != profile->bus_vote ||
+	    device->pwrscale.bus_sample.epoch != profile->epoch)
+		goto out;
 
-	b = pwr->bus_mod;
-	pwr->bus_mod += _read_hint(bus_flag);
-
-	/* trim calculated change to fit range */
-	if (pwr_level->bus_freq + pwr->bus_mod < pwr_level->bus_min)
-		pwr->bus_mod = -(pwr_level->bus_freq - pwr_level->bus_min);
-	else if (pwr_level->bus_freq + pwr->bus_mod > pwr_level->bus_max)
-		pwr->bus_mod = pwr_level->bus_max - pwr_level->bus_freq;
+	vote = kgsl_pwrctrl_clamp_buslevel(level,
+				(int)pwr->bus_vote + _read_hint(profile->flag));
+	old_mod = pwr->bus_mod;
+	old_ab = pwr->bus_ab_mbytes;
+	old_percent = pwr->bus_percent_ab;
+	ab_mbytes = profile->ab_mbytes;
 
 	/* Update bus vote if AB or IB is modified */
-	if ((pwr->bus_mod != b) || (pwr->bus_ab_mbytes != ab_mbytes)) {
-		pwr->bus_percent_ab = device->pwrscale.bus_profile.percent_ab;
+	if (vote != pwr->bus_vote || old_ab != ab_mbytes ||
+	    old_percent != profile->percent_ab) {
+		pwr->bus_mod = (int)vote - (int)level->bus_freq;
+		pwr->bus_percent_ab = profile->percent_ab;
 		pwr->bus_ab_mbytes = ab_mbytes;
-		kgsl_pwrctrl_buslevel_update(device, true);
+		if (kgsl_pwrctrl_buslevel_update(device, true)) {
+			pwr->bus_mod = old_mod;
+			pwr->bus_ab_mbytes = old_ab;
+			pwr->bus_percent_ab = old_percent;
+		}
 	}
 
+out:
+	*freq = level->gpu_freq;
 	mutex_unlock(&device->mutex);
 	return 0;
 }
 
 int kgsl_busmon_get_cur_freq(struct device *dev, unsigned long *freq)
 {
-	return 0;
+	return kgsl_devfreq_get_cur_freq(dev, freq);
 }
 
 /*
@@ -995,15 +1009,8 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	 * the bus bandwidth vote.
 	 */
 	if (pwr->bus_control) {
-		out = 0;
-		while (pwr->bus_ib[out] && out <= pwr->pwrlevels[0].bus_max) {
-			pwr->bus_ib[out] =
-				pwr->bus_ib[out] >> 20;
-			out++;
-		}
-		data->bus.num = out;
+		data->bus.num = pwr->num_bus_ib;
 		data->bus.ib = &pwr->bus_ib[0];
-		data->bus.index = &pwr->bus_index[0];
 		data->bus.width = pwr->bus_width;
 		if (!kgsl_of_property_read_ddrtype(device->pdev->dev.of_node,
 			"qcom,bus-accesses", &data->bus.max))

@@ -33,7 +33,9 @@ int kgsl_devfreq_del_notifier(struct device *device,
 struct xstats {
 	u64 ram_time;
 	u64 ram_wait;
-	int mod;
+	unsigned int bus_level;
+	unsigned int bus_vote;
+	unsigned int epoch;
 	unsigned long gpu_minfreq;
 };
 
@@ -50,14 +52,14 @@ struct devfreq_msm_adreno_tz_data {
 		u64 ram_time;
 		u64 ram_wait;
 		u64 gpu_time;
+		unsigned int epoch;
 		u32 num;
 		u32 max;
 		u32 width;
 		u32 *up;
 		u32 *down;
-		s32 *p_up;
-		s32 *p_down;
-		unsigned int *index;
+		u32 *p_up;
+		u32 *p_down;
 		uint64_t *ib;
 		bool floating;
 	} bus;
@@ -78,6 +80,9 @@ struct msm_busmon_extended_profile {
 	u32 sampling_ms;
 	unsigned long percent_ab;
 	unsigned long ab_mbytes;
+	unsigned int bus_vote;
+	unsigned int epoch;
+	bool vote_pending;
 	struct devfreq_msm_adreno_tz_data *private_data;
 	struct devfreq_dev_profile profile;
 };

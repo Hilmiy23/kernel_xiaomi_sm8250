@@ -25,6 +25,7 @@
 
 #define KGSL_MAX_CLKS 18
 #define KGSL_MAX_REGULATORS 2
+#define KGSL_MAX_BUSLEVELS 20
 
 #define KGSL_MAX_PWRLEVELS 10
 
@@ -153,8 +154,11 @@ struct gpu_cx_ipeak_client {
  * @bus_percent_ab - current percent of total possible bus usage
  * @bus_width - target specific bus width in number of bytes
  * @bus_ab_mbytes - AB vote in Mbytes for current bus usage
- * @bus_index - default bus index into the bus_ib table
+ * @bus_index - map from bus usecase to a governor cutoff
  * @bus_ib - the set of unique ib requests needed for the bus calculation
+ * @num_bus_ib - number of governor cutoffs
+ * @bus_vote - last bus usecase accepted by the vote path
+ * @bus_vote_valid - whether a bus usecase is active in this power cycle
  * @constraint - currently active power constraint
  * @superfast - Boolean flag to indicate that the GPU start should be run in the
  * higher priority thread
@@ -214,8 +218,11 @@ struct kgsl_pwrctrl {
 	unsigned int bus_width;
 	unsigned long bus_ab_mbytes;
 	struct device *devbw;
-	unsigned int bus_index[KGSL_MAX_PWRLEVELS];
+	unsigned int bus_index[KGSL_MAX_BUSLEVELS];
 	uint64_t *bus_ib;
+	unsigned int num_bus_ib;
+	unsigned int bus_vote;
+	bool bus_vote_valid;
 	struct kgsl_pwr_constraint constraint;
 	bool superfast;
 	struct work_struct thermal_cycle_ws;
@@ -238,8 +245,10 @@ void kgsl_idle_check(struct work_struct *work);
 void kgsl_pre_hwaccess(struct kgsl_device *device);
 void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 	unsigned int level);
-void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
+int kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 	bool on);
+unsigned int kgsl_pwrctrl_clamp_buslevel(const struct kgsl_pwrlevel *level,
+	int vote);
 int kgsl_pwrctrl_init_sysfs(struct kgsl_device *device);
 void kgsl_pwrctrl_uninit_sysfs(struct kgsl_device *device);
 int kgsl_pwrctrl_change_state(struct kgsl_device *device, int state);
