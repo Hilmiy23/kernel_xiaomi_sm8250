@@ -58,7 +58,13 @@ static const struct of_device_id dsi_display_dt_match[] = {
 
 struct dsi_display *primary_display;
 
-static unsigned int cur_refresh_rate = 60;
+static unsigned int primary_refresh_rate = 60;
+
+void dsi_display_publish_refresh_rate(struct dsi_display *display, u32 rate)
+{
+	if (rate && !strcmp(display->display_type, "primary"))
+		WRITE_ONCE(primary_refresh_rate, rate);
+}
 
 static void dsi_display_mask_ctrl_error_interrupts(struct dsi_display *display,
 			u32 mask, bool enable)
@@ -5954,6 +5960,7 @@ static void dsi_display_unbind(struct device *dev,
 	}
 
 	atomic_set(&display->clkrate_change_pending, 0);
+	dsi_display_publish_refresh_rate(display, 60);
 	(void)dsi_display_sysfs_deinit(display);
 	(void)dsi_display_debugfs_deinit(display);
 
@@ -7460,6 +7467,9 @@ int dsi_display_set_mode(struct dsi_display *display,
 	}
 
 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
+	if ((adj_mode.dsi_mode_flags & DSI_MODE_FLAG_DFPS) &&
+	    !(adj_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR))
+		dsi_display_publish_refresh_rate(display, timing.refresh_rate);
 error:
 	mutex_unlock(&display->display_lock);
 	return rc;
@@ -8245,7 +8255,7 @@ int dsi_display_pre_commit(void *display,
 
 unsigned int dsi_panel_get_refresh_rate(void)
 {
-	return READ_ONCE(cur_refresh_rate);
+	return READ_ONCE(primary_refresh_rate);
 }
 
 int dsi_display_enable(struct dsi_display *display)
@@ -8342,14 +8352,17 @@ int dsi_display_enable(struct dsi_display *display)
 					display->name, rc);
 		}
 
+		mutex_lock(&display->display_lock);
+		mode = display->panel->cur_mode;
+		dsi_display_publish_refresh_rate(display,
+						 mode->timing.refresh_rate);
+		mutex_unlock(&display->display_lock);
 		return 0;
 	}
 
 	mutex_lock(&display->display_lock);
 
 	mode = display->panel->cur_mode;
-	WRITE_ONCE(cur_refresh_rate, mode->timing.refresh_rate);
-
 	if (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) {
 		rc = dsi_panel_switch(display->panel);
 		if (rc) {
@@ -8433,6 +8446,9 @@ int dsi_display_enable(struct dsi_display *display)
 error_disable_panel:
 	(void)dsi_panel_disable(display->panel);
 error:
+	if (!rc)
+		dsi_display_publish_refresh_rate(display,
+						 mode->timing.refresh_rate);
 	mutex_unlock(&display->display_lock);
 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
 	return rc;

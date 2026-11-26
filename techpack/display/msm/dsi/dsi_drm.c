@@ -186,6 +186,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
 	mi_cfg = &c_bridge->display->panel->mi_cfg;
 
+	c_bridge->pending_vrr_refresh_rate = 0;
 	/* By this point mode should have been validated through mode_fixup */
 	rc = dsi_display_set_mode(c_bridge->display,
 			&(c_bridge->dsi_mode), 0x0);
@@ -209,6 +210,9 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	if (c_bridge->dsi_mode.dsi_mode_flags &
 		(DSI_MODE_FLAG_SEAMLESS | DSI_MODE_FLAG_VRR |
 		 DSI_MODE_FLAG_DYN_CLK)) {
+		if (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR)
+			c_bridge->pending_vrr_refresh_rate =
+				c_bridge->dsi_mode.timing.refresh_rate;
 		DSI_DEBUG("[%d] seamless pre-enable\n", c_bridge->id);
 		return;
 	}
@@ -1052,6 +1056,9 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 	dyn_clk_caps = &(display->panel->dyn_clk_caps);
 
 	if (adj_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR) {
+		u32 rate = c_bridge->pending_vrr_refresh_rate;
+
+		c_bridge->pending_vrr_refresh_rate = 0;
 		m_ctrl = &display->ctrl[display->clk_master_idx];
 		ctrl_version = m_ctrl->ctrl->version;
 		rc = dsi_ctrl_timing_db_update(m_ctrl->ctrl, false);
@@ -1067,8 +1074,10 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 				ctrl = &display->ctrl[i];
 				rc = dsi_ctrl_wait4dynamic_refresh_done(
 						ctrl->ctrl);
-				if (rc)
+				if (rc) {
 					DSI_ERR("wait4dfps refresh failed\n");
+					rate = 0;
+				}
 			}
 		}
 
@@ -1086,6 +1095,7 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 			}
 		}
 
+		dsi_display_publish_refresh_rate(display, rate);
 		c_bridge->dsi_mode.dsi_mode_flags &= ~DSI_MODE_FLAG_VRR;
 	}
 

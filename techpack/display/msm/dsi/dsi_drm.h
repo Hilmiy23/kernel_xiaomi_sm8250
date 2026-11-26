@@ -23,6 +23,7 @@ struct dsi_bridge {
 
 	struct dsi_display *display;
 	struct dsi_display_mode dsi_mode;
+	u32 pending_vrr_refresh_rate;
 };
 
 /**

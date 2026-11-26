@@ -500,6 +500,8 @@ int dsi_display_config_ctrl_for_cont_splash(struct dsi_display *display);
  */
 int dsi_display_enable(struct dsi_display *display);
 
+void dsi_display_publish_refresh_rate(struct dsi_display *display, u32 rate);
+
 /**
  * dsi_display_post_enable() - perform post enable operations.
  * @display:         Handle to display.
