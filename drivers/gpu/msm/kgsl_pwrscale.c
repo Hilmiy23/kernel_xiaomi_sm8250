@@ -553,7 +553,8 @@ int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 		unsigned int max_level, min_level;
 
 		max_level = kgsl_freq_to_pwrlevel(pwr, devfreq->max_freq, true);
-		min_level = kgsl_freq_to_pwrlevel(pwr, devfreq->min_freq, false);
+		min_level = kgsl_freq_to_pwrlevel(pwr, devfreq->min_freq,
+						false);
 		limits_changed = max_level != pwr->devfreq_max_pwrlevel ||
 				 min_level != pwr->devfreq_min_pwrlevel;
 		pwr->devfreq_max_pwrlevel = max_level;
@@ -562,7 +563,8 @@ int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 
 	if (!device->pwrscale.enabled) {
 		if (limits_changed)
-			kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+			kgsl_pwrctrl_pwrlevel_change(device,
+						    pwr->active_pwrlevel);
 		goto out;
 	}
 
@@ -914,7 +916,8 @@ static int opp_notify(struct notifier_block *nb,
 
 	trace_kgsl_opp_notify(min_freq, max_freq);
 	pwr->thermal_opp_pwrlevel = kgsl_freq_to_pwrlevel(pwr, max_freq, true);
-	pwr->thermal_pwrlevel_floor = kgsl_freq_to_pwrlevel(pwr, min_freq, false);
+	pwr->thermal_pwrlevel_floor =
+		kgsl_freq_to_pwrlevel(pwr, min_freq, false);
 
 	kgsl_pwrctrl_apply_thermal_limits(device);
 
@@ -941,6 +944,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	struct kgsl_midframe_info *midframe = NULL;
 	struct msm_adreno_extended_profile *gpu_profile;
 	struct devfreq_dev_profile *profile;
+	struct devfreq_dev_profile *bus_profile;
 	struct devfreq_msm_adreno_tz_data *data;
 	int i, out = 0;
 	int ret;
@@ -1046,11 +1050,10 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	}
 
 	if (data->bus.num && device->busmondev) {
-		struct devfreq_dev_profile *bus = &pwrscale->bus_profile.profile;
-
-		bus->max_state = profile->max_state;
-		bus->freq_table = profile->freq_table;
-		bus->initial_freq = profile->initial_freq;
+		bus_profile = &pwrscale->bus_profile.profile;
+		bus_profile->max_state = profile->max_state;
+		bus_profile->freq_table = profile->freq_table;
+		bus_profile->initial_freq = profile->initial_freq;
 
 		/*
 		 * Restrict the companion profile to the same speed bin as the
@@ -1058,8 +1061,10 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 		 */
 		ret = dev_pm_opp_of_add_table(device->busmondev);
 		if (!ret) {
-			kgsl_pwrctrl_disable_unused_opp(device, device->busmondev);
-			bus_devfreq = devfreq_add_device(device->busmondev, bus,
+			kgsl_pwrctrl_disable_unused_opp(device,
+						       device->busmondev);
+			bus_devfreq = devfreq_add_device(device->busmondev,
+							bus_profile,
 							"gpubw_mon", NULL);
 			if (IS_ERR(bus_devfreq)) {
 				ret = PTR_ERR(bus_devfreq);
@@ -1068,7 +1073,8 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 			}
 		}
 		if (ret)
-			dev_warn(dev, "GPU bandwidth monitor unavailable (%d)\n", ret);
+			dev_warn(dev, "GPU bandwidth monitor unavailable (%d)\n",
+				 ret);
 	} else if (data->bus.num) {
 		dev_warn(dev, "GPU bandwidth monitor device missing\n");
 	}
@@ -1080,8 +1086,8 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 
 	if (IS_ENABLED(CONFIG_DEVFREQ_THERMAL) &&
 	    of_property_read_bool(dev->of_node, "#cooling-cells")) {
-		pwrscale->cooling_dev = of_devfreq_cooling_register(dev->of_node,
-								 devfreq);
+		pwrscale->cooling_dev =
+			of_devfreq_cooling_register(dev->of_node, devfreq);
 		if (IS_ERR(pwrscale->cooling_dev)) {
 			dev_warn(dev, "Failed to register GPU cooling device (%ld)\n",
 				 PTR_ERR(pwrscale->cooling_dev));
@@ -1161,7 +1167,8 @@ void kgsl_pwrscale_close(struct kgsl_device *device)
 	sysfs_remove_link(&device->dev->kobj, "devfreq");
 	if (device->gpu_sysfs_kobj) {
 		sysfs_remove_link(device->gpu_sysfs_kobj, "gpu_governor");
-		sysfs_remove_link(device->gpu_sysfs_kobj, "gpu_available_governor");
+		sysfs_remove_link(device->gpu_sysfs_kobj,
+				  "gpu_available_governor");
 	}
 
 	if (pwrscale->cooling_dev)

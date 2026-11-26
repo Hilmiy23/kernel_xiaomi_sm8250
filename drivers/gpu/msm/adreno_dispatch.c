@@ -67,7 +67,8 @@ static inline bool drawqueue_is_current(
 	return READ_ONCE(adreno_dev->cur_rb) == rb;
 }
 
-static void reset_drawqueue_timeout(struct adreno_dispatcher_drawqueue *drawqueue)
+static void
+reset_drawqueue_timeout(struct adreno_dispatcher_drawqueue *drawqueue)
 {
 	struct adreno_ringbuffer *rb = DRAWQUEUE_RB(drawqueue);
 	unsigned long flags;
@@ -643,7 +644,8 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	 */
 	if (adreno_in_preempt_state(adreno_dev, ADRENO_PREEMPT_NONE)) {
 		if (drawqueue_is_current(dispatch_q))
-			mod_timer(&dispatcher->timer, READ_ONCE(dispatch_q->expires));
+			mod_timer(&dispatcher->timer,
+				  READ_ONCE(dispatch_q->expires));
 	}
 
 
@@ -2374,7 +2376,8 @@ static void _adreno_dispatch_check_timeout(struct adreno_device *adreno_dev,
 
 	spin_lock_irqsave(&rb->preempt_lock, flags);
 	/* Preemption publishes the new ring before it sets the new deadline. */
-	if (atomic_read_acquire(&adreno_dev->preempt.state) != ADRENO_PREEMPT_NONE ||
+	if (atomic_read_acquire(&adreno_dev->preempt.state) !=
+	    ADRENO_PREEMPT_NONE ||
 	    !drawqueue_is_current(drawqueue) ||
 	    time_is_after_jiffies(READ_ONCE(drawqueue->expires))) {
 		spin_unlock_irqrestore(&rb->preempt_lock, flags);
@@ -2443,7 +2446,8 @@ static void _dispatcher_update_timers(struct adreno_device *adreno_dev)
 			DRAWQUEUE(adreno_dev->cur_rb);
 
 		if (!adreno_drawqueue_is_empty(drawqueue))
-			mod_timer(&dispatcher->timer, READ_ONCE(drawqueue->expires));
+			mod_timer(&dispatcher->timer,
+				  READ_ONCE(drawqueue->expires));
 	}
 }
 

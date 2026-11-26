@@ -286,7 +286,7 @@ void a6xx_preemption_trigger(struct adreno_device *adreno_dev)
 			_update_wptr(adreno_dev, false);
 
 			mod_timer(&adreno_dev->dispatcher.timer,
-				READ_ONCE(adreno_dev->cur_rb->dispatch_q.expires));
+				  READ_ONCE(next->dispatch_q.expires));
 		}
 
 		adreno_set_preempt_state(adreno_dev, ADRENO_PREEMPT_NONE);
@@ -747,7 +747,8 @@ void a6xx_preemption_close(struct adreno_device *adreno_dev)
 	cancel_work_sync(&preempt->work);
 
 	for (i = adreno_dev->num_ringbuffers - 1; i >= 0; i--)
-		a6xx_preemption_ringbuffer_close(device, &adreno_dev->ringbuffers[i]);
+		a6xx_preemption_ringbuffer_close(device,
+						&adreno_dev->ringbuffers[i]);
 	a6xx_preemption_iommu_close(adreno_dev);
 	kgsl_free_global(device, &preempt->scratch);
 }
@@ -785,7 +786,8 @@ int a6xx_preemption_init(struct adreno_device *adreno_dev)
 
 free_ringbuffers:
 	while (i--)
-		a6xx_preemption_ringbuffer_close(device, &adreno_dev->ringbuffers[i]);
+		a6xx_preemption_ringbuffer_close(device,
+						&adreno_dev->ringbuffers[i]);
 	a6xx_preemption_iommu_close(adreno_dev);
 
 free_scratch:

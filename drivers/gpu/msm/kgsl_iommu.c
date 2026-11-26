@@ -157,12 +157,13 @@ void kgsl_iommu_unmap_global_secure_pt_entry(struct kgsl_device *device,
 
 	if (memdesc->pagetable &&
 	    memdesc->pagetable->name == KGSL_MMU_SECURE_PT) {
-		u64 offset = memdesc->gpuaddr - KGSL_IOMMU_SECURE_BASE(&device->mmu);
+		u64 base = KGSL_IOMMU_SECURE_BASE(&device->mmu);
+		u64 offset = memdesc->gpuaddr - base;
 
 		if (!kgsl_mmu_unmap(memdesc->pagetable, memdesc) &&
 		    offset + memdesc->size == secure_global_size)
 			secure_global_size -= memdesc->size;
-		/* Static secure mappings have no allocation in the address tree. */
+		/* Static secure mappings are outside the address tree. */
 		memdesc->gpuaddr = 0;
 		memdesc->pagetable = NULL;
 	}

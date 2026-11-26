@@ -378,7 +378,7 @@ int adreno_ringbuffer_probe(struct adreno_device *adreno_dev)
 			gpudev->num_prio_levels : 1;
 	for (i = 0; i < num_ringbuffers; i++) {
 		ret = _adreno_ringbuffer_probe(adreno_dev, i);
-		/* The ring's event group is linked even when allocation failed. */
+		/* Allocation failure still leaves a linked event group. */
 		adreno_dev->num_ringbuffers++;
 		if (ret)
 			return ret;

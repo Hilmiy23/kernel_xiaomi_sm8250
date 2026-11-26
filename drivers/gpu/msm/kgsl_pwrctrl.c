@@ -602,7 +602,8 @@ void kgsl_pwrctrl_apply_thermal_limits(struct kgsl_device *device)
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
 	pwr->thermal_pwrlevel = max3(pwr->thermal_opp_pwrlevel,
-			pwr->thermal_sysfs_pwrlevel, pwr->thermal_limits_pwrlevel);
+				     pwr->thermal_sysfs_pwrlevel,
+				     pwr->thermal_limits_pwrlevel);
 	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
 }
 
@@ -1029,6 +1030,7 @@ static unsigned int kgsl_pwrctrl_max_clock_get(struct kgsl_device *device)
 	if (device == NULL)
 		return 0;
 	pwr = &device->pwrctrl;
+	mutex_lock(&device->mutex);
 	freq = pwr->pwrlevels[pwr->thermal_pwrlevel].gpu_freq;
 	/* Calculate the effective frequency if we're cycling */
 	if (pwr->thermal_cycle && !IS_ERR_OR_NULL(pwr->sysfs_pwr_limit) &&
@@ -1042,6 +1044,7 @@ static unsigned int kgsl_pwrctrl_max_clock_get(struct kgsl_device *device)
 			(TH_HZ - pwr->thermal_timeout) * (hfreq / TH_HZ);
 	}
 
+	mutex_unlock(&device->mutex);
 	return freq;
 }
 
@@ -3106,7 +3109,7 @@ int kgsl_pwrctrl_change_state(struct kgsl_device *device, int state)
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_change_state);
 
-/* Caller holds device->mutex and returns the GPU to SLUMBER after the update. */
+/* Caller holds device->mutex and restores SLUMBER after the update. */
 int kgsl_pwrctrl_suspend_for_update(struct kgsl_device *device)
 {
 	lockdep_assert_held(&device->mutex);
