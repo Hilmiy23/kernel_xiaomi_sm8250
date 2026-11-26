@@ -2567,7 +2567,8 @@ void kgsl_idle_check(struct work_struct *work)
 
 	requested_state = device->requested_state;
 
-	if ((requested_state != KGSL_STATE_NONE) &&
+	if (requested_state != KGSL_STATE_NONE &&
+			requested_state != KGSL_STATE_SUSPEND &&
 		(device->state == KGSL_STATE_ACTIVE
 			|| device->state ==  KGSL_STATE_NAP)) {
 
@@ -3004,12 +3005,18 @@ static int _suspend(struct kgsl_device *device)
 	int ret = 0;
 
 	if ((device->state == KGSL_STATE_NONE) ||
-			(device->state == KGSL_STATE_INIT) ||
-			(device->state == KGSL_STATE_SUSPEND))
+			(device->state == KGSL_STATE_INIT)) {
+		kgsl_pwrctrl_request_state(device, KGSL_STATE_NONE);
+		return ret;
+	}
+
+	if (device->state == KGSL_STATE_SUSPEND)
 		return ret;
 
 	/* drain to prevent from more commands being submitted */
-	device->ftbl->drain(device);
+	ret = device->ftbl->drain(device);
+	if (ret)
+		goto err;
 	/* wait for active count so device can be put in slumber */
 	ret = kgsl_active_count_wait(device, 0);
 	if (ret)
@@ -3027,6 +3034,7 @@ static int _suspend(struct kgsl_device *device)
 	return ret;
 
 err:
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_NONE);
 	device->ftbl->resume(device);
 	dev_err(device->dev, "device failed to SUSPEND %d\n", ret);
 	return ret;
@@ -3051,6 +3059,11 @@ int kgsl_pwrctrl_change_state(struct kgsl_device *device, int state)
 
 	if (device->state == state)
 		return status;
+
+	if (state == KGSL_STATE_SUSPEND &&
+	    device->requested_state == KGSL_STATE_SUSPEND)
+		return -EBUSY;
+
 	kgsl_pwrctrl_request_state(device, state);
 
 	/* Work through the legal state transitions */
@@ -3092,6 +3105,19 @@ int kgsl_pwrctrl_change_state(struct kgsl_device *device, int state)
 	return status;
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_change_state);
+
+/* Caller holds device->mutex and returns the GPU to SLUMBER after the update. */
+int kgsl_pwrctrl_suspend_for_update(struct kgsl_device *device)
+{
+	lockdep_assert_held(&device->mutex);
+
+	if (device->state == KGSL_STATE_SUSPEND ||
+	    device->requested_state == KGSL_STATE_SUSPEND)
+		return -EBUSY;
+
+	return kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
+}
+EXPORT_SYMBOL(kgsl_pwrctrl_suspend_for_update);
 
 static void kgsl_pwrctrl_set_state(struct kgsl_device *device,
 				unsigned int state)

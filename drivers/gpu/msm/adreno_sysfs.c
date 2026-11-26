@@ -186,20 +186,23 @@ static int _pwrctrl_store(struct adreno_device *adreno_dev,
 		unsigned int val, unsigned int flag)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
-	if (val == test_bit(flag, &adreno_dev->pwrctrl_flag))
-		return 0;
+	int ret = 0;
 
 	mutex_lock(&device->mutex);
+	if (val == test_bit(flag, &adreno_dev->pwrctrl_flag))
+		goto out;
 
-	/* Power down the GPU before changing the state */
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
+	ret = kgsl_pwrctrl_suspend_for_update(device);
+	if (ret)
+		goto out;
+
 	change_bit(flag, &adreno_dev->pwrctrl_flag);
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+	if (device->state == KGSL_STATE_SUSPEND)
+		ret = kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
 
+out:
 	mutex_unlock(&device->mutex);
-
-	return 0;
+	return ret;
 }
 
 static int _preemption_store(struct adreno_device *adreno_dev,
@@ -208,18 +211,22 @@ static int _preemption_store(struct adreno_device *adreno_dev,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_context *context;
 	struct adreno_context *drawctxt;
-	int id;
+	int id, ret = 0;
 
 	mutex_lock(&device->mutex);
 
-	if (!(ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION)) ||
-		(test_bit(ADRENO_DEVICE_PREEMPTION,
-		&adreno_dev->priv) == val)) {
-		mutex_unlock(&device->mutex);
-		return 0;
+	if (adreno_is_preemption_enabled(adreno_dev) == val)
+		goto out;
+
+	if (!adreno_dev->preempt.initialized) {
+		ret = -EOPNOTSUPP;
+		goto out;
 	}
 
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
+	ret = kgsl_pwrctrl_suspend_for_update(device);
+	if (ret)
+		goto out;
+
 	change_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
 	adreno_dev->cur_rb = &(adreno_dev->ringbuffers[0]);
 
@@ -231,11 +238,12 @@ static int _preemption_store(struct adreno_device *adreno_dev,
 	}
 	write_unlock(&device->context_lock);
 
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+	if (device->state == KGSL_STATE_SUSPEND)
+		ret = kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
 
+out:
 	mutex_unlock(&device->mutex);
-
-	return 0;
+	return ret;
 }
 
 static unsigned int _preemption_show(struct adreno_device *adreno_dev)

@@ -252,6 +252,7 @@ unsigned int kgsl_pwrctrl_clamp_buslevel(const struct kgsl_pwrlevel *level,
 int kgsl_pwrctrl_init_sysfs(struct kgsl_device *device);
 void kgsl_pwrctrl_uninit_sysfs(struct kgsl_device *device);
 int kgsl_pwrctrl_change_state(struct kgsl_device *device, int state);
+int kgsl_pwrctrl_suspend_for_update(struct kgsl_device *device);
 int kgsl_clk_set_rate(struct kgsl_device *device,
 	unsigned int pwrlevel);
 unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
