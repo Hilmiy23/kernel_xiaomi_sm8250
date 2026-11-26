@@ -402,8 +402,6 @@ static void _adreno_ringbuffer_close(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
-	kgsl_cancel_events(device, &rb->events);
-	kgsl_del_event_group(&rb->events);
 	kgsl_free_global(device, &rb->pagetable_desc);
 	kgsl_free_global(device, &rb->profile_desc);
 	kgsl_free_global(device, &rb->buffer_desc);
@@ -421,6 +419,15 @@ void adreno_ringbuffer_close(struct adreno_device *adreno_dev)
 		gpudev->preemption_close(adreno_dev);
 	adreno_dev->preempt.initialized = false;
 	clear_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
+
+	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
+		kgsl_cancel_events(device, &rb->events);
+		kgsl_del_event_group(&rb->events);
+	}
+
+	/* Cancelled timestamp callbacks still use the ring's waitqueue. */
+	if (adreno_dev->num_ringbuffers)
+		kthread_flush_worker(device->events_worker);
 
 	FOR_EACH_RINGBUFFER(adreno_dev, rb, i)
 		_adreno_ringbuffer_close(adreno_dev, rb);
