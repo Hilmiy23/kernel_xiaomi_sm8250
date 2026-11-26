@@ -39,7 +39,6 @@ struct persistent_ram_buffer {
 
 #define PERSISTENT_RAM_SIG (0x43474244) /* DBGC */
 
-struct pmsg_start_t pmsg_start;
 static inline size_t buffer_size(struct persistent_ram_zone *prz)
 {
 	return atomic_read(&prz->buffer->size);
@@ -359,9 +358,6 @@ int notrace persistent_ram_write_user(struct persistent_ram_zone *prz,
 	buffer_size_add(prz, c);
 
 	start = buffer_start_add(prz, c);
-	spin_lock(&pmsg_start.lock);
-	pmsg_start.start = start;
-	spin_unlock(&pmsg_start.lock);
 	rem = prz->buffer_size - start;
 	if (unlikely(rem < c)) {
 		ret = persistent_ram_update_user(prz, s, start, rem);
@@ -375,6 +371,36 @@ int notrace persistent_ram_write_user(struct persistent_ram_zone *prz,
 	persistent_ram_update_header_ecc(prz);
 
 	return unlikely(ret) ? ret : count;
+}
+
+/*
+ * Copy the newest bytes without waiting for a writer that may have stopped
+ * during a crash. Concurrent writes can make the snapshot inconsistent, but
+ * validated offsets keep every read inside the mapped data area.
+ */
+size_t persistent_ram_copy(struct persistent_ram_zone *prz, void *buf,
+			   size_t len)
+{
+	size_t start, used, offset, first;
+
+	if (!prz || !prz->buffer_size || !len)
+		return 0;
+
+	start = buffer_start(prz);
+	used = buffer_size(prz);
+	if (start >= prz->buffer_size || used > prz->buffer_size)
+		return 0;
+
+	len = min(len, used);
+	if (start < len)
+		offset = prz->buffer_size - (len - start);
+	else
+		offset = start - len;
+	first = min(len, prz->buffer_size - offset);
+	memcpy_fromio(buf, prz->buffer->data + offset, first);
+	memcpy_fromio((char *)buf + first, prz->buffer->data, len - first);
+
+	return len;
 }
 
 size_t persistent_ram_old_size(struct persistent_ram_zone *prz)

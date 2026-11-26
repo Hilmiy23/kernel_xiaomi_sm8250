@@ -64,11 +64,6 @@ struct persistent_ram_zone {
 	size_t old_log_size;
 };
 
-struct pmsg_start_t {
-       size_t         start;
-       spinlock_t     lock;
-};
-
 struct persistent_ram_zone *persistent_ram_new(phys_addr_t start, size_t size,
 			u32 sig, struct persistent_ram_ecc_info *ecc_info,
 			unsigned int memtype, u32 flags);
@@ -79,6 +74,17 @@ int persistent_ram_write(struct persistent_ram_zone *prz, const void *s,
 			 unsigned int count);
 int persistent_ram_write_user(struct persistent_ram_zone *prz,
 			      const void __user *s, unsigned int count);
+size_t persistent_ram_copy(struct persistent_ram_zone *prz, void *buf,
+			   size_t len);
+
+#if IS_REACHABLE(CONFIG_PSTORE_RAM)
+size_t ramoops_copy_pmsg(void *buf, size_t len);
+#else
+static inline size_t ramoops_copy_pmsg(void *buf, size_t len)
+{
+	return 0;
+}
+#endif
 
 void persistent_ram_save_old(struct persistent_ram_zone *prz);
 size_t persistent_ram_old_size(struct persistent_ram_zone *prz);

@@ -109,6 +109,8 @@ static const char *get_reason_str(enum kmsg_dump_reason reason)
 	switch (reason) {
 	case KMSG_DUMP_PANIC:
 		return "Panic";
+	case KMSG_DUMP_LONG_PRESS:
+		return "Long Press";
 	case KMSG_DUMP_OOPS:
 		return "Oops";
 	case KMSG_DUMP_EMERG:
@@ -138,6 +140,8 @@ static bool pstore_cannot_wait(enum kmsg_dump_reason reason)
 	switch (reason) {
 	/* In panic case, other cpus are stopped by smp_send_stop(). */
 	case KMSG_DUMP_PANIC:
+	/* The vendor long-press path stops other CPUs too. */
+	case KMSG_DUMP_LONG_PRESS:
 	/* Emergency restart shouldn't be blocked. */
 	case KMSG_DUMP_EMERG:
 		return true;

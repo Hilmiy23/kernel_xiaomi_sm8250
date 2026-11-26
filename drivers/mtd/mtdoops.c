@@ -35,6 +35,7 @@
 #include <linux/mtd/mtd.h>
 #include <linux/kmsg_dump.h>
 #include <linux/pstore_ram.h>
+#include <linux/timekeeping.h>
 #include <generated/compile.h>
 #include <linux/version.h>
 
@@ -43,7 +44,7 @@
 
 #define MTDOOPS_KERNMSG_MAGIC 0x5d005d00
 #define MTDOOPS_HEADER_SIZE   8
-static char *kdump_reason[8] = {
+static const char * const kdump_reason[] = {
 	"Unknown",
 	"Kernel Panic",
 	"Long Press",
@@ -59,14 +60,13 @@ enum mtdoops_log_type {
 	MTDOOPS_TYPE_DMESG,
 	MTDOOPS_TYPE_PMSG,
 };
-static char *log_type[4] = {
+
+static const char * const log_type[] = {
 	"Unknown",
 	"Kmsg",
 	"Logcat"
 };
 
-extern struct ramoops_platform_data ramoops_data;
-extern struct pmsg_start_t pmsg_start;
 static unsigned long record_size = 4096;
 static unsigned long lkmsg_record_size = 512 * 1024;
 module_param(record_size, ulong, 0400);
@@ -83,8 +83,6 @@ module_param(dump_oops, int, 0600);
 MODULE_PARM_DESC(dump_oops,
 		"set to 1 to dump oopses, 0 to only dump panics (default 1)");
 
-static int work_done = 0;
-
 static struct mtdoops_context {
 	struct kmsg_dumper dump;
 
@@ -98,6 +96,7 @@ static struct mtdoops_context {
 	unsigned long *oops_page_used;
 
 	void *oops_buf;
+	atomic_t dump_busy;
 } oops_cxt;
 
 static void mark_page_used(struct mtdoops_context *cxt, int page)
@@ -226,7 +225,7 @@ badblock:
 static void mtdoops_write(struct mtdoops_context *cxt, int panic)
 {
 	struct mtd_info *mtd = cxt->mtd;
-	size_t retlen;
+	size_t retlen = 0;
 	u32 *hdr;
 	int ret;
 
@@ -261,7 +260,7 @@ static void mtdoops_workfunc_write(struct work_struct *work)
 			container_of(work, struct mtdoops_context, work_write);
 
 	mtdoops_write(cxt, 0);
-	work_done = 1;
+	atomic_set_release(&cxt->dump_busy, 0);
 }
 
 static void find_next_position(struct mtdoops_context *cxt)
@@ -317,37 +316,26 @@ static void find_next_position(struct mtdoops_context *cxt)
 	mtdoops_inc_counter(cxt);
 }
 
-static void mtdoops_add_reason(char *oops_buf, enum kmsg_dump_reason reason, enum mtdoops_log_type type, int index, int nextpage)
+static size_t mtdoops_add_reason(char *buf, size_t len,
+				 enum kmsg_dump_reason reason,
+				 enum mtdoops_log_type type,
+				 int index, int nextpage)
 {
-	char str_buf[200] = {0};
-	int ret_len = 0;
-	struct timespec now;
+	struct timespec64 now = ns_to_timespec64(ktime_get_real_fast_ns());
+	const char *why = "Unknown";
 	struct tm ts;
 
-	now = current_kernel_time();
-	time_to_tm(now.tv_sec, 0, &ts);
+	if ((unsigned int)reason < ARRAY_SIZE(kdump_reason))
+		why = kdump_reason[reason];
+	time64_to_tm(now.tv_sec, 0, &ts);
 
-	if (nextpage > 0)
-		ret_len =  snprintf(str_buf, 200,
-				"\n```\n# Index: %d\t\n## Build: %s\t\n## Reason: %s\n### %04ld-%02d-%02d %02d:%02d:%02d\n#### Log type: %s\t\n```\t\n",
-				index, UTS_VERSION, kdump_reason[reason], ts.tm_year+1900, ts.tm_mon+1, ts.tm_mday, ts.tm_hour+8, ts.tm_min, ts.tm_sec, log_type[type]);
-	else
-		ret_len =  snprintf(str_buf, 200,
-				"\n\n# Index: %d\t\n## Build: %s\t\n## Reason: %s\n### %04ld-%02d-%02d %02d:%02d:%02d\n#### Log type: %s\t\n```\t\n",
-				index, UTS_VERSION, kdump_reason[reason], ts.tm_year+1900, ts.tm_mon+1, ts.tm_mday, ts.tm_hour+8, ts.tm_min, ts.tm_sec, log_type[type]);
-
-	memcpy(oops_buf, str_buf, ret_len);
-}
-
-static void mtdoops_add_pmsg_head(char *oops_buf, enum mtdoops_log_type type)
-{
-	char str_buf[40] = {0};
-	int ret_len = 0;
-
-	ret_len =  snprintf(str_buf, 40,
-			"\n```\n#### Log type: %s\t\n```\t\n", log_type[type]);
-
-	memcpy(oops_buf, str_buf, ret_len);
+	return scnprintf(buf, len,
+		"%s# Index: %d\t\n## Build: %s\t\n## Reason: %s\n"
+		"### %04ld-%02d-%02d %02d:%02d:%02d UTC\n"
+		"#### Log type: %s\t\n```\t\n",
+		nextpage > 0 ? "\n```\n" : "\n\n", index, UTS_VERSION, why,
+		ts.tm_year + 1900, ts.tm_mon + 1, ts.tm_mday,
+		ts.tm_hour, ts.tm_min, ts.tm_sec, log_type[type]);
 }
 
 static void mtdoops_do_dump(struct kmsg_dumper *dumper,
@@ -355,44 +343,47 @@ static void mtdoops_do_dump(struct kmsg_dumper *dumper,
 {
 	struct mtdoops_context *cxt = container_of(dumper,
 			struct mtdoops_context, dump);
+	static const char pmsg_header[] =
+		"\n```\n#### Log type: Logcat\t\n```\t\n";
 	size_t ret_len = 0;
-	size_t pmsg_rem = 0;
-	size_t pmsg_cpy_size= 0;
-	void *pmsg_addr;
+	size_t offset, kmsg_size, pmsg_size;
 
 	/* Only dump oopses if dump_oops is set */
 	if (reason == KMSG_DUMP_OOPS && !dump_oops)
 		return;
+	if (!cxt->mtd || atomic_cmpxchg(&cxt->dump_busy, 0, 1))
+		return;
 
-	kmsg_dump_get_buffer(dumper, true, cxt->oops_buf + MTDOOPS_HEADER_SIZE,
-			     lkmsg_record_size - MTDOOPS_HEADER_SIZE, &ret_len);
-
-	mtdoops_add_reason(cxt->oops_buf+8, reason, MTDOOPS_TYPE_DMESG, cxt->nextcount, cxt->nextpage);
-
-	pmsg_addr = (void *)phys_to_virt((ramoops_data.mem_address + ramoops_data.mem_size) - ramoops_data.pmsg_size);
-	pmsg_cpy_size = record_size - (ret_len + MTDOOPS_HEADER_SIZE);
-
-	spin_lock(&pmsg_start.lock);
-	if(pmsg_start.start >= pmsg_cpy_size)
-		memcpy(cxt->oops_buf + (ret_len + MTDOOPS_HEADER_SIZE), pmsg_addr + (pmsg_start.start - pmsg_cpy_size), pmsg_cpy_size);
-	else {
-		pmsg_rem = pmsg_cpy_size - pmsg_start.start;
-		memcpy(cxt->oops_buf + (ret_len + MTDOOPS_HEADER_SIZE), pmsg_addr + (ramoops_data.pmsg_size - pmsg_rem), pmsg_rem);
-		memcpy(cxt->oops_buf + ((ret_len + MTDOOPS_HEADER_SIZE) + pmsg_rem), pmsg_addr, pmsg_start.start);
+	memset(cxt->oops_buf, 0xff, record_size);
+	offset = MTDOOPS_HEADER_SIZE;
+	offset += mtdoops_add_reason(cxt->oops_buf + offset,
+				     record_size - offset, reason,
+				     MTDOOPS_TYPE_DMESG, cxt->nextcount,
+				     cxt->nextpage);
+	kmsg_size = min(record_size, lkmsg_record_size);
+	if (offset < kmsg_size) {
+		kmsg_dump_get_buffer(dumper, true, cxt->oops_buf + offset,
+				     kmsg_size - offset, &ret_len);
+		offset += ret_len;
 	}
-	spin_unlock(&pmsg_start.lock);
 
-	mtdoops_add_pmsg_head(cxt->oops_buf + ret_len, MTDOOPS_TYPE_PMSG);
+	/* Snapshot the active mapped ring, excluding its header and ECC. */
+	if (record_size - offset > sizeof(pmsg_header) - 1) {
+		pmsg_size = ramoops_copy_pmsg(cxt->oops_buf + offset +
+					    sizeof(pmsg_header) - 1,
+				record_size - offset - sizeof(pmsg_header) + 1);
+		if (pmsg_size)
+			memcpy(cxt->oops_buf + offset, pmsg_header,
+			       sizeof(pmsg_header) - 1);
+	}
 
-	if (reason != KMSG_DUMP_OOPS || reason == KMSG_DUMP_PANIC || reason == KMSG_DUMP_LONG_PRESS) {
+	if (reason != KMSG_DUMP_OOPS) {
 		/* Panics must be written immediately */
 		mtdoops_write(cxt, 1);
+		atomic_set_release(&cxt->dump_busy, 0);
 	} else {
 		/* For other cases, schedule work to write it "nicely" */
 		schedule_work(&cxt->work_write);
-		while (work_done == 0)
-			mdelay(1);
-		work_done = 0;
 	}
 }
 
@@ -444,8 +435,8 @@ static void mtdoops_notify_add(struct mtd_info *mtd)
 		return;
 	}
 
-	cxt->mtd = mtd;
 	cxt->oops_pages = (int)mtd->size / record_size;
+	cxt->mtd = mtd;
 	find_next_position(cxt);
 	printk(KERN_INFO "mtdoops: Attached to MTD device %d\n", mtd->index);
 }
@@ -460,9 +451,9 @@ static void mtdoops_notify_remove(struct mtd_info *mtd)
 	if (kmsg_dump_unregister(&cxt->dump) < 0)
 		printk(KERN_WARNING "mtdoops: could not unregister kmsg_dumper\n");
 
-	cxt->mtd = NULL;
-	flush_work(&cxt->work_erase);
 	flush_work(&cxt->work_write);
+	flush_work(&cxt->work_erase);
+	cxt->mtd = NULL;
 }
 
 
@@ -505,7 +496,7 @@ static int __init mtdoops_init(void)
 
 	INIT_WORK(&cxt->work_erase, mtdoops_workfunc_erase);
 	INIT_WORK(&cxt->work_write, mtdoops_workfunc_write);
-	spin_lock_init(&pmsg_start.lock);
+	atomic_set(&cxt->dump_busy, 0);
 
 	register_mtd_user(&mtdoops_notifier);
 	return 0;
