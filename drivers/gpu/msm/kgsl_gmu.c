@@ -1099,7 +1099,7 @@ struct mbox_message {
 	void *msg;
 };
 
-static void gmu_aop_send_acd_state(struct kgsl_device *device, bool flag)
+static int gmu_aop_send_acd_state(struct kgsl_device *device, bool flag)
 {
 	struct gmu_device *gmu = KGSL_GMU_DEVICE(device);
 	struct mbox_message msg;
@@ -1107,16 +1107,20 @@ static void gmu_aop_send_acd_state(struct kgsl_device *device, bool flag)
 	int ret;
 
 	if (!gmu->mailbox.client)
-		return;
+		return -ENODEV;
 
 	msg.len = scnprintf(msg_buf, sizeof(msg_buf),
 			"{class: gpu, res: acd, value: %d}", flag);
 	msg.msg = msg_buf;
 
 	ret = mbox_send_message(gmu->mailbox.channel, &msg);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_err(&gmu->pdev->dev,
 				"AOP mbox send message failed: %d\n", ret);
+		return ret;
+	}
+
+	return 0;
 }
 
 static void gmu_aop_mailbox_destroy(struct kgsl_device *device)
@@ -1167,31 +1171,41 @@ static int gmu_acd_set(struct kgsl_device *device, unsigned int val)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct gmu_device *gmu = KGSL_GMU_DEVICE(device);
-
-	if (!gmu->mailbox.client)
-		return -EINVAL;
-
-	/* Don't do any unneeded work if ACD is already in the correct state */
-	if (val == test_bit(ADRENO_ACD_CTRL, &adreno_dev->pwrctrl_flag))
-		return 0;
+	int ret = 0;
 
 	mutex_lock(&device->mutex);
-
-	/* Power down the GPU before enabling or disabling ACD */
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
-
-	if (val) {
-		set_bit(ADRENO_ACD_CTRL, &adreno_dev->pwrctrl_flag);
-		gmu_aop_send_acd_state(device, true);
-	} else {
-		clear_bit(ADRENO_ACD_CTRL, &adreno_dev->pwrctrl_flag);
-		gmu_aop_send_acd_state(device, false);
+	if (!gmu->mailbox.client) {
+		ret = -EINVAL;
+		goto out;
 	}
 
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+	/* Don't do any unneeded work if ACD is already in the correct state */
+	if (!!val == test_bit(ADRENO_ACD_CTRL, &adreno_dev->pwrctrl_flag))
+		goto out;
 
+	ret = kgsl_pwrctrl_suspend_for_update(device);
+	if (ret)
+		goto out;
+
+	ret = gmu_aop_send_acd_state(device, val);
+	if (!ret) {
+		if (val)
+			set_bit(ADRENO_ACD_CTRL, &adreno_dev->pwrctrl_flag);
+		else
+			clear_bit(ADRENO_ACD_CTRL, &adreno_dev->pwrctrl_flag);
+	}
+
+	if (device->state == KGSL_STATE_SUSPEND) {
+		int resume;
+
+		resume = kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+		if (!ret)
+			ret = resume;
+	}
+
+out:
 	mutex_unlock(&device->mutex);
-	return 0;
+	return ret;
 }
 
 static int gmu_tcm_init(struct gmu_device *gmu)

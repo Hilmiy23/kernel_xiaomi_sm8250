@@ -1426,13 +1426,10 @@ static int a6xx_gmu_ifpc_store(struct kgsl_device *device,
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct gmu_device *gmu = KGSL_GMU_DEVICE(device);
 	unsigned int requested_idle_level;
+	int ret = 0;
 
 	if (!ADRENO_FEATURE(adreno_dev, ADRENO_IFPC))
 		return -EINVAL;
-
-	if ((val && gmu->idle_level >= GPU_HW_IFPC) ||
-			(!val && gmu->idle_level < GPU_HW_IFPC))
-		return 0;
 
 	if (val)
 		requested_idle_level = GPU_HW_IFPC;
@@ -1445,14 +1442,21 @@ static int a6xx_gmu_ifpc_store(struct kgsl_device *device,
 
 	mutex_lock(&device->mutex);
 
-	/* Power down the GPU before changing the idle level */
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
-	gmu->idle_level = requested_idle_level;
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+	if (!!val == (gmu->idle_level >= GPU_HW_IFPC))
+		goto out;
 
+	ret = kgsl_pwrctrl_suspend_for_update(device);
+	if (ret)
+		goto out;
+
+	gmu->idle_level = requested_idle_level;
+	if (device->state == KGSL_STATE_SUSPEND)
+		ret = kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+
+out:
 	mutex_unlock(&device->mutex);
 
-	return 0;
+	return ret;
 }
 
 static unsigned int a6xx_gmu_ifpc_show(struct kgsl_device *device)
