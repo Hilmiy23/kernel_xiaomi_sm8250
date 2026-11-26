@@ -44,14 +44,20 @@ void topology_clear_counter_freq_scale(unsigned int cpu)
 	raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, cpu), flags);
 }
 
-void topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale)
+bool topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale,
+				     unsigned long max_freq)
 {
 	unsigned long flags;
+	bool accepted = false;
 
 	raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, cpu), flags);
-	per_cpu(freq_counter_active, cpu) = true;
-	WRITE_ONCE(per_cpu(freq_scale, cpu), scale);
+	if (per_cpu(max_cpu_freq, cpu) == max_freq) {
+		per_cpu(freq_counter_active, cpu) = true;
+		WRITE_ONCE(per_cpu(freq_scale, cpu), scale);
+		accepted = true;
+	}
 	raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, cpu), flags);
+	return accepted;
 }
 #endif
 
@@ -72,6 +78,9 @@ void arch_set_freq_scale(const struct cpumask *cpus, unsigned long cur_freq,
 	for_each_cpu(i, cpus) {
 #ifdef CONFIG_SCHED_FIE
 		raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, i), flags);
+		/* Old counter samples use a different capacity denominator. */
+		if (per_cpu(max_cpu_freq, i) != max_freq)
+			per_cpu(freq_counter_active, i) = false;
 		/* Keep the fallback current while a counter owns the scale. */
 		per_cpu(cpufreq_freq_scale, i) = scale;
 		if (!per_cpu(freq_counter_active, i))

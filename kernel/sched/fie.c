@@ -7,6 +7,8 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/fie.h>
+#include <linux/gcd.h>
+#include <linux/perf/arm_pmu.h>
 #include <linux/perf_event.h>
 #include <linux/math64.h>
 #include <linux/reboot.h>
@@ -15,32 +17,29 @@
 #include <asm/perf_event.h>
 #include "sched.h"
 
-/* Allow for the overhead of a perf read instead of raw PMU register access. */
-#define CPU_MIN_SAMPLE_NS	(100 * NSEC_PER_USEC)
+/* At 19.2 MHz, two timer ticks contribute less than 0.6% sample error. */
+#define CPU_MIN_SAMPLE_NS	(20 * NSEC_PER_USEC)
 
 struct pmu_stat {
 	u64 cycles;
 	u64 ticks;
 };
 
-struct sfd_data {
-	raw_spinlock_t lock;
-	u64 cycles;
-	u64 ticks;
-	bool stale;
-};
-
 struct cpu_pmu {
 	struct perf_event *event;
 	struct pmu_stat prev;
-	struct sfd_data sfd;
+	u64 last_read;
+	u64 mult;
+	u64 div;
+	u64 max_cycles;
+	u64 max_ticks;
+	unsigned int max_freq;
 	bool valid;
 	bool idle;
+	bool counter_active;
 };
 
-static DEFINE_PER_CPU(struct cpu_pmu, cpu_pmu_evs) = {
-	.sfd.lock = __RAW_SPIN_LOCK_UNLOCKED(cpu_pmu_evs.sfd.lock),
-};
+static DEFINE_PER_CPU(struct cpu_pmu, cpu_pmu_evs);
 static DEFINE_PER_CPU_READ_MOSTLY(unsigned int, fie_cpu_max_freq);
 static DEFINE_STATIC_KEY_FALSE(fie_ready);
 static u64 counter_rate __read_mostly;
@@ -59,116 +58,100 @@ void fie_init_cpu_domain(const struct cpumask *cpus, unsigned int max_freq)
 /*
  * MEMLAT may already own the dedicated cycle counter. The perf allocator can
  * place this event in programmable counters, or share an existing cycles event.
- * Read the cumulative count independently of counter placement and width.
- * Unlike perf_event_read_value(), this helper does not take a sleeping mutex or
- * issue a synchronous cross-CPU call under a runqueue lock.
+ * Read its assigned hardware counter without modifying shared perf accounting.
+ * The PMU driver reconstructs the cumulative count across period reloads using
+ * the returned event's actual counter width and allocation.
  */
-static bool fie_read_counters(struct cpu_pmu *pmu, struct pmu_stat *stat)
+static bool fie_read_counters(struct cpu_pmu *pmu, struct pmu_stat *stat,
+			      u64 before)
 {
-	u64 before, after;
+	u64 after;
 
-	if (!pmu->event)
-		return false;
-
-	before = arch_counter_get_cntpct();
-	if (perf_event_read_local(pmu->event, &stat->cycles, NULL, NULL))
+	if (!arm_pmu_read_event(pmu->event, &stat->cycles))
 		return false;
 	after = arch_counter_get_cntpct();
 	stat->ticks = before + (after - before) / 2;
 	return true;
 }
 
-/* The caller holds sfd->lock against remote runqueue consumers. */
-static void reset_sfd_data(struct sfd_data *sfd)
-{
-	sfd->cycles = 0;
-	sfd->ticks = 0;
-	sfd->stale = false;
-}
-
+/* All sampler state is owned by the local CPU with IRQs disabled. */
 static void fie_invalidate(unsigned int cpu, struct cpu_pmu *pmu)
 {
 	pmu->valid = false;
-	raw_spin_lock(&pmu->sfd.lock);
-	reset_sfd_data(&pmu->sfd);
-	raw_spin_unlock(&pmu->sfd.lock);
-	topology_clear_counter_freq_scale(cpu);
-}
-
-/* Called on the owning CPU with IRQs disabled, without holding sfd->lock. */
-static void fie_rebase(unsigned int cpu, struct cpu_pmu *pmu)
-{
-	if (!READ_ONCE(per_cpu(fie_cpu_max_freq, cpu)) ||
-	    !fie_read_counters(pmu, &pmu->prev)) {
-		fie_invalidate(cpu, pmu);
-		return;
+	if (pmu->counter_active) {
+		topology_clear_counter_freq_scale(cpu);
+		pmu->counter_active = false;
 	}
-
-	pmu->valid = true;
 }
 
-static void fie_collect(unsigned int cpu)
+static void fie_set_reference(struct cpu_pmu *pmu, unsigned int max_freq)
 {
-	struct cpu_pmu *pmu = &per_cpu(cpu_pmu_evs, cpu);
-	struct sfd_data *sfd = &pmu->sfd;
-	struct pmu_stat cur, prev;
-	u64 ticks;
+	u64 mult = counter_rate * SCHED_CAPACITY_SCALE;
+	u64 div = (u64)max_freq * 1000;
+	u64 common = gcd(mult, div);
+
+	/* Reduce once to avoid intermediate kHz rounding in each sample. */
+	pmu->mult = div64_u64(mult, common);
+	pmu->div = div64_u64(div, common);
+	pmu->max_cycles = div64_u64(U64_MAX, pmu->mult);
+	pmu->max_ticks = min(counter_rate, div64_u64(U64_MAX, pmu->div));
+	pmu->max_freq = max_freq;
+}
+
+static void fie_sample(unsigned int cpu, struct cpu_pmu *pmu, bool force)
+{
+	unsigned int max_freq = READ_ONCE(per_cpu(fie_cpu_max_freq, cpu));
+	struct pmu_stat cur;
+	u64 now, cycles, ticks, scale;
 
 	if (pmu->idle)
 		return;
 
-	if (!READ_ONCE(per_cpu(fie_cpu_max_freq, cpu)) ||
-	    !fie_read_counters(pmu, &cur)) {
+	if (!pmu->event || !max_freq) {
 		fie_invalidate(cpu, pmu);
 		return;
 	}
+	if (unlikely(pmu->max_freq != max_freq)) {
+		fie_invalidate(cpu, pmu);
+		fie_set_reference(pmu, max_freq);
+	}
 
-	prev = pmu->prev;
-	pmu->prev = cur;
+	/* Short rq updates must not pay for another PMU register read. */
+	now = arch_counter_get_cntpct();
+	if (!force && now - pmu->last_read < min_sample_ticks)
+		return;
+	pmu->last_read = now;
+	if (!fie_read_counters(pmu, &cur, now)) {
+		fie_invalidate(cpu, pmu);
+		return;
+	}
+	pmu->last_read = cur.ticks;
 	if (!pmu->valid) {
+		pmu->prev = cur;
 		pmu->valid = true;
 		return;
 	}
 
-	ticks = cur.ticks - prev.ticks;
-	/* Bound the multiplication and reject counter discontinuities. */
-	if (cur.cycles < prev.cycles || ticks > counter_rate) {
+	cycles = cur.cycles - pmu->prev.cycles;
+	ticks = cur.ticks - pmu->prev.ticks;
+	/* Reject counter resets, long gaps and overflowing scale products. */
+	if (unlikely(cur.cycles < pmu->prev.cycles ||
+		     cycles > pmu->max_cycles || ticks > pmu->max_ticks)) {
 		fie_invalidate(cpu, pmu);
 		return;
 	}
-	raw_spin_lock(&sfd->lock);
-	if (sfd->stale && ticks >= min_sample_ticks)
-		reset_sfd_data(sfd);
-	sfd->cycles += cur.cycles - prev.cycles;
-	sfd->ticks += ticks;
-	if (sfd->ticks > counter_rate)
-		reset_sfd_data(sfd);
-	raw_spin_unlock(&sfd->lock);
-}
-
-static void fie_update_scale(unsigned int cpu)
-{
-	struct sfd_data *sfd = &per_cpu(cpu_pmu_evs, cpu).sfd;
-	unsigned int max_freq = READ_ONCE(per_cpu(fie_cpu_max_freq, cpu));
-	u64 freq, scale;
-
-	if (!max_freq)
+	if (ticks < min_sample_ticks)
 		return;
 
-	raw_spin_lock(&sfd->lock);
-	if (sfd->ticks >= min_sample_ticks) {
-		/* Hz / 1000 gives kHz, matching the cpufreq table's units. */
-		freq = div64_u64(sfd->cycles * counter_rate,
-				 sfd->ticks * 1000);
-		freq = min_t(u64, freq, max_freq);
-		scale = div64_u64(freq * SCHED_CAPACITY_SCALE, max_freq);
-		topology_set_counter_freq_scale(cpu, scale);
-		reset_sfd_data(sfd);
-	} else if (sfd->ticks) {
-		/* Retain short samples until enough active time accumulates. */
-		sfd->stale = true;
+	pmu->prev = cur;
+	scale = div64_u64(cycles * pmu->mult, ticks * pmu->div);
+	scale = min_t(u64, scale, SCHED_CAPACITY_SCALE);
+	/* A concurrent cpufreq reference change must reject this old sample. */
+	if (!topology_set_counter_freq_scale(cpu, scale, pmu->max_freq)) {
+		fie_invalidate(cpu, pmu);
+		return;
 	}
-	raw_spin_unlock(&sfd->lock);
+	pmu->counter_active = true;
 }
 
 /* Called just before PELT consumes the runqueue's frequency scale. */
@@ -179,13 +162,12 @@ void fie_update_rq_clock(struct rq *rq)
 
 	if (!static_branch_unlikely(&fie_ready))
 		return;
-	if (!cpu_active(cpu) || !cpu_active(cpu_of(rq)))
+	if (cpu_of(rq) != cpu || !cpu_active(cpu))
 		return;
 
-	/* Local samples use IRQ exclusion; remote consumers take sfd->lock. */
+	/* Remote rq updates consume the last scale published by their CPU. */
 	local_irq_save(flags);
-	fie_collect(cpu);
-	fie_update_scale(cpu_of(rq));
+	fie_sample(cpu, &per_cpu(cpu_pmu_evs, cpu), false);
 	local_irq_restore(flags);
 }
 
@@ -197,7 +179,7 @@ void fie_idle_enter(void)
 
 	local_irq_save(flags);
 	if (static_branch_unlikely(&fie_ready) && cpu_active(cpu))
-		fie_collect(cpu);
+		fie_sample(cpu, pmu, true);
 	/* Keep tracking idle boundaries while sampling is paused. */
 	pmu->idle = true;
 	local_irq_restore(flags);
@@ -211,9 +193,11 @@ void fie_idle_exit(void)
 
 	local_irq_save(flags);
 	pmu->idle = false;
-	/* PMU hardware may have been reset and restored by cpu_pm_exit(). */
-	if (static_branch_unlikely(&fie_ready) && cpu_active(cpu))
-		fie_rebase(cpu, pmu);
+	if (static_branch_unlikely(&fie_ready) && cpu_active(cpu)) {
+		/* Drop the old sample and scale after PMU restoration. */
+		fie_invalidate(cpu, pmu);
+		fie_sample(cpu, pmu, true);
+	}
 	local_irq_restore(flags);
 }
 
@@ -237,14 +221,11 @@ static int fie_cpuhp_up(unsigned int cpu)
 		return 0;
 	}
 
-	pmu->event = event;
-	pmu->idle = false;
-	pmu->valid = false;
 	local_irq_save(flags);
-	reset_sfd_data(&pmu->sfd);
+	*pmu = (struct cpu_pmu) { .event = event };
 	/* A pinned event may be unscheduled despite successful allocation. */
 	if (static_branch_unlikely(&fie_ready) && !READ_ONCE(fie_suspended))
-		fie_rebase(cpu, pmu);
+		fie_sample(cpu, pmu, true);
 	local_irq_restore(flags);
 	return 0;
 }
@@ -284,7 +265,8 @@ static void fie_resume_cpu(void *unused)
 	struct cpu_pmu *pmu = &per_cpu(cpu_pmu_evs, cpu);
 
 	pmu->valid = false;
-	reset_sfd_data(&pmu->sfd);
+	pmu->counter_active = false;
+	pmu->last_read = 0;
 }
 
 static int fie_pm_notify(struct notifier_block *nb, unsigned long event,

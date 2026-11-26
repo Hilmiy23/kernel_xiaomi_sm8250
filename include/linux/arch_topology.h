@@ -29,13 +29,14 @@ DECLARE_PER_CPU(unsigned long, freq_scale);
 
 #ifdef CONFIG_SCHED_FIE
 void topology_clear_counter_freq_scale(unsigned int cpu);
-void topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale);
+bool topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale,
+				     unsigned long max_freq);
 #endif
 
 static inline
 unsigned long topology_get_freq_scale(int cpu)
 {
-	return per_cpu(freq_scale, cpu);
+	return READ_ONCE(per_cpu(freq_scale, cpu));
 }
 
 DECLARE_PER_CPU(unsigned long, max_freq_scale);
