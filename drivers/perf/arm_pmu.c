@@ -36,6 +36,52 @@ static inline u64 arm_pmu_event_max_period(struct perf_event *event)
 		return GENMASK_ULL(31, 0);
 }
 
+/*
+ * Read a running local counter without changing the shared perf event's
+ * accounting. IRQ exclusion keeps counter scheduling, PMU overflows and IPIs
+ * from changing the software baseline or reloading the hardware counter.
+ * The caller must hold an event reference. As with the normal update path,
+ * more than one unserviced hardware counter wrap cannot be reconstructed.
+ */
+bool arm_pmu_read_event(struct perf_event *event, u64 *value)
+{
+	struct arm_pmu *armpmu;
+	struct pmu_hw_events *hw_events;
+	struct hw_perf_event *hwc;
+	u64 count, prev, raw;
+	int cpu, idx;
+
+	if (in_nmi() || WARN_ON_ONCE(!irqs_disabled()) || !event || !value)
+		return false;
+
+	cpu = raw_smp_processor_id();
+	armpmu = this_cpu_read(cpu_armpmu);
+	if (!armpmu || event->pmu != &armpmu->pmu)
+		return false;
+	if (!event->attr.pinned || event->attr.inherit ||
+	    event->attach_state & PERF_ATTACH_TASK || event->cpu != cpu ||
+	    READ_ONCE(event->state) != PERF_EVENT_STATE_ACTIVE ||
+	    READ_ONCE(event->oncpu) != cpu)
+		return false;
+
+	hwc = &event->hw;
+	idx = READ_ONCE(hwc->idx);
+	if (READ_ONCE(hwc->state) & PERF_HES_STOPPED ||
+	    idx < 0 || idx >= armpmu->num_events || idx >= ARMPMU_MAX_HWEVENTS)
+		return false;
+	hw_events = this_cpu_ptr(armpmu->hw_events);
+	if (!test_bit(idx, hw_events->used_mask) ||
+	    READ_ONCE(hw_events->events[idx]) != event)
+		return false;
+
+	/* Account for perf's period reloads and the event's logical width. */
+	count = local64_read(&event->count);
+	prev = local64_read(&hwc->prev_count);
+	raw = armpmu->read_counter(event);
+	*value = count + ((raw - prev) & arm_pmu_event_max_period(event));
+	return true;
+}
+
 static int
 armpmu_map_cache_event(const unsigned (*cache_map)
 				      [PERF_COUNT_HW_CACHE_MAX]

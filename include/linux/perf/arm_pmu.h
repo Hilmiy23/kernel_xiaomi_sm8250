@@ -119,6 +119,8 @@ struct arm_pmu {
 
 u64 armpmu_event_update(struct perf_event *event);
 
+bool arm_pmu_read_event(struct perf_event *event, u64 *value);
+
 int armpmu_event_set_period(struct perf_event *event);
 
 int armpmu_map_event(struct perf_event *event,
