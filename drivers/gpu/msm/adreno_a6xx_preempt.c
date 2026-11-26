@@ -22,12 +22,20 @@ enum {
 	SET_PSEUDO_REGISTER_SAVE_REGISTER_COUNTER,
 };
 
-static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer)
+static void a6xx_preemption_keepalive(struct kgsl_device *device, bool hold)
+{
+	if (gmu_core_isenabled(device))
+		gmu_core_regrmw(device, A6XX_GMU_AO_SPARE_CNTL,
+				BIT(1), hold ? BIT(1) : 0);
+}
+
+static void _update_wptr(struct adreno_device *adreno_dev, bool preempted)
 {
 	struct adreno_ringbuffer *rb = adreno_dev->cur_rb;
 	unsigned long flags;
 	int ret = 0;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	bool reset_timer = preempted;
 
 	spin_lock_irqsave(&rb->preempt_lock, flags);
 
@@ -48,18 +56,15 @@ static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer)
 			 * keepalive bit prevents any further power collapse
 			 * while it is set.
 			 */
-			if (gmu_core_isenabled(device))
-				gmu_core_regrmw(device, A6XX_GMU_AO_SPARE_CNTL,
-					0x0, 0x2);
+			if (!preempted)
+				a6xx_preemption_keepalive(device, true);
 
 			ret = adreno_gmu_fenced_write(adreno_dev,
 				ADRENO_REG_CP_RB_WPTR, rb->wptr,
 				FENCE_STATUS_WRITEDROPPED0_MASK);
 
-			/* Clear the keep alive */
-			if (gmu_core_isenabled(device))
-				gmu_core_regrmw(device, A6XX_GMU_AO_SPARE_CNTL,
-					0x2, 0x0);
+			if (!preempted)
+				a6xx_preemption_keepalive(device, false);
 
 			reset_timer = true;
 			rb->skip_inline_wptr = false;
@@ -122,6 +127,7 @@ static void _a6xx_preemption_done(struct adreno_device *adreno_dev)
 			     adreno_dev->next_rb->wptr);
 
 		/* Set a fault and restart */
+		a6xx_preemption_keepalive(device, false);
 		adreno_set_gpu_fault(adreno_dev, ADRENO_PREEMPT_FAULT);
 		adreno_dispatcher_schedule(device);
 
@@ -144,6 +150,7 @@ static void _a6xx_preemption_done(struct adreno_device *adreno_dev)
 
 	/* Update the wptr for the new command queue */
 	_update_wptr(adreno_dev, true);
+	a6xx_preemption_keepalive(device, false);
 
 	/* Update the dispatcher timer for the new command queue */
 	mod_timer(&adreno_dev->dispatcher.timer,
@@ -172,6 +179,8 @@ static void _a6xx_preemption_fault(struct adreno_device *adreno_dev)
 			adreno_dispatcher_schedule(device);
 			return;
 		}
+
+		a6xx_preemption_keepalive(device, false);
 	}
 
 	dev_err(device->dev,
@@ -332,8 +341,7 @@ void a6xx_preemption_trigger(struct adreno_device *adreno_dev)
 	 * free when the GPU is already powered on, whereas an OOB requires an
 	 * unconditional handshake with the GMU.
 	 */
-	if (gmu_core_isenabled(device))
-		gmu_core_regrmw(device, A6XX_GMU_AO_SPARE_CNTL, 0x0, 0x2);
+	a6xx_preemption_keepalive(device, true);
 
 	/*
 	 * Fenced writes on this path will make sure the GPU is woken up
@@ -416,11 +424,9 @@ err:
 	} else {
 		adreno_set_gpu_fault(adreno_dev, ADRENO_GMU_FAULT);
 	}
+	a6xx_preemption_keepalive(device, false);
 	adreno_set_preempt_state(adreno_dev, ADRENO_PREEMPT_NONE);
 	adreno_dispatcher_schedule(device);
-	/* Clear the keep alive */
-	if (gmu_core_isenabled(device))
-		gmu_core_regrmw(device, A6XX_GMU_AO_SPARE_CNTL, 0x2, 0x0);
 }
 
 void a6xx_preemption_callback(struct adreno_device *adreno_dev, int bit)
@@ -451,14 +457,6 @@ void a6xx_preemption_callback(struct adreno_device *adreno_dev, int bit)
 
 	adreno_dev->preempt.count++;
 
-	/*
-	 * We can now safely clear the preemption keepalive bit, allowing
-	 * power collapse to resume its regular activity.
-	 */
-	if (gmu_core_isenabled(KGSL_DEVICE(adreno_dev)))
-		gmu_core_regrmw(KGSL_DEVICE(adreno_dev),
-				A6XX_GMU_AO_SPARE_CNTL, 0x2, 0x0);
-
 	del_timer(&adreno_dev->preempt.timer);
 
 	adreno_readreg(adreno_dev, ADRENO_REG_CP_PREEMPT_LEVEL_STATUS, &status);
@@ -472,6 +470,7 @@ void a6xx_preemption_callback(struct adreno_device *adreno_dev, int bit)
 
 	/* Update the wptr if it changed while preemption was ongoing */
 	_update_wptr(adreno_dev, true);
+	a6xx_preemption_keepalive(KGSL_DEVICE(adreno_dev), false);
 
 	/* Update the dispatcher timer for the new command queue */
 	mod_timer(&adreno_dev->dispatcher.timer,
