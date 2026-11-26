@@ -1368,6 +1368,7 @@ out_destroy_policy:
 	up_write(&policy->rwsem);
 
 out_exit_policy:
+	fie_init_cpu_domain(policy->related_cpus, 0);
 	if (cpufreq_driver->exit)
 		cpufreq_driver->exit(policy);
 
@@ -1444,6 +1445,7 @@ static int cpufreq_offline(unsigned int cpu)
 		goto unlock;
 	}
 
+	fie_init_cpu_domain(policy->related_cpus, 0);
 	if (cpufreq_driver->stop_cpu)
 		cpufreq_driver->stop_cpu(policy);
 

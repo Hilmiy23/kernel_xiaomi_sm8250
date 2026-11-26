@@ -40,7 +40,6 @@ struct cpu_pmu {
 };
 
 static DEFINE_PER_CPU(struct cpu_pmu, cpu_pmu_evs);
-static DEFINE_PER_CPU_READ_MOSTLY(unsigned int, fie_cpu_max_freq);
 static DEFINE_STATIC_KEY_FALSE(fie_ready);
 static u64 counter_rate __read_mostly;
 static u64 min_sample_ticks __read_mostly;
@@ -52,7 +51,7 @@ void fie_init_cpu_domain(const struct cpumask *cpus, unsigned int max_freq)
 	int cpu;
 
 	for_each_cpu(cpu, cpus)
-		WRITE_ONCE(per_cpu(fie_cpu_max_freq, cpu), max_freq);
+		topology_set_freq_reference(cpu, max_freq);
 }
 
 /*
@@ -100,7 +99,7 @@ static void fie_set_reference(struct cpu_pmu *pmu, unsigned int max_freq)
 
 static void fie_sample(unsigned int cpu, struct cpu_pmu *pmu, bool force)
 {
-	unsigned int max_freq = READ_ONCE(per_cpu(fie_cpu_max_freq, cpu));
+	unsigned int max_freq = READ_ONCE(per_cpu(freq_scale_reference, cpu));
 	struct pmu_stat cur;
 	u64 now, cycles, ticks, scale;
 

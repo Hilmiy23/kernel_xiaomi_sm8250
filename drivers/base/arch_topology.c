@@ -29,10 +29,35 @@ DEFINE_PER_CPU(unsigned long, max_cpu_freq);
 DEFINE_PER_CPU(unsigned long, max_freq_scale) = SCHED_CAPACITY_SCALE;
 
 #ifdef CONFIG_SCHED_FIE
+DEFINE_PER_CPU(unsigned long, freq_scale_reference);
 static DEFINE_PER_CPU(raw_spinlock_t, freq_scale_lock) =
 	__RAW_SPIN_LOCK_UNLOCKED(freq_scale_lock);
 static DEFINE_PER_CPU(bool, freq_counter_active);
 static DEFINE_PER_CPU(unsigned long, cpufreq_freq_scale) = SCHED_CAPACITY_SCALE;
+static DEFINE_PER_CPU(unsigned long, cpufreq_cur_freq);
+
+/* A zero reference unregisters the policy and retains its last fallback. */
+void topology_set_freq_reference(unsigned int cpu, unsigned long max_freq)
+{
+	unsigned long flags, cur_freq, scale;
+
+	raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, cpu), flags);
+	if (per_cpu(freq_scale_reference, cpu) != max_freq) {
+		cur_freq = per_cpu(cpufreq_cur_freq, cpu);
+		if (cur_freq && max_freq) {
+			scale = (cur_freq << SCHED_CAPACITY_SHIFT) / max_freq;
+			scale = min_t(unsigned long, scale,
+				      SCHED_CAPACITY_SCALE);
+			per_cpu(cpufreq_freq_scale, cpu) = scale;
+		}
+		per_cpu(freq_counter_active, cpu) = false;
+		per_cpu(max_cpu_freq, cpu) = max_freq;
+		WRITE_ONCE(per_cpu(freq_scale, cpu),
+			   per_cpu(cpufreq_freq_scale, cpu));
+		WRITE_ONCE(per_cpu(freq_scale_reference, cpu), max_freq);
+	}
+	raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, cpu), flags);
+}
 
 void topology_clear_counter_freq_scale(unsigned int cpu)
 {
@@ -51,7 +76,7 @@ bool topology_set_counter_freq_scale(unsigned int cpu, unsigned long scale,
 	bool accepted = false;
 
 	raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, cpu), flags);
-	if (per_cpu(max_cpu_freq, cpu) == max_freq) {
+	if (max_freq && per_cpu(freq_scale_reference, cpu) == max_freq) {
 		per_cpu(freq_counter_active, cpu) = true;
 		WRITE_ONCE(per_cpu(freq_scale, cpu), scale);
 		accepted = true;
@@ -77,18 +102,33 @@ void arch_set_freq_scale(const struct cpumask *cpus, unsigned long cur_freq,
 
 	for_each_cpu(i, cpus) {
 #ifdef CONFIG_SCHED_FIE
+		unsigned long reference, fallback = scale;
+
 		raw_spin_lock_irqsave(&per_cpu(freq_scale_lock, i), flags);
+		reference = per_cpu(freq_scale_reference, i);
+		if (reference) {
+			/* Ignore an older fast switch's normalization basis. */
+			if (reference != max_freq)
+				fallback = (cur_freq << SCHED_CAPACITY_SHIFT) /
+					   reference;
+			fallback = min_t(unsigned long, fallback,
+					 SCHED_CAPACITY_SCALE);
+		} else {
+			reference = max_freq;
+		}
 		/* Old counter samples use a different capacity denominator. */
-		if (per_cpu(max_cpu_freq, i) != max_freq)
+		if (per_cpu(max_cpu_freq, i) != reference)
 			per_cpu(freq_counter_active, i) = false;
 		/* Keep the fallback current while a counter owns the scale. */
-		per_cpu(cpufreq_freq_scale, i) = scale;
+		per_cpu(cpufreq_cur_freq, i) = cur_freq;
+		per_cpu(cpufreq_freq_scale, i) = fallback;
 		if (!per_cpu(freq_counter_active, i))
-#endif
-			WRITE_ONCE(per_cpu(freq_scale, i), scale);
-		per_cpu(max_cpu_freq, i) = max_freq;
-#ifdef CONFIG_SCHED_FIE
+			WRITE_ONCE(per_cpu(freq_scale, i), fallback);
+		per_cpu(max_cpu_freq, i) = reference;
 		raw_spin_unlock_irqrestore(&per_cpu(freq_scale_lock, i), flags);
+#else
+		WRITE_ONCE(per_cpu(freq_scale, i), scale);
+		per_cpu(max_cpu_freq, i) = max_freq;
 #endif
 	}
 }
