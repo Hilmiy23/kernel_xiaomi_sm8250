@@ -39,8 +39,8 @@
 
 /*
  * There needs to be a difference of at least this many new interrupts between
- * the heaviest and least-heavy CPUs during the last polling window in order for
- * balancing to occur. This is to avoid balancing when the system is quiet.
+ * the heaviest and least-heavy CPUs during a nominal polling window in order
+ * for balancing to occur. Scale this by the length of each actual window.
  *
  * This threshold is compared to the _scaled_ interrupt counts per CPU; i.e.,
  * the number of interrupts scaled to the CPU's capacity.
@@ -174,7 +174,8 @@ static u64 scale_intrs(u64 intrs, int cpu)
 	return div64_ul(intrs * SCHED_CAPACITY_SCALE, per_cpu(cpu_cap, cpu));
 }
 
-static bool should_stop_balancing(const struct cpumask *mask, u64 max_intrs)
+static bool should_stop_balancing(const struct cpumask *mask, u64 max_intrs,
+				 u64 threshold)
 {
 	u64 intrs, min_intrs = U64_MAX;
 	struct bal_domain *bd;
@@ -200,7 +201,7 @@ static bool should_stop_balancing(const struct cpumask *mask, u64 max_intrs)
 		return true;
 
 	/* Don't balance if IRQs are already balanced evenly enough */
-	return max_intrs - min_intrs < IRQ_SCALED_THRESH;
+	return max_intrs - min_intrs < threshold;
 }
 
 static struct bal_domain *find_irq_target(const struct cpumask *mask,
@@ -228,11 +229,12 @@ static struct bal_domain *find_irq_target(const struct cpumask *mask,
 	return target;
 }
 
-static void balance_irqs(void)
+static void balance_irqs(unsigned long *last_sample, unsigned int poll_jiffies)
 {
 	static cpumask_t cpus;
 	struct bal_domain *bd, *max_bd, *target;
-	u64 intrs, max_intrs;
+	unsigned long now;
+	u64 intrs, max_intrs, threshold;
 	bool moved_irq = false;
 	struct bal_irq *bi;
 	int cpu;
@@ -245,8 +247,22 @@ static void balance_irqs(void)
 	if (unlikely(cpumask_weight(&cpus) <= 1))
 		goto unlock;
 
-	for_each_cpu(cpu, &cpus) {
+	now = jiffies;
+	if (unlikely(now == *last_sample))
+		goto unlock;
+	threshold = mul_u64_u32_div(now - *last_sample, IRQ_SCALED_THRESH,
+				    poll_jiffies);
+	*last_sample = now;
+
+	for_each_possible_cpu(cpu) {
 		unsigned int total = kstat_cpu_irqs_sum(cpu);
+
+		/* Keep every CPU's baseline aligned with the sample window. */
+		bd = per_cpu_ptr(&balance_data, cpu);
+		bd->intrs = total - bd->old_total;
+		bd->old_total = total;
+		if (!cpumask_test_cpu(cpu, &cpus))
+			continue;
 
 		/*
 		 * Get the current capacity for each CPU. This is adjusted for
@@ -258,11 +274,6 @@ static void balance_irqs(void)
 		 */
 		per_cpu(cpu_cap, cpu) =
 			max(READ_ONCE(cpu_rq(cpu)->cpu_capacity), 1UL);
-
-		/* Get the number of new interrupts on this CPU */
-		bd = per_cpu_ptr(&balance_data, cpu);
-		bd->intrs = total - bd->old_total;
-		bd->old_total = total;
 	}
 
 	list_for_each_entry_rcu(bi, &bal_irq_list, node) {
@@ -306,7 +317,7 @@ try_next_heaviest:
 		__cpumask_clear_cpu(max_bd->cpu, &cpus);
 	}
 
-	if (should_stop_balancing(&cpus, max_intrs))
+	if (should_stop_balancing(&cpus, max_intrs, threshold))
 		goto unlock;
 
 	/* Sort movable IRQs in descending order of number of new interrupts */
@@ -333,7 +344,7 @@ try_next_heaviest:
 		max_bd->intrs -= min_t(u64, bi->delta_nr, max_bd->intrs);
 		max_intrs = scale_intrs(max_bd->intrs, max_bd->cpu);
 
-		if (should_stop_balancing(&cpus, max_intrs))
+		if (should_stop_balancing(&cpus, max_intrs, threshold))
 			break;
 	}
 
@@ -389,7 +400,8 @@ static void sbalance_wait(long poll_jiffies)
 
 static int __noreturn sbalance_thread(void *data)
 {
-	long poll_jiffies = msecs_to_jiffies(POLL_MS);
+	unsigned int poll_jiffies = msecs_to_jiffies(max(POLL_MS, 1));
+	unsigned long last_sample;
 	struct bal_domain *bd;
 	int cpu;
 
@@ -405,10 +417,11 @@ static int __noreturn sbalance_thread(void *data)
 		bd->old_total = kstat_cpu_irqs_sum(cpu);
 	}
 
+	last_sample = jiffies;
 	set_freezable();
 	while (1) {
 		sbalance_wait(poll_jiffies);
-		balance_irqs();
+		balance_irqs(&last_sample, poll_jiffies);
 	}
 }
 
