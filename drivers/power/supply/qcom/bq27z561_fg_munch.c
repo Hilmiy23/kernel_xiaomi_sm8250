@@ -195,7 +195,7 @@ struct bq_fg_chip {
 
 	u8 chip;
 	u8 regs[NUM_REGS];
-	char *model_name;
+	const char *model_name;
 
 	/* status tracking */
 
@@ -469,7 +469,7 @@ static int fg_read_block(struct bq_fg_chip *bq, u8 reg, u8 *buf, u8 len)
 	int ret;
 
 	if (bq->skip_reads)
-		return 0;
+		return -EBUSY;
 
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = __fg_read_block(bq->client, reg, buf, len);
@@ -661,10 +661,11 @@ static int fg_seal(struct bq_fg_chip *bq)
 static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 {
 	int ret;
-	u8 cksum_calc, cksum;
-	u8 t_buf[40];
-	u8 t_len;
-	int i;
+	u8 t_buf[36];
+	unsigned int frame_len, data_len;
+
+	if (READ_ONCE(bq->skip_reads))
+		return -EBUSY;
 
 	t_buf[0] = (u8)cmd;
 	t_buf[1] = (u8)(cmd >> 8);
@@ -674,21 +675,22 @@ static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 
 	msleep(4);
 
-	ret = fg_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, 36);
+	ret = fg_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf,
+			    sizeof(t_buf));
 	if (ret < 0)
 		return ret;
 
-	fg_print_buf("mac_read_block", t_buf, 36);
+	fg_print_buf("mac_read_block", t_buf, sizeof(t_buf));
 
-	cksum = t_buf[34];
-	t_len = t_buf[35];
+	/* The length includes the command, payload, checksum and length. */
+	frame_len = t_buf[35];
+	if (frame_len < 4 || frame_len > sizeof(t_buf) ||
+	    checksum(t_buf, frame_len - 2) != t_buf[34])
+		return -EBADMSG;
 
-	cksum_calc = checksum(t_buf, t_len - 2);
-	if (cksum_calc != cksum)
-		return 1;
-
-	for (i = 0; i < len; i++)
-		buf[i] = t_buf[i+2];
+	data_len = min_t(unsigned int, len, frame_len - 4);
+	memcpy(buf, t_buf + 2, data_len);
+	memset(buf + data_len, 0, len - data_len);
 
 	return 0;
 }
@@ -904,7 +906,7 @@ static int fg_get_manufacture_data(struct bq_fg_chip *bq)
 		}
 	}
 
-	if (strncmp(t_buf, "MI", 2) != 0) {
+	if (ret < 0 || strncmp(t_buf, "MI", 2)) {
 		bq_dbg(PR_OEM, "Can not get MI battery data\n");
 		manu_info[TERMINATION].data = BQ27Z561_DEFUALT_TERM;
 		manu_info[FFC_TERMINATION].data = BQ27Z561_DEFUALT_FFC_TERM;
@@ -955,7 +957,8 @@ static int fg_read_rsoc(struct bq_fg_chip *bq)
 #define HOLD_ONE_PERCENT_COUNT 5
 static int fg_read_system_soc(struct bq_fg_chip *bq)
 {
-	int soc, curr, temp, raw_soc, bat_soc;
+	int soc, temp, raw_soc, bat_soc;
+	int curr = 0;
 	static ktime_t last_change_time = -1;
 	static int hold_soc_count;
 	static bool hold_flag = true;
@@ -1127,6 +1130,9 @@ static int fg_read_volt(struct bq_fg_chip *bq)
 {
 	int ret;
 	u16 volt = 0;
+
+	if (READ_ONCE(bq->skip_reads))
+		return READ_ONCE(bq->batt_volt);
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_VOLT], &volt);
 	if (ret < 0) {
@@ -1812,8 +1818,7 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 			val->intval = 0;
 		break;
 	case POWER_SUPPLY_PROP_AVG_CURRENT:
-		fg_read_avg_current(bq,&val->intval);
-		break;
+		return fg_read_avg_current(bq, &val->intval);
 	default:
 		return -EINVAL;
 	}
@@ -2482,16 +2487,19 @@ static void fg_update_status(struct bq_fg_chip *bq)
 
 static int fg_get_raw_soc(struct bq_fg_chip *bq)
 {
-	int rm, fcc;
-	int raw_soc;
+	int rm, fcc, last_raw_soc;
 
-	rm = fg_read_rm(bq);
-	fcc = fg_read_fcc(bq);
+	if (!READ_ONCE(bq->skip_reads)) {
+		rm = fg_read_rm(bq);
+		fcc = fg_read_fcc(bq);
+		if (fcc > 0)
+			return rm * 10000 / fcc;
+	}
 
-	//raw_soc = DIV_ROUND_CLOSEST(rm * 10000 / fcc, 100);
-	raw_soc = rm * 10000 / fcc;
-
-	return raw_soc;
+	last_raw_soc = READ_ONCE(bq->raw_soc);
+	if (last_raw_soc >= 0)
+		return last_raw_soc;
+	return clamp(fg_read_rsoc(bq), 0, 100) * 100;
 }
 
 static int fg_update_charge_full(struct bq_fg_chip *bq)
@@ -2871,40 +2879,32 @@ static struct regmap_config i2c_bq27z561_regmap_config = {
 	.max_register  = 0xFFFF,
 };
 
-static int fg_check_device(struct bq_fg_chip *bq)
+static void fg_check_device(struct bq_fg_chip *bq)
 {
-	u8 data[32];
-	int ret = 0, i = 0;
+	char name[8];
+	int ret, i;
 
-	for (i = 0; i <= 3; i++) {
-		ret = fg_mac_read_block(bq, 0x004A, data, 32);
-		if (ret == 1)
-			bq_dbg(PR_OEM, "failed to get FG_MAC_CMD_DEVICE_NAME with ret:%d and retry!\n",ret);
-		else if(ret < 0)
-			bq_dbg(PR_OEM, "failed to get FG_MAC_CMD_DEVICE_NAME with ret:%d!\n",ret);
-		else
+	for (i = 0; i < 4; i++) {
+		ret = fg_mac_read_block(bq, FG_MAC_CMD_DEVICE_NAME, (u8 *)name,
+					sizeof(name));
+		if (!ret)
 			break;
 	}
-
-	for (i = 0; i < 8; i++) {
-		if (data[i] >= 'A' && data[i] <= 'Z')
-			data[i] += 32;
+	if (ret) {
+		bq_dbg(PR_OEM, "Failed to read fuel gauge model: %d\n", ret);
+		return;
 	}
 
-	bq_dbg(PR_OEM, "parse device_name: %s\n", data);
-	if (!strncmp(data, "bq27z561", 8)) {
-		strcpy(bq->model_name, "bq27z561");
-	} else if (!strncmp(data, "bq28z610", 8)) {
-		strcpy(bq->model_name, "bq28z610");
-	} else if(!strncmp(data, "nfg1000a", 8)){
-		strcpy(bq->model_name, "nfg1000a");
-	} else if(!strncmp(data, "nfg1000b", 8)){
-		strcpy(bq->model_name, "nfg1000b");
-	} else {
-		strcpy(bq->model_name, "UNKNOWN");
-	}
-
-	return ret;
+	if (!strncasecmp(name, "bq27z561", sizeof(name)))
+		bq->model_name = "bq27z561";
+	else if (!strncasecmp(name, "bq28z610", sizeof(name)))
+		bq->model_name = "bq28z610";
+	else if (!strncasecmp(name, "nfg1000a", sizeof(name)))
+		bq->model_name = "nfg1000a";
+	else if (!strncasecmp(name, "nfg1000b", sizeof(name)))
+		bq->model_name = "nfg1000b";
+	else
+		bq->model_name = "UNKNOWN";
 }
 
 
@@ -2923,7 +2923,9 @@ static int bq_fg_probe(struct i2c_client *client,
 	bq->dev = &client->dev;
 	bq->client = client;
 	bq->chip = id->driver_data;
-	bq->model_name = (char *)id->name;
+	bq->model_name = id->name;
+	mutex_init(&bq->i2c_rw_lock);
+	mutex_init(&bq->data_lock);
 
 	bq->batt_soc	= -ENODATA;
 	bq->batt_fcc	= -ENODATA;
@@ -2978,14 +2980,12 @@ static int bq_fg_probe(struct i2c_client *client,
 	bq_parse_dt(bq);
 
 	bq->regmap = devm_regmap_init_i2c(client, &i2c_bq27z561_regmap_config);
-	if (!bq->regmap)
-		return -ENODEV;
+	if (IS_ERR(bq->regmap))
+		return PTR_ERR(bq->regmap);
 
 	fg_get_manufacture_data(bq);
 	fg_set_fastcharge_mode(bq, false);
 
-	mutex_init(&bq->i2c_rw_lock);
-	mutex_init(&bq->data_lock);
 	device_init_wakeup(bq->dev, 1);
 
 	fg_psy_register(bq);
