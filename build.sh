@@ -11,7 +11,7 @@ Usage: ./build.sh [clang|gcc] [sukisu|ksu|xxksu] [clean] [config-only] [no-lto]
   config-only  Configure without compiling.
   no-lto       Disable link-time optimization.
   sukisu, ksu  Build with SukiSU-Ultra (default ref: nongki).
-  xxksu        Build with backslashxx/KernelSU (default ref: master).
+  xxksu        Build with re-noroi/KernelSU (default ref: xxksu-driver).
   clean        Remove out/ before configuring and building.
   -h, --help   Show this help without changing the checkout.
 
@@ -23,7 +23,7 @@ Environment overrides:
   OUT_DIR        Output directory (default: out for Clang, out/gcc for GCC).
   DIST_DIR       Artifact directory (default: build for Clang, build/gcc for GCC).
   SUKISU_REF     SukiSU branch or tag.
-  XXKSU_REF      KernelSU branch or tag.
+  XXKSU_REF      Branch or tag in re-noroi/KernelSU.
 
 Example: JOBS=12 ./build.sh gcc sukisu
 GCC enables LTO and Graphite. Use no-lto for a conventional GCC build.
@@ -189,8 +189,8 @@ prepare_kernelsu() {
             ref="${SUKISU_REF:-nongki}"
             ;;
         xxksu)
-            repo=https://github.com/backslashxx/KernelSU.git
-            ref="${XXKSU_REF:-master}"
+            repo=https://github.com/re-noroi/KernelSU.git
+            ref="${XXKSU_REF:-xxksu-driver}"
             ;;
         none)
             cleanup_kernelsu
@@ -234,10 +234,8 @@ case "$KSU_FLAVOR" in
     xxksu)
         scripts/config --file "$OUT_DIR/.config" \
             --enable KSU \
-            --disable KSU_MANUAL_HOOK \
             --enable KSU_TAMPER_SYSCALL_TABLE \
             --enable KSU_LSM_SECURITY_HOOKS \
-            --enable KSU_FEATURE_SULOG \
             --enable KSU_FEATURE_ADBROOT \
             --disable KSU_HOSTSREDIRECT \
             --disable KSU_ENABLE_FULL_UID_CHECKS \
