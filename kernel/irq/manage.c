@@ -227,8 +227,19 @@ int irq_do_set_affinity(struct irq_data *data, const struct cpumask *mask,
 	if (!chip || !chip->irq_set_affinity)
 		return -EINVAL;
 
-	/* IRQs only run on the first CPU in the affinity mask; reflect that */
-	mask = cpumask_of(cpumask_first(mask));
+	/*
+	 * Keep the allowed CPUs for managed IRQs so hotplug can retarget
+	 * them. For other IRQs, record the single CPU we request.
+	 */
+	if (!irqd_affinity_is_managed(data)) {
+		unsigned int cpu;
+
+		cpu = force ? cpumask_first(mask) :
+			      cpumask_any_and(mask, cpu_online_mask);
+		if (cpu >= nr_cpu_ids)
+			return -EINVAL;
+		mask = cpumask_of(cpu);
+	}
 	ret = chip->irq_set_affinity(data, mask, force);
 	switch (ret) {
 	case IRQ_SET_MASK_OK:
