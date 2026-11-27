@@ -174,9 +174,7 @@ static u64 scale_intrs(u64 intrs, int cpu)
 	return div64_ul(intrs * SCHED_CAPACITY_SCALE, per_cpu(cpu_cap, cpu));
 }
 
-/* Returns true if IRQ balancing should stop */
-static bool find_min_bd(const cpumask_t *mask, u64 max_intrs,
-			struct bal_domain **min_bd)
+static bool should_stop_balancing(const struct cpumask *mask, u64 max_intrs)
 {
 	u64 intrs, min_intrs = U64_MAX;
 	struct bal_domain *bd;
@@ -194,11 +192,7 @@ static bool find_min_bd(const cpumask_t *mask, u64 max_intrs,
 		if (cpumask_test_cpu(cpu, &cpu_exclude_mask))
 			continue;
 
-		/* Find the CPU with the lowest relative number of interrupts */
-		if (intrs < min_intrs) {
-			min_intrs = intrs;
-			*min_bd = bd;
-		}
+		min_intrs = min(min_intrs, intrs);
 	}
 
 	/* No CPUs available to move IRQs onto */
@@ -209,10 +203,35 @@ static bool find_min_bd(const cpumask_t *mask, u64 max_intrs,
 	return max_intrs - min_intrs < IRQ_SCALED_THRESH;
 }
 
+static struct bal_domain *find_irq_target(const struct cpumask *mask,
+					 const struct bal_domain *src,
+					 u64 max_intrs, unsigned int delta_nr)
+{
+	struct bal_domain *target = NULL;
+	u64 best_load = max_intrs;
+	int cpu;
+
+	for_each_cpu(cpu, mask) {
+		struct bal_domain *bd = per_cpu_ptr(&balance_data, cpu);
+		u64 load;
+
+		if (bd == src || cpumask_test_cpu(cpu, &cpu_exclude_mask))
+			continue;
+
+		load = scale_intrs(bd->intrs + delta_nr, cpu);
+		if (load < best_load) {
+			best_load = load;
+			target = bd;
+		}
+	}
+
+	return target;
+}
+
 static void balance_irqs(void)
 {
 	static cpumask_t cpus;
-	struct bal_domain *bd, *max_bd, *min_bd;
+	struct bal_domain *bd, *max_bd, *target;
 	u64 intrs, max_intrs;
 	bool moved_irq = false;
 	struct bal_irq *bi;
@@ -287,22 +306,17 @@ try_next_heaviest:
 		__cpumask_clear_cpu(max_bd->cpu, &cpus);
 	}
 
-	/* Find the CPU with the lowest relative interrupt count */
-	if (find_min_bd(&cpus, max_intrs, &min_bd))
+	if (should_stop_balancing(&cpus, max_intrs))
 		goto unlock;
 
 	/* Sort movable IRQs in descending order of number of new interrupts */
 	list_sort(NULL, &max_bd->movable_irqs, bal_irq_move_node_cmp);
 
-	/* Push IRQs away from the heaviest CPU to the least-heavy CPUs */
+	/* Push each IRQ towards the lightest load after the move. */
 	list_for_each_entry(bi, &max_bd->movable_irqs, move_node) {
-		/* Skip this IRQ if it would just overload the target CPU */
-		intrs = scale_intrs(min_bd->intrs + bi->delta_nr, min_bd->cpu);
-		if (intrs >= max_intrs)
-			continue;
-
-		/* Try to migrate this IRQ, or skip it if migration fails */
-		if (move_irq_to_cpu(bi, min_bd->cpu))
+		target = find_irq_target(&cpus, max_bd, max_intrs,
+					 bi->delta_nr);
+		if (!target || move_irq_to_cpu(bi, target->cpu))
 			continue;
 
 		/* Keep track of whether or not any IRQs are moved */
@@ -315,12 +329,11 @@ try_next_heaviest:
 		 * the sum of new interrupts counted for each IRQ, since they're
 		 * measured using different counters.
 		 */
-		min_bd->intrs += bi->delta_nr;
+		target->intrs += bi->delta_nr;
 		max_bd->intrs -= min_t(u64, bi->delta_nr, max_bd->intrs);
 		max_intrs = scale_intrs(max_bd->intrs, max_bd->cpu);
 
-		/* Recheck for the least-heavy CPU since it may have changed */
-		if (find_min_bd(&cpus, max_intrs, &min_bd))
+		if (should_stop_balancing(&cpus, max_intrs))
 			break;
 	}
 
