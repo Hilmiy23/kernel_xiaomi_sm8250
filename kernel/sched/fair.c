@@ -1233,16 +1233,17 @@ static inline void cancel_protect_slice(struct sched_entity *se)
 static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 {
 	struct rb_node *node = cfs_rq->tasks_timeline.rb_root.rb_node;
-	struct sched_entity *se = __pick_first_entity(cfs_rq);
+	struct sched_entity *first = __pick_first_entity(cfs_rq);
 	struct sched_entity *curr = cfs_rq->curr;
 	struct sched_entity *best = NULL;
+	struct sched_entity *se;
 
 	/*
 	 * We can safely skip eligibility check if there is only one entity
 	 * in this cfs_rq, saving some cycles.
 	 */
 	if (cfs_rq->nr_queued == 1)
-		return curr && curr->on_rq ? curr : se;
+		return curr && curr->on_rq ? curr : first;
 
 	/*
 	 * Picking the ->next buddy will affect latency but not fairness.
@@ -1261,8 +1262,8 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 		return curr;
 
 	/* Pick the leftmost entity if it's eligible */
-	if (se && entity_eligible(cfs_rq, se)) {
-		best = se;
+	if (first && entity_eligible(cfs_rq, first)) {
+		best = first;
 		goto found;
 	}
 
@@ -1297,6 +1298,14 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 found:
 	if (!best || (curr && entity_before(curr, best)))
 		best = curr;
+
+	/* Keep scheduling if the search finds no eligible entity. */
+	if (unlikely(!best)) {
+		best = first;
+		curr = cfs_rq->curr;
+		if (!best && curr && curr->on_rq)
+			best = curr;
+	}
 
 	return best;
 }
@@ -5540,12 +5549,12 @@ pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq, bool protect)
 {
 	struct sched_entity *se = pick_eevdf(cfs_rq, protect);
 
-	if (se->sched_delayed) {
+	if (se && se->sched_delayed) {
 		dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		/*
 		 * Must not reference @se again, see __block_task().
 		 */
-		return NULL;
+		return RETRY_TASK;
 	}
 	return se;
 }
@@ -9238,10 +9247,10 @@ pick:
 		goto preempt;
 
 	/*
-	 * A null nse means we dequeued a delayed task. If there are still
-	 * entities queued in cfs, check if the next one will be p.
+	 * If we dequeued a delayed task and there are still entities queued,
+	 * check if the next one will be p.
 	 */
-	if (!nse && cfs_rq->nr_queued)
+	if (nse == RETRY_TASK && cfs_rq->nr_queued)
 		goto pick;
 
 	/*
@@ -9286,8 +9295,10 @@ again:
 			goto again;
 
 		se = pick_next_entity(rq, cfs_rq, true);
-		if (!se)
+		if (se == RETRY_TASK)
 			goto again;
+		if (!se)
+			return NULL;
 		cfs_rq = group_cfs_rq(se);
 	} while (cfs_rq);
 
@@ -9306,8 +9317,12 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
 
 again:
 	p = pick_task_fair(rq);
-	if (!p)
+	if (!p) {
+		/* Avoid idle-balance retries on a stale queue count. */
+		if (unlikely(rq->cfs.h_nr_queued))
+			return NULL;
 		goto idle;
+	}
 	se = &p->se;
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
