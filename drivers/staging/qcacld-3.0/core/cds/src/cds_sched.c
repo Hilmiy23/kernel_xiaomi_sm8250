@@ -36,6 +36,7 @@
 #include <linux/spinlock.h>
 #include <linux/kthread.h>
 #include <linux/cpu.h>
+#include <linux/sched/topology.h>
 #ifdef RX_PERFORMANCE
 #include <linux/sched/types.h>
 #endif
@@ -71,13 +72,6 @@ int cds_set_mon_cpus_allowed_ptr(struct task_struct *task, unsigned long cpu)
 static int cds_ol_rx_thread(void *arg);
 static uint32_t affine_cpu;
 static QDF_STATUS cds_alloc_ol_rx_pkt_freeq(p_cds_sched_context pSchedContext);
-
-#define CDS_CORE_PER_CLUSTER (4)
-/*Maximum 2 clusters supported*/
-#define CDS_MAX_CPU_CLUSTERS 2
-
-#define CDS_CPU_CLUSTER_TYPE_LITTLE 0
-#define CDS_CPU_CLUSTER_TYPE_PERF 1
 
 static inline
 int cds_set_cpus_allowed_ptr_with_cpu(struct task_struct *task,
@@ -151,121 +145,119 @@ static void cds_rx_thread_log_cpu_affinity_change(unsigned char core_affine_cnt,
 }
 #endif
 
-/**
- * cds_sched_find_attach_cpu - find available cores and attach to required core
- * @pSchedContext:	wlan scheduler context
- * @high_throughput:	high throughput is required or not
- *
- * Find current online cores.
- * During high TPUT,
- * 1) If user INI configured cores, affine to those cores
- * 2) Otherwise perf cores.
- * 3) Otherwise to all cores.
- *
- * During low TPUT, set affinity to any core, let system decide.
- *
- * Return: 0 success
- *         1 fail
- */
-static int cds_sched_find_attach_cpu(p_cds_sched_context pSchedContext,
-	bool high_throughput)
+static void cds_select_rx_cpus(struct cpumask *mask, bool high_throughput,
+			       u8 configured_mask, int outgoing_cpu)
 {
-	unsigned char core_affine_count = 0;
-	qdf_cpu_mask new_mask;
-	unsigned long cpus;
-	struct cds_config_info *cds_cfg;
+	unsigned long min_capacity = ULONG_MAX;
+	struct cpumask online;
+	unsigned int cpu;
 
-	cds_debug("num possible cpu %d", num_possible_cpus());
-
-	qdf_cpumask_clear(&new_mask);
-
-	if (high_throughput) {
-		/* Get Online perf/pwr CPU count */
-		for_each_online_cpu(cpus) {
-			if (topology_physical_package_id(cpus) >
-							CDS_MAX_CPU_CLUSTERS) {
-				cds_err("can handle max %d clusters, returning...",
-					CDS_MAX_CPU_CLUSTERS);
-				goto err;
-			}
-
-			if (pSchedContext->conf_rx_thread_cpu_mask) {
-				if (pSchedContext->conf_rx_thread_cpu_mask &
-								(1 << cpus))
-					qdf_cpumask_set_cpu(cpus, &new_mask);
-			} else if (topology_physical_package_id(cpus) ==
-						 CDS_CPU_CLUSTER_TYPE_PERF) {
-				qdf_cpumask_set_cpu(cpus, &new_mask);
-			}
-
-			core_affine_count++;
-		}
-	} else {
-		/* Attach to all cores, let scheduler decide */
-		qdf_cpumask_setall(&new_mask);
+	if (!high_throughput) {
+		cpumask_copy(mask, cpu_possible_mask);
+		return;
 	}
 
-	cds_rx_thread_log_cpu_affinity_change(core_affine_count,
-				(int)pSchedContext->high_throughput_required,
-				&pSchedContext->rx_thread_cpu_mask,
-				&new_mask);
+	cpumask_copy(&online, cpu_online_mask);
+	/* The CPU is still online during the hotplug teardown callback. */
+	if (outgoing_cpu >= 0)
+		cpumask_clear_cpu(outgoing_cpu, &online);
 
-	if (!cpumask_equal(&pSchedContext->rx_thread_cpu_mask, &new_mask)) {
-		cds_cfg = cds_get_ini_config();
-		cpumask_copy(&pSchedContext->rx_thread_cpu_mask, &new_mask);
-		if (cds_cfg && cds_cfg->enable_dp_rx_threads)
-			dp_txrx_set_cpu_mask(cds_get_context(QDF_MODULE_ID_SOC),
-					     &new_mask);
-		else
-			cds_set_cpus_allowed_ptr_with_mask(pSchedContext->ol_rx_thread,
-							   &new_mask);
+	cpumask_clear(mask);
+	for_each_cpu(cpu, &online) {
+		if (cpu < BITS_PER_TYPE(configured_mask) &&
+		    (configured_mask & BIT(cpu)))
+			cpumask_set_cpu(cpu, mask);
 	}
+	if (!cpumask_empty(mask))
+		return;
 
-	return 0;
-err:
-	return 1;
+	/* Pick both higher capacity groups on a 4+3+1 CPU layout. */
+	for_each_possible_cpu(cpu)
+		min_capacity = min(min_capacity, arch_scale_cpu_capacity(cpu));
+
+	for_each_cpu(cpu, &online) {
+		if (arch_scale_cpu_capacity(cpu) > min_capacity)
+			cpumask_set_cpu(cpu, mask);
+	}
+	if (cpumask_empty(mask))
+		cpumask_copy(mask, &online);
 }
 
-/**
- * cds_sched_handle_cpu_hot_plug - cpu hotplug event handler
- *
- * cpu hotplug indication handler
- * will find online cores and will assign proper core based on perf requirement
- *
- * Return: 0 success
- *         1 fail
- */
-int cds_sched_handle_cpu_hot_plug(void)
+static bool cds_dp_rx_threads_enabled(void)
 {
-	p_cds_sched_context pSchedContext = get_cds_sched_ctxt();
+	const struct cds_config_info *cfg = cds_get_ini_config();
 
-	if (!pSchedContext) {
-		cds_err("invalid context");
+	return cfg && cfg->enable_dp_rx_threads;
+}
+
+/* Call with affinity_lock held. */
+static int cds_sched_set_rx_affinity(p_cds_sched_context ctx,
+				     bool high_throughput, bool uplink,
+				     int outgoing_cpu)
+{
+	bool dp = !uplink && cds_dp_rx_threads_enabled();
+	struct cpumask *old_mask;
+	struct cpumask new_mask;
+	u8 configured_mask;
+
+	configured_mask = uplink ? ctx->conf_rx_thread_ul_affinity :
+				   ctx->conf_rx_thread_cpu_mask;
+	old_mask = dp ? &ctx->dp_rx_thread_cpu_mask : &ctx->rx_thread_cpu_mask;
+	cds_select_rx_cpus(&new_mask, high_throughput, configured_mask,
+			   outgoing_cpu);
+	if (cpumask_empty(&new_mask))
 		return 1;
+
+	cds_rx_thread_log_cpu_affinity_change(num_online_cpus(),
+					      high_throughput, old_mask,
+					      &new_mask);
+
+	if (!cpumask_equal(old_mask, &new_mask)) {
+		if (dp) {
+			ol_txrx_soc_handle soc;
+			QDF_STATUS status;
+
+			soc = cds_get_context(QDF_MODULE_ID_SOC);
+			status = dp_txrx_set_cpu_mask(soc, &new_mask);
+			if (QDF_IS_STATUS_ERROR(status))
+				return 1;
+		} else if (IS_ERR_OR_NULL(ctx->ol_rx_thread) ||
+			   cds_set_cpus_allowed_ptr_with_mask(ctx->ol_rx_thread,
+							      &new_mask)) {
+			return 1;
+		}
+		cpumask_copy(old_mask, &new_mask);
 	}
 
-	if (cds_is_load_or_unload_in_progress())
-		return 0;
-
-	mutex_lock(&pSchedContext->affinity_lock);
-	if (cds_sched_find_attach_cpu(pSchedContext,
-		pSchedContext->high_throughput_required)) {
-		cds_err("handle hot plug fail");
-		mutex_unlock(&pSchedContext->affinity_lock);
-		return 1;
+	if (!dp) {
+		ctx->ol_rx_uses_ul_mask = uplink;
+		affine_cpu = 0;
 	}
-	mutex_unlock(&pSchedContext->affinity_lock);
+
 	return 0;
+}
+
+/* Call with affinity_lock held. */
+static int cds_sched_refresh_rx_affinity(p_cds_sched_context ctx,
+					 int outgoing_cpu)
+{
+	int ret = 0;
+
+	if (ctx->ol_rx_uses_ul_mask)
+		ret = cds_sched_set_rx_affinity(ctx, ctx->rx_affinity_required,
+						true, outgoing_cpu);
+	if (!ctx->ol_rx_uses_ul_mask || cds_dp_rx_threads_enabled())
+		ret |= cds_sched_set_rx_affinity(ctx,
+						ctx->high_throughput_required,
+						false, outgoing_cpu);
+	return ret;
 }
 
 void cds_sched_handle_rx_thread_affinity_req(bool high_throughput)
 {
-	p_cds_sched_context pschedcontext = get_cds_sched_ctxt();
-	unsigned long cpus;
-	qdf_cpu_mask new_mask;
-	unsigned char core_affine_count = 0;
+	p_cds_sched_context ctx = get_cds_sched_ctxt();
 
-	if (!pschedcontext || !pschedcontext->ol_rx_thread)
+	if (!ctx || IS_ERR_OR_NULL(ctx->ol_rx_thread))
 		return;
 
 	if (cds_is_load_or_unload_in_progress()) {
@@ -273,45 +265,14 @@ void cds_sched_handle_rx_thread_affinity_req(bool high_throughput)
 		return;
 	}
 
-	if (pschedcontext->rx_affinity_required == high_throughput)
-		return;
-
-	pschedcontext->rx_affinity_required = high_throughput;
-	qdf_cpumask_clear(&new_mask);
-	if (!high_throughput) {
-		/* Attach to all cores, let scheduler decide */
-		qdf_cpumask_setall(&new_mask);
-		goto affine_thread;
+	mutex_lock(&ctx->affinity_lock);
+	if (ctx->rx_affinity_required != high_throughput) {
+		if (cds_sched_set_rx_affinity(ctx, high_throughput, true, -1))
+			cds_err("Failed to set uplink RX affinity");
+		else
+			ctx->rx_affinity_required = high_throughput;
 	}
-	for_each_online_cpu(cpus) {
-		if (topology_physical_package_id(cpus) >
-		    CDS_MAX_CPU_CLUSTERS) {
-			cds_err("can handle max %d clusters ",
-				CDS_MAX_CPU_CLUSTERS);
-			return;
-		}
-		if (pschedcontext->conf_rx_thread_ul_affinity &&
-		    (pschedcontext->conf_rx_thread_ul_affinity &
-				 (1 << cpus)))
-			qdf_cpumask_set_cpu(cpus, &new_mask);
-
-		core_affine_count++;
-	}
-
-affine_thread:
-	cds_rx_thread_log_cpu_affinity_change(
-		core_affine_count,
-		(int)pschedcontext->rx_affinity_required,
-		&pschedcontext->rx_thread_cpu_mask,
-		&new_mask);
-
-	mutex_lock(&pschedcontext->affinity_lock);
-	if (!cpumask_equal(&pschedcontext->rx_thread_cpu_mask, &new_mask)) {
-		cpumask_copy(&pschedcontext->rx_thread_cpu_mask, &new_mask);
-		cds_set_cpus_allowed_ptr_with_mask(pschedcontext->ol_rx_thread,
-						   &new_mask);
-	}
-	mutex_unlock(&pschedcontext->affinity_lock);
+	mutex_unlock(&ctx->affinity_lock);
 }
 
 /**
@@ -340,39 +301,30 @@ int cds_sched_handle_throughput_req(bool high_tput_required)
 
 	mutex_lock(&pSchedContext->affinity_lock);
 	if (pSchedContext->high_throughput_required != high_tput_required) {
-		pSchedContext->high_throughput_required = high_tput_required;
-		if (cds_sched_find_attach_cpu(pSchedContext,
-					      high_tput_required)) {
+		if (cds_sched_set_rx_affinity(pSchedContext, high_tput_required,
+					      false, -1)) {
 			mutex_unlock(&pSchedContext->affinity_lock);
 			return 1;
 		}
+		pSchedContext->high_throughput_required = high_tput_required;
 	}
 	mutex_unlock(&pSchedContext->affinity_lock);
 	return 0;
 }
 
-/**
- * cds_cpu_hotplug_multi_cluster() - calls the multi-cluster hotplug handler,
- *	when on a multi-cluster platform
- *
- * Return: QDF_STATUS
- */
-static QDF_STATUS cds_cpu_hotplug_multi_cluster(void)
+static bool cds_cpu_hotplug_has_rx_groups(void)
 {
-	int cpus;
-	unsigned int multi_cluster = 0;
+	unsigned int first = cpumask_first(cpu_possible_mask);
+	unsigned long capacity = arch_scale_cpu_capacity(first);
+	unsigned int cpu;
 
-	for_each_online_cpu(cpus) {
-		multi_cluster = topology_physical_package_id(cpus);
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) != capacity ||
+		    topology_physical_package_id(cpu) > 0)
+			return true;
 	}
 
-	if (!multi_cluster)
-		return QDF_STATUS_E_NOSUPPORT;
-
-	if (cds_sched_handle_cpu_hot_plug())
-		return QDF_STATUS_E_FAILURE;
-
-	return QDF_STATUS_SUCCESS;
+	return false;
 }
 
 /**
@@ -388,22 +340,31 @@ static void __cds_cpu_hotplug_notify(uint32_t cpu, bool cpu_up)
 	p_cds_sched_context pSchedContext = get_cds_sched_ctxt();
 	int i;
 
-	if (!pSchedContext || !pSchedContext->ol_rx_thread)
+	if (!pSchedContext || IS_ERR_OR_NULL(pSchedContext->ol_rx_thread))
 		return;
 
 	if (cds_is_load_or_unload_in_progress() || cds_is_driver_recovering())
 		return;
 
+	mutex_lock(&pSchedContext->affinity_lock);
 	cds_debug("'%s' event on CPU %u (of %d); Currently affine to CPU %u",
 		  cpu_up ? "Up" : "Down", cpu, num_possible_cpus(), affine_cpu);
 
-	/* try multi-cluster scheduling first */
-	if (QDF_IS_STATUS_SUCCESS(cds_cpu_hotplug_multi_cluster()))
-		return;
+	if (pSchedContext->high_throughput_required ||
+	    pSchedContext->rx_affinity_required || cds_cpu_hotplug_has_rx_groups()) {
+		if (!cpu_up && affine_cpu && cpu == affine_cpu) {
+			affine_cpu = 0;
+			cpumask_clear(&pSchedContext->rx_thread_cpu_mask);
+		}
+		if (cds_sched_refresh_rx_affinity(pSchedContext,
+						 cpu_up ? -1 : (int)cpu))
+			cds_err("Failed to update RX affinity on CPU hotplug");
+		goto unlock;
+	}
 
 	if (cpu_up) {
 		if (affine_cpu != 0)
-			return;
+			goto unlock;
 
 		for_each_online_cpu(i) {
 			if (i == 0)
@@ -413,11 +374,12 @@ static void __cds_cpu_hotplug_notify(uint32_t cpu, bool cpu_up)
 		}
 	} else {
 		if (cpu != affine_cpu)
-			return;
+			goto unlock;
 
 		affine_cpu = 0;
+		cpumask_clear(&pSchedContext->rx_thread_cpu_mask);
 		for_each_online_cpu(i) {
-			if (i == 0)
+			if (i == 0 || i == cpu)
 				continue;
 			pref_cpu = i;
 			break;
@@ -425,12 +387,16 @@ static void __cds_cpu_hotplug_notify(uint32_t cpu, bool cpu_up)
 	}
 
 	if (pref_cpu == 0)
-		return;
+		goto unlock;
 
-	if (pSchedContext->ol_rx_thread &&
-	    !cds_set_cpus_allowed_ptr_with_cpu(pSchedContext->ol_rx_thread,
-					       pref_cpu))
+	if (!cds_set_cpus_allowed_ptr_with_cpu(pSchedContext->ol_rx_thread,
+					      pref_cpu)) {
 		affine_cpu = pref_cpu;
+		cpumask_copy(&pSchedContext->rx_thread_cpu_mask,
+			     cpumask_of(pref_cpu));
+	}
+unlock:
+	mutex_unlock(&pSchedContext->affinity_lock);
 }
 
 /**

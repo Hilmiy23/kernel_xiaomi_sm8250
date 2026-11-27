@@ -210,8 +210,10 @@ typedef struct _cds_sched_context {
 	/* affinity lock */
 	struct mutex affinity_lock;
 
-	/* Saved rx thread CPU affinity */
+	/* Saved OL and DP RX thread CPU affinities */
 	struct cpumask rx_thread_cpu_mask;
+	struct cpumask dp_rx_thread_cpu_mask;
+	bool ol_rx_uses_ul_mask;
 
 	/* CPU affinity bitmask */
 	uint8_t conf_rx_thread_cpu_mask;
@@ -308,7 +310,6 @@ struct cds_context {
    Function declarations and documenation
    ---------------------------------------------------------------------------*/
 #ifdef QCA_CONFIG_SMP
-int cds_sched_handle_cpu_hot_plug(void);
 int cds_sched_handle_throughput_req(bool high_tput_required);
 
 /**
