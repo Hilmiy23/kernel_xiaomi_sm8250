@@ -11,6 +11,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/device.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -165,15 +166,15 @@ void arch_set_min_freq_scale(const struct cpumask *cpus,
 	if (WARN_ON_ONCE(!max_freq))
 		return;
 
-	scale = (min_freq * per_cpu(cpu_scale, cpumask_any(cpus))) / max_freq;
+	scale = div64_ul((u64)min_freq << SCHED_CAPACITY_SHIFT, max_freq);
 
 	for_each_cpu(i, cpus)
-		per_cpu(arch_min_freq_scale, i) = scale;
+		WRITE_ONCE(per_cpu(arch_min_freq_scale, i), scale);
 }
 
 void topology_set_cpu_scale(unsigned int cpu, unsigned long capacity)
 {
-	per_cpu(cpu_scale, cpu) = capacity;
+	WRITE_ONCE(per_cpu(cpu_scale, cpu), capacity);
 }
 
 DEFINE_PER_CPU(unsigned long, thermal_pressure);

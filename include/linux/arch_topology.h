@@ -7,6 +7,7 @@
 
 #include <linux/types.h>
 #include <linux/percpu.h>
+#include <linux/sched.h>
 
 void topology_normalize_cpu_scale(void);
 int topology_update_cpu_topology(void);
@@ -20,7 +21,7 @@ struct sched_domain;
 static inline
 unsigned long topology_get_cpu_scale(int cpu)
 {
-	return per_cpu(cpu_scale, cpu);
+	return READ_ONCE(per_cpu(cpu_scale, cpu));
 }
 
 void topology_set_cpu_scale(unsigned int cpu, unsigned long capacity);
@@ -53,7 +54,9 @@ DECLARE_PER_CPU(unsigned long, arch_min_freq_scale);
 
 static inline unsigned long topology_get_min_freq_scale(int cpu)
 {
-	return per_cpu(arch_min_freq_scale, cpu);
+	unsigned long scale = READ_ONCE(per_cpu(arch_min_freq_scale, cpu));
+
+	return (scale * topology_get_cpu_scale(cpu)) >> SCHED_CAPACITY_SHIFT;
 }
 
 bool topology_scale_freq_invariant(void);
