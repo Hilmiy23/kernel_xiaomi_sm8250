@@ -231,6 +231,26 @@ unsigned int cpufreq_generic_get(unsigned int cpu)
 }
 EXPORT_SYMBOL_GPL(cpufreq_generic_get);
 
+static struct cpufreq_policy *__cpufreq_cpu_get(unsigned int cpu, bool related)
+{
+	struct cpufreq_policy *policy = NULL;
+	unsigned long flags;
+
+	if (cpu >= nr_cpu_ids)
+		return NULL;
+
+	read_lock_irqsave(&cpufreq_driver_lock, flags);
+	if (cpufreq_driver) {
+		policy = related ? per_cpu(cpufreq_cpu_data, cpu) :
+			 cpufreq_cpu_get_raw(cpu);
+		if (policy)
+			kobject_get(&policy->kobj);
+	}
+	read_unlock_irqrestore(&cpufreq_driver_lock, flags);
+
+	return policy;
+}
+
 /**
  * cpufreq_cpu_get: returns policy for a cpu and marks it busy.
  *
@@ -246,27 +266,15 @@ EXPORT_SYMBOL_GPL(cpufreq_generic_get);
  */
 struct cpufreq_policy *cpufreq_cpu_get(unsigned int cpu)
 {
-	struct cpufreq_policy *policy = NULL;
-	unsigned long flags;
-
-	if (cpu >= nr_cpu_ids)
-		return NULL;
-
-	/* get the cpufreq driver */
-	read_lock_irqsave(&cpufreq_driver_lock, flags);
-
-	if (cpufreq_driver) {
-		/* get the CPU */
-		policy = cpufreq_cpu_get_raw(cpu);
-		if (policy)
-			kobject_get(&policy->kobj);
-	}
-
-	read_unlock_irqrestore(&cpufreq_driver_lock, flags);
-
-	return policy;
+	return __cpufreq_cpu_get(cpu, false);
 }
 EXPORT_SYMBOL_GPL(cpufreq_cpu_get);
+
+/* Like cpufreq_cpu_get(), but includes offline policy members. */
+struct cpufreq_policy *cpufreq_cpu_get_related(unsigned int cpu)
+{
+	return __cpufreq_cpu_get(cpu, true);
+}
 
 /**
  * cpufreq_cpu_put: Decrements the usage count of a policy
@@ -1272,10 +1280,13 @@ static int cpufreq_online(unsigned int cpu)
 		policy->user_policy.min = policy->min;
 		policy->user_policy.max = policy->max;
 
-		for_each_cpu(j, policy->related_cpus) {
+		write_lock_irqsave(&cpufreq_driver_lock, flags);
+		for_each_cpu(j, policy->related_cpus)
 			per_cpu(cpufreq_cpu_data, j) = policy;
+		write_unlock_irqrestore(&cpufreq_driver_lock, flags);
+
+		for_each_cpu(j, policy->related_cpus)
 			add_cpu_dev_symlink(policy, j);
-		}
 	} else {
 		policy->min = policy->user_policy.min;
 		policy->max = policy->user_policy.max;

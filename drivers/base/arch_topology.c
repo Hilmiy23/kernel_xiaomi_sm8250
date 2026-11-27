@@ -229,6 +229,8 @@ static ssize_t cpu_capacity_store(struct device *dev,
 				  size_t count)
 {
 	struct cpu *cpu = container_of(dev, struct cpu, dev);
+	struct cpufreq_policy *policy;
+	const struct cpumask *cpus;
 	int this_cpu = cpu->dev.id;
 	int i;
 	unsigned long new_capacity;
@@ -240,13 +242,20 @@ static ssize_t cpu_capacity_store(struct device *dev,
 	ret = kstrtoul(buf, 0, &new_capacity);
 	if (ret)
 		return ret;
-	if (new_capacity > SCHED_CAPACITY_SCALE)
+	if (!new_capacity || new_capacity > SCHED_CAPACITY_SCALE)
 		return -EINVAL;
 
+	/* A shared cache can span CPUs in different frequency policies. */
+	policy = cpufreq_cpu_get_related(this_cpu);
+	cpus = policy ? policy->related_cpus : cpumask_of(this_cpu);
+
 	mutex_lock(&cpu_scale_mutex);
-	for_each_cpu(i, &cpu_topology[this_cpu].core_sibling)
+	for_each_cpu(i, cpus)
 		topology_set_cpu_scale(i, new_capacity);
 	mutex_unlock(&cpu_scale_mutex);
+
+	if (policy)
+		cpufreq_cpu_put(policy);
 
 	schedule_work(&update_topology_flags_work);
 
