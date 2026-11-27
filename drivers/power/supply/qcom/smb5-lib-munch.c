@@ -554,7 +554,7 @@ static const struct apsd_result *smblib_get_apsd_result(struct smb_charger *chg)
 	u8 apsd_stat, stat;
 	const struct apsd_result *result = &smblib_apsd_results[UNKNOWN];
 
-	if(chg->hvdcp_det_lock == true) {
+	if (READ_ONCE(chg->hvdcp_det_lock)) {
 		result = &smblib_apsd_results[DCP];
 		smblib_dbg(chg, PR_OEM, "hold apsd result to DCP for bootup pd check!\n");
 		return result;
@@ -8589,9 +8589,9 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->charger_type_recheck);
 		flush_delayed_work(&chg->after_ffc_chg_dis_work);
 		cancel_delayed_work(&chg->after_ffc_chg_en_work);
-		cancel_delayed_work(&chg->slow_pd_wa_work);
-		chg->hvdcp_det_lock = false;
-		__pm_relax(&chg->slow_pd_wa_wakelock);
+		cancel_delayed_work_sync(&chg->slow_pd_wa_work);
+		WRITE_ONCE(chg->hvdcp_det_lock, false);
+		vote(chg->awake_votable, SLOW_PD_VOTER, false, 0);
 		if (chg->cc_un_compliant_detected) {
 			smblib_hvdcp_detect_enable(chg, false);
 			chg->cc_un_compliant_detected = false;
@@ -9426,18 +9426,17 @@ static void determine_thermal_current(struct smb_charger *chg)
 
 static void smblib_slow_pd_wa(struct work_struct *work)
 {
-	struct smb_charger *chg = container_of(work, struct smb_charger, slow_pd_wa_work.work);
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					       slow_pd_wa_work.work);
 
-	smblib_err(chg,"slow pd wa work enter\n");
-	if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_DCP) {
+	WRITE_ONCE(chg->hvdcp_det_lock, false);
+	if (READ_ONCE(chg->vbus_rising) && !READ_ONCE(chg->pd_active) &&
+	    READ_ONCE(chg->real_charger_type) == POWER_SUPPLY_TYPE_USB_DCP) {
 		smblib_hvdcp_detect_enable(chg, true);
-		smblib_err(chg,"check slow PD workaround\n");
 		smblib_rerun_apsd(chg);
-		chg->hvdcp_det_lock = false;
 	}
 
-	__pm_relax(&chg->slow_pd_wa_wakelock);
-	return;
+	vote(chg->awake_votable, SLOW_PD_VOTER, false, 0);
 }
 
 #define QC_WAIT_PD_CONN_TIME_S		20
@@ -9445,7 +9444,7 @@ static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 {
 	const struct apsd_result *apsd_result;
 	struct timespec time;
-	int recheck_time = 0;
+	unsigned long delay;
 
 	if (!rising)
 		return;
@@ -9453,14 +9452,15 @@ static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 	apsd_result = smblib_update_usb_type(chg);
 
 	get_monotonic_boottime(&time);
-	if (time.tv_sec < QC_WAIT_PD_CONN_TIME_S && apsd_result->pst == POWER_SUPPLY_TYPE_USB_DCP && chg->hvdcp_det_lock == false) {
-		if (!chg->slow_pd_wa_wakelock.active) {
-			__pm_stay_awake(&chg->slow_pd_wa_wakelock);
-			chg->hvdcp_det_lock = true;
-			smblib_err(chg, "boot_time %ld, wait pd update status\n", time.tv_sec);
-			smblib_hvdcp_detect_enable(chg, false);
-			recheck_time = (QC_WAIT_PD_CONN_TIME_S - time.tv_sec) * 1000;
-		}
+	if (time.tv_sec < QC_WAIT_PD_CONN_TIME_S &&
+	    READ_ONCE(chg->vbus_rising) &&
+	    apsd_result->pst == POWER_SUPPLY_TYPE_USB_DCP &&
+	    !READ_ONCE(chg->hvdcp_det_lock)) {
+		vote(chg->awake_votable, SLOW_PD_VOTER, true, 0);
+		WRITE_ONCE(chg->hvdcp_det_lock, true);
+		smblib_hvdcp_detect_enable(chg, false);
+		delay = (QC_WAIT_PD_CONN_TIME_S - time.tv_sec) * HZ;
+		schedule_delayed_work(&chg->slow_pd_wa_work, delay);
 	}
 
 	update_sw_icl_max(chg, apsd_result->pst);
@@ -9481,11 +9481,6 @@ static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 
 	determine_thermal_current(chg);
 
-	if(chg->hvdcp_det_lock) {
-		schedule_delayed_work(&chg->slow_pd_wa_work, msecs_to_jiffies(recheck_time));
-		//chg->hvdcp_det_lock = false;
-	}
-
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: apsd-done rising; %s detected\n",
 		   apsd_result->name);
 }
@@ -9504,7 +9499,7 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 	if (chg->pd_active)
 		return IRQ_HANDLED;
 
-	if (chg->hvdcp_det_lock == true)
+	if (READ_ONCE(chg->hvdcp_det_lock))
 		return IRQ_HANDLED;
 
 	rc = smblib_read(chg, APSD_STATUS_REG, &stat);
@@ -12717,8 +12712,6 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->clean_cp_to_sw_work, smblib_clean_cp_to_sw_work);
 	INIT_DELAYED_WORK(&chg->check_init_boot, smb_check_init_boot);
 	INIT_DELAYED_WORK(&chg->slow_pd_wa_work, smblib_slow_pd_wa);
-	wakeup_source_add(&chg->slow_pd_wa_wakelock);
-	chg->hvdcp_det_lock = false;
 
 	if (chg->wa_flags & CHG_TERMINATION_WA) {
 		INIT_WORK(&chg->chg_termination_work,
@@ -12909,6 +12902,8 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->cc_un_compliant_charge_work);
 		cancel_delayed_work_sync(&chg->step_charge_notify_work);
 		cancel_delayed_work_sync(&chg->clean_cp_to_sw_work);
+		cancel_delayed_work_sync(&chg->slow_pd_wa_work);
+		vote(chg->awake_votable, SLOW_PD_VOTER, false, 0);
 
 		power_supply_unreg_notifier(&chg->nb);
 		smblib_destroy_votables(chg);

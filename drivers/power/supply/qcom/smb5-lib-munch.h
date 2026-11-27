@@ -64,6 +64,7 @@ enum print_reason {
 #define WBC_VOTER			"WBC_VOTER"
 #define HW_LIMIT_VOTER			"HW_LIMIT_VOTER"
 #define CHG_AWAKE_VOTER			"CHG_AWAKE_VOTER"
+#define SLOW_PD_VOTER			"SLOW_PD_VOTER"
 #define DC_AWAKE_VOTER			"DC_AWAKE_VOTER"
 #define DC_PLUGOUT_WIRELESS_VOTER	"DC_PLUGOUT_WIRELESS_VOTER"
 #define PL_SMB_EN_VOTER			"PL_SMB_EN_VOTER"
@@ -693,8 +694,7 @@ struct smb_charger {
 	struct delayed_work	pr_swap_detach_work;
 	struct delayed_work	reg_work;
 	struct delayed_work	thermal_setting_work;
-	struct delayed_work slow_pd_wa_work;
-	struct wakeup_source slow_pd_wa_wakelock;
+	struct delayed_work	slow_pd_wa_work;
 	bool			hvdcp_det_lock;
 
 #ifndef CONFIG_FUEL_GAUGE_BQ27Z561_MUNCH

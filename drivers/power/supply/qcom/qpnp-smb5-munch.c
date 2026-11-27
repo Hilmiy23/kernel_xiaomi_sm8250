@@ -4876,8 +4876,10 @@ static int smb5_request_interrupts(struct smb5 *chip)
 		of_property_for_each_string(child, "interrupt-names",
 					    prop, name) {
 			rc = smb5_request_interrupt(chip, child, name);
-			if (rc < 0)
+			if (rc < 0) {
+				of_node_put(child);
 				return rc;
+			}
 		}
 	}
 
@@ -4905,6 +4907,9 @@ static void smb5_free_interrupts(struct smb_charger *chg)
 
 			devm_free_irq(chg->dev, smb5_irqs[i].irq,
 						smb5_irqs[i].irq_data);
+			smb5_irqs[i].irq = 0;
+			smb5_irqs[i].irq_data = NULL;
+			smb5_irqs[i].enabled = false;
 		}
 	}
 }
@@ -5263,7 +5268,7 @@ static int smb5_probe(struct platform_device *pdev)
 	rc = smb5_request_interrupts(chip);
 	if (rc < 0) {
 		pr_err("Couldn't request interrupts rc=%d\n", rc);
-		goto cleanup;
+		goto free_irq;
 	}
 
 	rc = smb5_post_init(chip);
@@ -5295,6 +5300,7 @@ free_irq:
 	smb5_free_interrupts(chg);
 cleanup:
 	smblib_deinit(chg);
+	device_init_wakeup(chg->dev, false);
 	platform_set_drvdata(pdev, NULL);
 
 	return rc;
@@ -5311,6 +5317,7 @@ static int smb5_remove(struct platform_device *pdev)
 
 	smb5_free_interrupts(chg);
 	smblib_deinit(chg);
+	device_init_wakeup(chg->dev, false);
 	sysfs_remove_groups(&chg->dev->kobj, smb5_groups);
 	platform_set_drvdata(pdev, NULL);
 
