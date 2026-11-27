@@ -939,8 +939,7 @@ int blk_queue_enter(struct request_queue *q, blk_mq_req_flags_t flags)
 			 * responsible for ensuring that that counter is
 			 * globally visible before the queue is unfrozen.
 			 */
-			if ((pm && queue_rpm_status(q) != RPM_SUSPENDED) ||
-			    !blk_queue_pm_only(q)) {
+			if (blk_pm_request_allowed(q, pm)) {
 				success = true;
 			} else {
 				percpu_ref_put(&q->q_usage_counter);

@@ -5,17 +5,26 @@
 
 #include <linux/pm_runtime.h>
 
-#ifdef CONFIG_PM
-static inline int blk_pm_resume_queue(const bool pm, struct request_queue *q)
+static inline bool blk_pm_request_allowed(struct request_queue *q, bool pm)
 {
-	if (!q->dev || !blk_queue_pm_only(q))
-		return 1;	/* Nothing to do */
-	if (pm && q->rpm_status != RPM_SUSPENDED)
-		return 1;	/* Request allowed */
-	pm_request_resume(q->dev);
-	return 0;
+	return (pm && queue_rpm_status(q) != RPM_SUSPENDED) ||
+		!blk_queue_pm_only(q);
 }
 
+static inline bool blk_pm_resume_queue(bool pm, struct request_queue *q)
+{
+	if (blk_pm_request_allowed(q, pm))
+		return true;
+
+#ifdef CONFIG_PM
+	/* SCSI can quiesce a queue that has no runtime PM device. */
+	if (q->dev)
+		pm_request_resume(q->dev);
+#endif
+	return false;
+}
+
+#ifdef CONFIG_PM
 static inline void blk_pm_mark_last_busy(struct request *rq)
 {
 	if (rq->q->dev && !(rq->rq_flags & RQF_PM))
@@ -55,11 +64,6 @@ static inline void blk_pm_put_request(struct request *rq)
 	}
 }
 #else
-static inline int blk_pm_resume_queue(const bool pm, struct request_queue *q)
-{
-	return 1;
-}
-
 static inline void blk_pm_mark_last_busy(struct request *rq)
 {
 }
