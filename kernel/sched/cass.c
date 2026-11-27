@@ -32,6 +32,7 @@ struct cass_cpu_cand {
 	unsigned int nr_running;
 	unsigned long cap;
 	unsigned long cap_max;
+	unsigned long cap_uclamp;
 	unsigned long cap_no_therm;
 	unsigned long cap_orig;
 	unsigned long eff_util;
@@ -116,8 +117,8 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	long res;
 
 	/* Honor uclamp even when neither CPU can reach the minimum. */
-	if ((a->cap_max < uc_min || b->cap_max < uc_min) &&
-	    cass_cmp(a->cap_max, b->cap_max))
+	if ((a->cap_uclamp < uc_min || b->cap_uclamp < uc_min) &&
+	    cass_cmp(a->cap_uclamp, b->cap_uclamp))
 		goto done;
 
 	/* Prefer the CPU that's not overloaded */
@@ -245,12 +246,14 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		curr->cap_max =
 			max(capacity_limit_of(cpu, thermal_load_avg(rq)), 1UL);
 
-		/* Use the same task fitness rules as the idle load balancer. */
-		curr->fits = util_fits_cpu(p_util, uc_min, uc_max, cpu) > 0;
+		/* Use the fitness ceiling to rank boosted tasks. */
+		curr->cap_uclamp = 0;
+		curr->fits = __util_fits_cpu(p_util, uc_min, uc_max, cpu,
+					     &curr->cap_uclamp) > 0;
 
 		/* Prefer the CPU that more closely meets the uclamp minimum */
-		if (best && curr->cap_max < uc_min &&
-		    curr->cap_max < best->cap_max)
+		if (best && curr->cap_uclamp < uc_min &&
+		    curr->cap_uclamp < best->cap_uclamp)
 			continue;
 
 		/*

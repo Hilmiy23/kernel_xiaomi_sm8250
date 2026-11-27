@@ -4819,10 +4819,10 @@ bias_to_this_cpu(struct task_struct *p, int cpu, int start_cpu)
 	return base_test && start_cap_test;
 }
 
-static inline int util_fits_cpu(unsigned long util,
-				unsigned long uclamp_min,
-				unsigned long uclamp_max,
-				int cpu)
+static inline int __util_fits_cpu(unsigned long util,
+				  unsigned long uclamp_min,
+				  unsigned long uclamp_max,
+				  int cpu, unsigned long *uclamp_capacity)
 {
 	unsigned long capacity_orig, capacity_orig_thermal;
 	unsigned long capacity = capacity_of(cpu);
@@ -4863,6 +4863,8 @@ static inline int util_fits_cpu(unsigned long util,
 	capacity_orig = capacity_orig_of(cpu);
 	capacity_orig_thermal =
 		capacity_limit_of(cpu, arch_scale_thermal_pressure(cpu));
+	if (uclamp_capacity)
+		*uclamp_capacity = capacity_orig_thermal;
 
 	/*
 	 * We want to force a task to fit a cpu as implied by uclamp_max.
@@ -4941,6 +4943,12 @@ static inline int util_fits_cpu(unsigned long util,
 		return -1;
 
 	return fits;
+}
+
+static inline int util_fits_cpu(unsigned long util, unsigned long uclamp_min,
+				unsigned long uclamp_max, int cpu)
+{
+	return __util_fits_cpu(util, uclamp_min, uclamp_max, cpu, NULL);
 }
 
 static inline int task_fits_cpu(struct task_struct *p, int cpu)
