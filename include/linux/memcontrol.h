@@ -709,14 +709,11 @@ static inline unsigned long lruvec_page_state(struct lruvec *lruvec,
 	return x;
 }
 
-static inline void __mod_lruvec_state(struct lruvec *lruvec,
-				      enum node_stat_item idx, int val)
+static inline void __mod_memcg_lruvec_state(struct lruvec *lruvec,
+					    enum node_stat_item idx, int val)
 {
 	struct mem_cgroup_per_node *pn;
 	long x;
-
-	/* Update node */
-	__mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
 
 	if (mem_cgroup_disabled())
 		return;
@@ -735,6 +732,13 @@ static inline void __mod_lruvec_state(struct lruvec *lruvec,
 	__this_cpu_write(pn->lruvec_stat_cpu->count[idx], x);
 }
 
+static inline void __mod_lruvec_state(struct lruvec *lruvec,
+				      enum node_stat_item idx, int val)
+{
+	__mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
+	__mod_memcg_lruvec_state(lruvec, idx, val);
+}
+
 static inline void mod_lruvec_state(struct lruvec *lruvec,
 				    enum node_stat_item idx, int val)
 {
@@ -742,6 +746,16 @@ static inline void mod_lruvec_state(struct lruvec *lruvec,
 
 	local_irq_save(flags);
 	__mod_lruvec_state(lruvec, idx, val);
+	local_irq_restore(flags);
+}
+
+static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+					       enum node_stat_item idx, int val)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	__mod_memcg_lruvec_state(lruvec, idx, val);
 	local_irq_restore(flags);
 }
 
@@ -1181,6 +1195,11 @@ static inline void mod_lruvec_state(struct lruvec *lruvec,
 				    enum node_stat_item idx, int val)
 {
 	mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
+}
+
+static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+					       enum node_stat_item idx, int val)
+{
 }
 
 static inline void __mod_lruvec_page_state(struct page *page,
