@@ -6014,7 +6014,7 @@ static inline void ufshcd_hba_stop(struct ufs_hba *hba, bool can_sleep)
  */
 static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
-	int retry;
+	int ret, retry;
 
 	/*
 	 * msleep of 1 and 5 used in this function might result in msleep(20),
@@ -6029,7 +6029,9 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* UniPro link is disabled at this point */
 	ufshcd_set_link_off(hba);
 
-	ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	if (ret)
+		return ret;
 
 	/* start controller initialization sequence */
 	ufshcd_hba_start(hba);
@@ -6073,7 +6075,9 @@ static int ufshcd_hba_enable(struct ufs_hba *hba)
 
 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
 		ufshcd_set_link_off(hba);
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* enable UIC related interrupts */
 		ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
@@ -10144,23 +10148,23 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 			 * To keep link active, both device ref clock and unipro
 			 * clock should be kept ON.
 			 */
-			if (keep_link_active &&
+			if (!on && keep_link_active &&
 			    (!strcmp(clki->name, "ref_clk") ||
 			     !strcmp(clki->name, "core_clk_unipro")))
 				continue;
 
-			clk_state_changed = on ^ clki->enabled;
+			clk_state_changed |= on ^ clki->enabled;
 			if (on && !clki->enabled) {
 				ret = clk_prepare_enable(clki->clk);
 				if (ret) {
 					dev_err(hba->dev, "%s: %s prepare enable failed, %d\n",
 						__func__, clki->name, ret);
-					goto out;
+					goto disable_prepared;
 				}
 			} else if (!on && clki->enabled) {
 				clk_disable_unprepare(clki->clk);
+				clki->enabled = false;
 			}
-			clki->enabled = on;
 			dev_dbg(hba->dev, "%s: clk: %s %sabled\n", __func__,
 					clki->name, on ? "en" : "dis");
 		}
@@ -10174,7 +10178,12 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 	if (on) {
 		ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
 		if (ret)
-			return ret;
+			goto disable_prepared;
+
+		list_for_each_entry(clki, head, list) {
+			if (!IS_ERR_OR_NULL(clki->clk))
+				clki->enabled = true;
+		}
 	}
 
 	/*
@@ -10185,15 +10194,7 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 		ret = ufshcd_vops_set_bus_vote(hba, on);
 
 out:
-	if (ret) {
-		if (on)
-			/* Can't do much if this fails */
-			(void) ufshcd_vops_set_bus_vote(hba, false);
-		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
-				clk_disable_unprepare(clki->clk);
-		}
-	} else if (!ret && on) {
+	if (!ret && on) {
 		ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 		hba->clk_gating.state = CLKS_ON;
 		trace_ufshcd_clk_gating(dev_name(hba->dev),
@@ -10203,11 +10204,21 @@ out:
 		ufshcd_vops_update_sec_cfg(hba, true);
 	}
 
+trace:
 	if (clk_state_changed)
 		trace_ufshcd_profile_clk_gating(dev_name(hba->dev),
 			(on ? "on" : "off"),
 			ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 	return ret;
+
+disable_prepared:
+	/* Only clocks prepared by this call need to be disabled. */
+	list_for_each_entry_continue_reverse(clki, head, list) {
+		if (!IS_ERR_OR_NULL(clki->clk) && !clki->enabled)
+			clk_disable_unprepare(clki->clk);
+	}
+	ufshcd_vops_set_bus_vote(hba, false);
+	goto trace;
 }
 
 static int ufshcd_enable_clocks(struct ufs_hba *hba)

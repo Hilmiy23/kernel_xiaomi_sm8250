@@ -305,10 +305,12 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	}
 
 	ret = ufs_qcom_phy_is_pcs_ready(phy);
-	if (ret)
+	if (ret) {
 		dev_err(hba->dev,
 			"%s: is_physical_coding_sublayer_ready() failed, ret = %d\n",
 			__func__, ret);
+		goto out;
+	}
 
 	ufs_qcom_select_unipro_mode(host);
 
@@ -401,7 +403,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	switch (status) {
 	case PRE_CHANGE:
 		ufs_qcom_force_mem_config(hba);
-		ufs_qcom_power_up_sequence(hba);
+		err = ufs_qcom_power_up_sequence(hba);
+		if (err)
+			break;
 		/*
 		 * The PHY PLL output is the source of tx/rx lane symbol
 		 * clocks, hence, enable the lane clocks only after PHY
@@ -1597,14 +1601,15 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	if (on && (status == POST_CHANGE)) {
 		if (!host->is_phy_pwr_on) {
 			err = phy_power_on(host->generic_phy);
+			if (err)
+				return err;
 			host->is_phy_pwr_on = true;
 		}
 		/* enable the device ref clock for HS mode*/
 		if (ufshcd_is_hs_mode(&hba->pwr_info))
 			ufs_qcom_dev_ref_clk_ctrl(host, true);
 
-		if (!err)
-			atomic_set(&host->clks_on, on);
+		atomic_set(&host->clks_on, on);
 
 	} else if (!on && (status == PRE_CHANGE)) {
 		if (!ufs_qcom_is_link_active(hba)) {
@@ -1867,14 +1872,16 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	err = ufs_qcom_parse_reg_info(host, "qcom,vddp-ref-clk",
 				      &host->vddp_ref_clk);
 
-	phy_init(host->generic_phy);
+	err = phy_init(host->generic_phy);
+	if (err)
+		goto out_unregister_bus;
 
 	if (host->vddp_ref_clk) {
 		err = ufs_qcom_enable_vreg(dev, host->vddp_ref_clk);
 		if (err) {
 			dev_err(dev, "%s: failed enabling ref clk supply: %d\n",
 				__func__, err);
-			goto out_unregister_bus;
+			goto out_phy_exit;
 		}
 	}
 
@@ -1894,14 +1901,16 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		goto out_set_load_vccq_parent;
 
 	ufs_qcom_parse_lpm(host);
-	if (host->disable_lpm)
-		pm_runtime_forbid(host->hba->dev);
-
 	ufs_qcom_set_caps(hba);
 	ufs_qcom_advertise_quirks(hba);
 
 	ufs_qcom_set_bus_vote(hba, true);
-	ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	if (err)
+		goto out_set_load_vccq_parent;
+
+	if (host->disable_lpm)
+		pm_runtime_forbid(host->hba->dev);
 
 	host->dbg_print_en |= UFS_QCOM_DEFAULT_DBG_PRINT_EN;
 	ufs_qcom_get_default_testbus_cfg(host);
@@ -1924,8 +1933,9 @@ out_set_load_vccq_parent:
 out_disable_vddp:
 	if (host->vddp_ref_clk)
 		ufs_qcom_disable_vreg(dev, host->vddp_ref_clk);
-out_unregister_bus:
+out_phy_exit:
 	phy_exit(host->generic_phy);
+out_unregister_bus:
 	msm_bus_scale_unregister_client(host->bus_vote.client_handle);
 out_variant_clear:
 	devm_kfree(dev, host);
