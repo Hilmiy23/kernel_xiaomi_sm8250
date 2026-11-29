@@ -10906,7 +10906,9 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		 * ufshcd_reset_and_restore() should have already
 		 * set the link state as active
 		 */
-		if (ret || !ufshcd_is_link_active(hba))
+		if (!ret && !ufshcd_is_link_active(hba))
+			ret = -ENOLINK;
+		if (ret)
 			goto vendor_suspend;
 		/* mark link state as hibern8 exited */
 		if (ufshcd_is_hibern8_on_idle_allowed(hba))
@@ -10919,25 +10921,15 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ret = ufshcd_set_dev_pwr_mode(hba, UFS_ACTIVE_PWR_MODE);
 		if (ret) {
 			/*
-			 * In the case of SSU timeout, err_handler must have
-			 * recovered the uic link and dev state to active so
-			 * we can proceed after checking the link and
-			 * dev state.
+			 * Recovery from an SSU timeout may have brought the
+			 * device and link back to active power mode.
 			 */
-			if (ufshcd_is_ufs_dev_active(hba) &&
-			    ufshcd_is_link_active(hba))
-				ret = 0;
-
-			else if ((work_pending(&hba->eh_work)) ||
-				ufshcd_eh_in_progress(hba)) {
-				flush_work(&hba->eh_work);
-				ret = 0;
-				dev_info(hba->dev, "dev pwr mode=%d, UIC link state=%d\n",
-					hba->curr_dev_pwr_mode,
-					hba->uic_link_state);
-				}
-			if (ret)
+			flush_work(&hba->eh_work);
+			if (!ufshcd_is_ufs_dev_active(hba) ||
+			    !ufshcd_is_link_active(hba) ||
+			    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL)
 				goto set_old_link_state;
+			ret = 0;
 		}
 	}
 
@@ -11015,23 +11007,20 @@ int ufshcd_system_suspend(struct ufs_hba *hba)
 
 	ufshcd_rpm_dev_flush_recheck_stop(hba);
 
-	if ((ufs_get_pm_lvl_to_dev_pwr_mode(hba->spm_lvl) ==
-	     hba->curr_dev_pwr_mode) &&
-	    (ufs_get_pm_lvl_to_link_pwr_state(hba->spm_lvl) ==
-	     hba->uic_link_state))
-		goto out;
-
 	if (pm_runtime_suspended(hba->dev)) {
+		if (ufs_get_pm_lvl_to_dev_pwr_mode(hba->spm_lvl) ==
+		    hba->curr_dev_pwr_mode &&
+		    ufs_get_pm_lvl_to_link_pwr_state(hba->spm_lvl) ==
+		    hba->uic_link_state && !ufshcd_rpm_dev_flush_needed(hba))
+			goto out;
+
 		/*
-		 * UFS device and/or UFS link low power states during runtime
-		 * suspend seems to be different than what is expected during
-		 * system suspend. Hence runtime resume the devic & link and
-		 * let the system suspend low power states to take effect.
-		 * TODO: If resume takes longer time, we might have optimize
-		 * it in future by not resuming everything if possible.
+		 * Bring the host back through runtime PM before changing its
+		 * power state for system sleep. If that suspend fails, the
+		 * runtime PM state still reflects the active host.
 		 */
-		ret = ufshcd_runtime_resume(hba);
-		if (ret)
+		ret = pm_runtime_resume(hba->dev);
+		if (ret < 0)
 			goto out;
 	}
 
