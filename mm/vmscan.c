@@ -4390,6 +4390,15 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 		return false;
 	}
 
+	/*
+	 * If PG_lru is set, the put_page() below cannot drop the last
+	 * reference. An isolator that clears the flag keeps its reference
+	 * until it sets the flag again or removes the page from the list.
+	 * It must take the lru_lock we hold before it can do either.
+	 */
+	if (!PageLRU(page))
+		return false;
+
 	if (!get_page_unless_zero(page))
 		return false;
 
