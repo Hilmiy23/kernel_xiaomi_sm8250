@@ -144,6 +144,16 @@ static int scsi_bus_resume_common(struct device *dev,
 {
 	async_func_t fn;
 
+	/*
+	 * These devices wait for the async resume domain in runtime suspend.
+	 * Finish their system resume before runtime suspend can start.
+	 */
+	if (scsi_is_sdev_device(dev) &&
+	    !to_scsi_device(dev)->request_queue->dev) {
+		scsi_dev_type_resume(dev, cb);
+		return 0;
+	}
+
 	if (!scsi_is_sdev_device(dev))
 		fn = NULL;
 	else if (cb == do_scsi_resume)
