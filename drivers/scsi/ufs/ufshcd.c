@@ -5473,47 +5473,32 @@ out:
 	return ret;
 }
 
+/* The caller holds host_lock. Drop it while waiting for the recovery worker. */
+static void ufshcd_wait_for_recovery_locked(struct ufs_hba *hba,
+					    unsigned long *flags)
+{
+	/* The worker clears PENDING before taking host_lock. */
+	while (work_pending(&hba->eh_work) ||
+	       hba->ufshcd_state == UFSHCD_STATE_RESET ||
+	       hba->ufshcd_state == UFSHCD_STATE_EH_SCHEDULED) {
+		ufs_spin_unlock_irqrestore(hba->host->host_lock, *flags);
+		flush_work(&hba->eh_work);
+		ufs_spin_lock_irqsave(hba->host->host_lock, *flags);
+	}
+}
+
 static int ufshcd_link_recovery(struct ufs_hba *hba)
 {
 	int ret = 0;
 	unsigned long flags;
 
-	/*
-	 * Check if there is any race with fatal error handling.
-	 * If so, wait for it to complete. Even though fatal error
-	 * handling does reset and restore in some cases, don't assume
-	 * anything out of it. We are just avoiding race here.
-	 */
-	do {
-		ufs_spin_lock_irqsave(hba->host->host_lock, flags);
-		if (!(work_pending(&hba->eh_work) ||
-				hba->ufshcd_state == UFSHCD_STATE_RESET))
-			break;
-		ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
-		dev_dbg(hba->dev, "%s: reset in progress\n", __func__);
-		flush_work(&hba->eh_work);
-	} while (1);
-
-
-	/*
-	 * we don't know if previous reset had really reset the host controller
-	 * or not. So let's force reset here to be sure.
-	 */
-	hba->ufshcd_state = UFSHCD_STATE_ERROR;
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	ufshcd_wait_for_recovery_locked(hba, &flags);
+	hba->ufshcd_state = UFSHCD_STATE_EH_SCHEDULED;
 	hba->force_host_reset = true;
 	ufshcd_set_eh_in_progress(hba);
 	queue_work(hba->recovery_wq, &hba->eh_work);
-
-	/* wait for the reset work to finish */
-	do {
-		if (!(work_pending(&hba->eh_work) ||
-				hba->ufshcd_state == UFSHCD_STATE_RESET))
-			break;
-		ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
-		dev_dbg(hba->dev, "%s: reset in progress\n", __func__);
-		flush_work(&hba->eh_work);
-		ufs_spin_lock_irqsave(hba->host->host_lock, flags);
-	} while (1);
+	ufshcd_wait_for_recovery_locked(hba, &flags);
 
 	if (!((hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL) &&
 	      ufshcd_is_link_active(hba)))
@@ -8538,41 +8523,12 @@ static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd)
 
 	hba = shost_priv(cmd->device->host);
 
-	/*
-	 * Check if there is any race with fatal error handling.
-	 * If so, wait for it to complete. Even though fatal error
-	 * handling does reset and restore in some cases, don't assume
-	 * anything out of it. We are just avoiding race here.
-	 */
-	do {
-		ufs_spin_lock_irqsave(hba->host->host_lock, flags);
-		if (!(work_pending(&hba->eh_work) ||
-			    hba->ufshcd_state == UFSHCD_STATE_RESET ||
-			    hba->ufshcd_state == UFSHCD_STATE_EH_SCHEDULED))
-			break;
-		ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
-		dev_err(hba->dev, "%s: reset in progress - 1\n", __func__);
-		flush_work(&hba->eh_work);
-	} while (1);
-
-	/*
-	 * we don't know if previous reset had really reset the host controller
-	 * or not. So let's force reset here to be sure.
-	 */
-	hba->ufshcd_state = UFSHCD_STATE_ERROR;
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	ufshcd_wait_for_recovery_locked(hba, &flags);
+	hba->ufshcd_state = UFSHCD_STATE_EH_SCHEDULED;
 	hba->force_host_reset = true;
 	queue_work(hba->recovery_wq, &hba->eh_work);
-
-	/* wait for the reset work to finish */
-	do {
-		if (!(work_pending(&hba->eh_work) ||
-				hba->ufshcd_state == UFSHCD_STATE_RESET))
-			break;
-		ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
-		dev_err(hba->dev, "%s: reset in progress - 2\n", __func__);
-		flush_work(&hba->eh_work);
-		ufs_spin_lock_irqsave(hba->host->host_lock, flags);
-	} while (1);
+	ufshcd_wait_for_recovery_locked(hba, &flags);
 
 	if (!((hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL) &&
 	      ufshcd_is_link_active(hba))) {
