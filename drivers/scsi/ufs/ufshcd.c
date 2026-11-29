@@ -6546,16 +6546,18 @@ ufshcd_transfer_rsp_status(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 			 * solution could be to abort the system suspend if
 			 * UFS device needs urgent BKOPs.
 			 */
-			if (!hba->pm_op_in_progress &&
+			if (!READ_ONCE(hba->pm_op_in_progress) &&
+			    !READ_ONCE(hba->is_sys_suspended) &&
 			    ufshcd_is_exception_event(lrbp->ucd_rsp_ptr)) {
 				/*
 				 * Prevent suspend once eeh_work is scheduled
 				 * to avoid deadlock between ufshcd_suspend
 				 * and exception event handler.
 				 */
-				if (queue_work(hba->recovery_wq,
-							&hba->eeh_work))
-					pm_runtime_get_noresume(hba->dev);
+				pm_runtime_get_noresume(hba->dev);
+				if (!queue_work(hba->recovery_wq,
+						&hba->eeh_work))
+					pm_runtime_put_noidle(hba->dev);
 			}
 			break;
 		case UPIU_TRANSACTION_REJECT_UPIU:
@@ -7391,7 +7393,12 @@ static void ufshcd_exception_event_handler(struct work_struct *work)
 	u32 status = 0;
 	hba = container_of(work, struct ufs_hba, eeh_work);
 
-	pm_runtime_get_sync(hba->dev);
+	/* The completion path already took a runtime PM reference. */
+	if (!pm_runtime_active(hba->dev) ||
+	    READ_ONCE(hba->pm_op_in_progress) ||
+	    READ_ONCE(hba->is_sys_suspended))
+		goto put_rpm;
+
 	ufshcd_scsi_block_requests(hba);
 	err = ufshcd_get_ee_status(hba, &status);
 	if (err) {
@@ -7407,15 +7414,8 @@ static void ufshcd_exception_event_handler(struct work_struct *work)
 
 out:
 	ufshcd_scsi_unblock_requests(hba);
-	/*
-	 * pm_runtime_get_noresume is called while scheduling
-	 * eeh_work to avoid suspend racing with exception work.
-	 * Hence decrement usage counter using pm_runtime_put_noidle
-	 * to allow suspend on completion of exception event handler.
-	 */
-	pm_runtime_put_noidle(hba->dev);
+put_rpm:
 	pm_runtime_put(hba->dev);
-	return;
 }
 
 /* Complete requests that have door-bell cleared */
@@ -10654,11 +10654,17 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	int ret = 0;
 	bool dev_flush_needed = false;
+	unsigned long flags;
 	enum ufs_pm_level pm_lvl;
 	enum ufs_dev_pwr_mode req_dev_pwr_mode;
 	enum uic_link_state req_link_state;
 
-	hba->pm_op_in_progress = 1;
+	/* Stop new exception work before draining work queued by the IRQ. */
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	WRITE_ONCE(hba->pm_op_in_progress, 1);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+	flush_work(&hba->eeh_work);
+
 	hba->dev_info.keep_vcc_on = false;
 	if (!ufshcd_is_shutdown_pm(pm_op)) {
 		pm_lvl = ufshcd_is_runtime_pm(pm_op) ?
@@ -10743,7 +10749,6 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 			goto enable_gating;
 	}
 
-	flush_work(&hba->eeh_work);
 	ret = ufshcd_link_state_transition(hba, req_link_state, 1);
 	if (ret)
 		goto set_dev_active;
@@ -10823,7 +10828,7 @@ enable_gating:
 	ufshcd_release_all(hba);
 	ufshcd_crypto_resume(hba, pm_op);
 out:
-	hba->pm_op_in_progress = 0;
+	WRITE_ONCE(hba->pm_op_in_progress, 0);
 
 	/* Query response errors are positive; PM callbacks return errno. */
 	if (ret > 0)
@@ -10855,7 +10860,7 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	/* The recheck worker calls runtime resume: do not wait for it here. */
 	cancel_delayed_work(&hba->rpm_dev_flush_recheck_work);
 	hba->dev_info.keep_vcc_on = false;
-	hba->pm_op_in_progress = 1;
+	WRITE_ONCE(hba->pm_op_in_progress, 1);
 	old_link_state = hba->uic_link_state;
 	old_pwr_mode = hba->curr_dev_pwr_mode;
 
@@ -10982,7 +10987,7 @@ disable_irq_and_vops_clks:
 disable_vreg:
 	ufshcd_vreg_set_lpm(hba);
 out:
-	hba->pm_op_in_progress = 0;
+	WRITE_ONCE(hba->pm_op_in_progress, 0);
 
 	if (ret > 0)
 		ret = -EIO;
