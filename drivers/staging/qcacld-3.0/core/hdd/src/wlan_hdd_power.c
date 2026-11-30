@@ -180,23 +180,20 @@ void wlan_hdd_rx_thread_resume(struct hdd_context *hdd_ctx)
 
 int wlan_hdd_rx_thread_suspend(struct hdd_context *hdd_ctx)
 {
-	p_cds_sched_context cds_sched_context = get_cds_sched_ctxt();
+	p_cds_sched_context ctx = get_cds_sched_ctxt();
+	unsigned long timeout = msecs_to_jiffies(HDD_RXTHREAD_SUSPEND_TIMEOUT);
 	int rc;
 
-	if (!cds_sched_context)
+	if (!ctx)
 		return 0;
 
 	/* Suspend tlshim rx thread */
-	set_bit(RX_SUSPEND_EVENT, &cds_sched_context->ol_rx_event_flag);
-	wake_up_interruptible(&cds_sched_context->ol_rx_wait_queue);
-	rc = wait_for_completion_timeout(&cds_sched_context->
-					 ol_suspend_rx_event,
-					 msecs_to_jiffies
-					 (HDD_RXTHREAD_SUSPEND_TIMEOUT)
-					);
+	set_bit(RX_SUSPEND_EVENT, &ctx->ol_rx_event_flag);
+	wake_up_interruptible(&ctx->ol_rx_wait_queue);
+	rc = wait_for_completion_timeout(&ctx->ol_suspend_rx_event, timeout);
 	if (!rc) {
-		clear_bit(RX_SUSPEND_EVENT,
-			  &cds_sched_context->ol_rx_event_flag);
+		cds_resume_rx_thread();
+		try_wait_for_completion(&ctx->ol_suspend_rx_event);
 		hdd_err("Failed to stop tl_shim rx thread");
 		return -EINVAL;
 	}
@@ -2063,7 +2060,9 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
 	rc = wait_for_completion_timeout(&hdd_ctx->mc_sus_event_var,
 		msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
 	if (!rc) {
-		scheduler_clear_event_mask(MC_SUSPEND_EVENT);
+		scheduler_resume();
+		/* Discard a late acknowledgment before the next attempt. */
+		try_wait_for_completion(&hdd_ctx->mc_sus_event_var);
 		hdd_err("Failed to stop mc thread");
 		goto resume_tx;
 	}

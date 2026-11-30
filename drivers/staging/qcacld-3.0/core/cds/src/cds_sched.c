@@ -814,7 +814,9 @@ static void cds_rx_from_queue(p_cds_sched_context pSchedContext)
  */
 static int cds_ol_rx_thread(void *arg)
 {
-	p_cds_sched_context pSchedContext = (p_cds_sched_context) arg;
+	p_cds_sched_context ctx = arg;
+	unsigned long *flags = &ctx->ol_rx_event_flag;
+	const unsigned long events = BIT(RX_POST_EVENT) | BIT(RX_SUSPEND_EVENT);
 	bool shutdown = false;
 	int status;
 
@@ -829,55 +831,41 @@ static int cds_ol_rx_thread(void *arg)
 
 	qdf_set_wake_up_idle(true);
 
-	complete(&pSchedContext->ol_rx_start_event);
+	complete(&ctx->ol_rx_start_event);
 
 	while (!shutdown) {
-		status =
-			wait_event_interruptible(pSchedContext->ol_rx_wait_queue,
-						 test_bit(RX_POST_EVENT,
-							  &pSchedContext->ol_rx_event_flag)
-						 || test_bit(RX_SUSPEND_EVENT,
-							     &pSchedContext->ol_rx_event_flag));
+		status = wait_event_interruptible(ctx->ol_rx_wait_queue,
+						  READ_ONCE(*flags) & events);
 		if (status == -ERESTARTSYS)
 			break;
 
-		clear_bit(RX_POST_EVENT, &pSchedContext->ol_rx_event_flag);
-		while (true) {
-			if (test_bit(RX_SHUTDOWN_EVENT,
-				     &pSchedContext->ol_rx_event_flag)) {
-				clear_bit(RX_SHUTDOWN_EVENT,
-					  &pSchedContext->ol_rx_event_flag);
-				if (test_bit(RX_SUSPEND_EVENT,
-					     &pSchedContext->ol_rx_event_flag)) {
-					clear_bit(RX_SUSPEND_EVENT,
-						  &pSchedContext->ol_rx_event_flag);
-					complete
-						(&pSchedContext->ol_suspend_rx_event);
-				}
-				cds_debug("Shutting down OL RX Thread");
-				shutdown = true;
-				break;
-			}
-			cds_rx_from_queue(pSchedContext);
-
-			if (test_bit(RX_SUSPEND_EVENT,
-				     &pSchedContext->ol_rx_event_flag)) {
-				clear_bit(RX_SUSPEND_EVENT,
-					  &pSchedContext->ol_rx_event_flag);
-				spin_lock(&pSchedContext->ol_rx_thread_lock);
-				INIT_COMPLETION
-					(pSchedContext->ol_resume_rx_event);
-				complete(&pSchedContext->ol_suspend_rx_event);
-				spin_unlock(&pSchedContext->ol_rx_thread_lock);
-				wait_for_completion_interruptible
-					(&pSchedContext->ol_resume_rx_event);
-			}
-			break;
+		clear_bit(RX_POST_EVENT, flags);
+		if (test_bit(RX_SHUTDOWN_EVENT, flags)) {
+			clear_bit(RX_SHUTDOWN_EVENT, flags);
+			cds_debug("Shutting down OL RX Thread");
+			shutdown = true;
+		} else {
+			cds_rx_from_queue(ctx);
 		}
+
+		if (!test_bit(RX_SUSPEND_EVENT, flags))
+			continue;
+
+		spin_lock(&ctx->ol_rx_thread_lock);
+		if (!test_and_clear_bit(RX_SUSPEND_EVENT, flags)) {
+			spin_unlock(&ctx->ol_rx_thread_lock);
+			continue;
+		}
+		reinit_completion(&ctx->ol_resume_rx_event);
+		complete(&ctx->ol_suspend_rx_event);
+		spin_unlock(&ctx->ol_rx_thread_lock);
+		if (shutdown)
+			break;
+		wait_for_completion_interruptible(&ctx->ol_resume_rx_event);
 	}
 
 	cds_debug("Exiting CDS OL rx thread");
-	complete_and_exit(&pSchedContext->ol_rx_shutdown, 0);
+	complete_and_exit(&ctx->ol_rx_shutdown, 0);
 
 	return 0;
 }
@@ -892,7 +880,10 @@ void cds_resume_rx_thread(void)
 		return;
 	}
 
+	spin_lock(&cds_sched_context->ol_rx_thread_lock);
+	clear_bit(RX_SUSPEND_EVENT, &cds_sched_context->ol_rx_event_flag);
 	complete(&cds_sched_context->ol_resume_rx_event);
+	spin_unlock(&cds_sched_context->ol_rx_thread_lock);
 }
 #endif
 

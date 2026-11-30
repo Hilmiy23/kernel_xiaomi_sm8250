@@ -360,8 +360,13 @@ void scheduler_resume(void)
 {
 	struct scheduler_ctx *sched_ctx = scheduler_get_context();
 
-	if (sched_ctx)
-		qdf_event_set(&sched_ctx->resume_sch_event);
+	if (!sched_ctx)
+		return;
+
+	qdf_spin_lock(&sched_ctx->sch_thread_lock);
+	qdf_atomic_clear_bit(MC_SUSPEND_EVENT_MASK, &sched_ctx->sch_event_flag);
+	qdf_event_set(&sched_ctx->resume_sch_event);
+	qdf_spin_unlock(&sched_ctx->sch_thread_lock);
 }
 
 void scheduler_register_hdd_suspend_callback(hdd_suspend_callback callback)
