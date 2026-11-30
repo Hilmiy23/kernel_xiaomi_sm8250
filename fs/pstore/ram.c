@@ -40,6 +40,8 @@
 #include <linux/rcupdate.h>
 
 #define RAMOOPS_KERNMSG_HDR "===="
+/* Prefix, signed seconds, six-digit microseconds, type, newline and NUL. */
+#define RAMOOPS_KERNMSG_HDR_SIZE 36
 #define MIN_MEM_SIZE 4096UL
 
 static ulong record_size = MIN_MEM_SIZE;
@@ -174,31 +176,40 @@ ramoops_get_next_prz(struct persistent_ram_zone *przs[], uint *c, uint max,
 	return prz;
 }
 
-static int ramoops_read_kmsg_hdr(char *buffer, struct timespec64 *time,
-				  bool *compressed)
+static int ramoops_read_kmsg_hdr(struct persistent_ram_zone *prz,
+				 struct timespec64 *time, bool *compressed)
 {
-	char data_type;
-	int header_length = 0;
+	const char *buffer = persistent_ram_old(prz);
+	size_t size = persistent_ram_old_size(prz);
+	char header[RAMOOPS_KERNMSG_HDR_SIZE];
+	const char *newline;
+	long long sec;
+	unsigned long usec;
+	size_t len;
+	int pos = 0;
 
-	if (sscanf(buffer, RAMOOPS_KERNMSG_HDR "%lld.%lu-%c\n%n",
-		   (time64_t *)&time->tv_sec, &time->tv_nsec, &data_type,
-		   &header_length) == 3) {
-		time->tv_nsec *= 1000;
-		if (data_type == 'C')
-			*compressed = true;
-		else
-			*compressed = false;
-	} else if (sscanf(buffer, RAMOOPS_KERNMSG_HDR "%lld.%lu\n%n",
-			  (time64_t *)&time->tv_sec, &time->tv_nsec,
-			  &header_length) == 2) {
-		time->tv_nsec *= 1000;
-		*compressed = false;
-	} else {
-		time->tv_sec = 0;
-		time->tv_nsec = 0;
-		*compressed = false;
-	}
-	return header_length;
+	newline = memchr(buffer, '\n', min(size, sizeof(header)));
+	if (!newline)
+		return 0;
+	len = newline - buffer;
+	/* A reset between the header and payload writes leaves no record. */
+	if (len + 1 == size)
+		return 0;
+
+	memcpy(header, buffer, len);
+	header[len] = '\0';
+	if (sscanf(header, RAMOOPS_KERNMSG_HDR "%lld.%lu%n",
+		   &sec, &usec, &pos) != 2 || usec >= USEC_PER_SEC)
+		return 0;
+
+	/* Older headers end immediately after the timestamp. */
+	if (pos != len && (pos + 2 != len || header[pos] != '-' ||
+			   (header[pos + 1] != 'C' && header[pos + 1] != 'D')))
+		return 0;
+	*compressed = pos != len && header[pos + 1] == 'C';
+	time->tv_sec = sec;
+	time->tv_nsec = usec * NSEC_PER_USEC;
+	return len + 1;
 }
 
 static bool prz_ok(struct persistent_ram_zone *prz)
@@ -284,8 +295,7 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 					   PSTORE_TYPE_DMESG, 1);
 		if (!prz_ok(prz))
 			continue;
-		header_length = ramoops_read_kmsg_hdr(persistent_ram_old(prz),
-						      &record->time,
+		header_length = ramoops_read_kmsg_hdr(prz, &record->time,
 						      &record->compressed);
 		/* Clear and skip this DMESG record if it has no valid header */
 		if (!header_length) {
@@ -382,14 +392,13 @@ out:
 static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
 				     struct pstore_record *record)
 {
-	char hdr[36]; /* "===="(4), %lld(20), "."(1), %06lu(6), "-%c\n"(3) */
+	char hdr[RAMOOPS_KERNMSG_HDR_SIZE];
 	size_t len;
 
-	len = scnprintf(hdr, sizeof(hdr),
-		RAMOOPS_KERNMSG_HDR "%lld.%06lu-%c\n",
-		(time64_t)record->time.tv_sec,
-		record->time.tv_nsec / 1000,
-		record->compressed ? 'C' : 'D');
+	len = scnprintf(hdr, sizeof(hdr), RAMOOPS_KERNMSG_HDR "%lld.%06lu-%c\n",
+			(time64_t)record->time.tv_sec,
+			record->time.tv_nsec / 1000,
+			record->compressed ? 'C' : 'D');
 	persistent_ram_write(prz, hdr, len);
 
 	return len;
