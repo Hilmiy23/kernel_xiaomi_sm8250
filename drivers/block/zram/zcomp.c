@@ -47,27 +47,37 @@ static void zcomp_strm_free(struct zcomp *comp, struct zcomp_strm *zstrm)
 	comp->ops->destroy_ctx(&zstrm->ctx);
 	vfree(zstrm->local_copy);
 	vfree(zstrm->buffer);
+	zstrm->ctx.context = NULL;
+	zstrm->local_copy = NULL;
 	zstrm->buffer = NULL;
 }
 
 static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm)
 {
+	struct zcomp_ctx ctx = {};
+	void *local_copy, *buffer;
 	int ret;
 
-	ret = comp->ops->create_ctx(comp->params, &zstrm->ctx);
+	ret = comp->ops->create_ctx(comp->params, &ctx);
 	if (ret)
 		return ret;
 
-	zstrm->local_copy = vzalloc(PAGE_SIZE);
+	local_copy = vzalloc(PAGE_SIZE);
 	/*
 	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
 	 * case when compressed size is larger than the original one
 	 */
-	zstrm->buffer = vzalloc(2 * PAGE_SIZE);
-	if (!zstrm->buffer || !zstrm->local_copy) {
-		zcomp_strm_free(comp, zstrm);
+	buffer = vzalloc(2 * PAGE_SIZE);
+	if (!buffer || !local_copy) {
+		vfree(buffer);
+		vfree(local_copy);
+		comp->ops->destroy_ctx(&ctx);
 		return -ENOMEM;
 	}
+
+	zstrm->ctx = ctx;
+	zstrm->local_copy = local_copy;
+	zstrm->buffer = buffer;
 	return 0;
 }
 
