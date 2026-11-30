@@ -349,36 +349,6 @@ unlock_return:
 	spin_unlock(&cluster->sync_lock);
 }
 
-static inline void cpu_prepare(struct lpm_cpu *cpu, int cpu_index,
-				bool from_idle)
-{
-	struct lpm_cpu_level *cpu_level = &cpu->levels[cpu_index];
-
-	/* Use broadcast timer for aggregating sleep mode within a cluster.
-	 * A broadcast timer could be used in the following scenarios
-	 * 1) The architected timer HW gets reset during certain low power
-	 * modes and the core relies on a external(broadcast) timer to wake up
-	 * from sleep. This information is passed through device tree.
-	 * 2) The CPU low power mode could trigger a system low power mode.
-	 * The low power module relies on Broadcast timer to aggregate the
-	 * next wakeup within a cluster, in which case, CPU switches over to
-	 * use broadcast timer.
-	 */
-
-	if (from_idle && cpu_level->is_reset)
-		cpu_pm_enter();
-
-}
-
-static inline void cpu_unprepare(struct lpm_cpu *cpu, int cpu_index,
-				bool from_idle)
-{
-	struct lpm_cpu_level *cpu_level = &cpu->levels[cpu_index];
-
-	if (from_idle && cpu_level->is_reset)
-		cpu_pm_exit();
-}
-
 static int get_cluster_id(struct lpm_cluster *cluster, int *aff_lvl,
 				bool from_idle)
 {
@@ -420,7 +390,7 @@ unlock_and_return:
 static int psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 {
 	int affinity_level = 0, state_id = 0, power_state = 0;
-	int ret, success;
+	int ret;
 	/*
 	 * idx = 0 is the default LPM state
 	 */
@@ -441,8 +411,7 @@ static int psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 	affinity_level = PSCI_AFFINITY_LEVEL(affinity_level);
 	state_id += power_state + affinity_level + cpu->levels[idx].psci_id;
 
-	ret = !arm_cpuidle_suspend(state_id);
-	success = (ret == 0);
+	ret = arm_cpuidle_suspend(state_id);
 
 	if (from_idle && cpu->levels[idx].use_bc_timer)
 		tick_broadcast_exit();
@@ -476,7 +445,6 @@ static void lpm_cpuidle_s2idle(struct cpuidle_device *dev,
 {
 	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
 	const struct cpumask *cpumask = get_cpu_mask(dev->cpu);
-	bool success;
 	int ret;
 
 	for (; idx >= 0; idx--) {
@@ -488,14 +456,15 @@ static void lpm_cpuidle_s2idle(struct cpuidle_device *dev,
 		return;
 	}
 
-	cpu_prepare(cpu, idx, true);
+	if (cpu->levels[idx].is_reset && cpu_pm_enter())
+		return;
 	cluster_prepare(cpu->parent, cpumask, idx, false, 0);
 
 	ret = psci_enter_sleep(cpu, idx, false);
-	success = (ret == 0);
 
-	cluster_unprepare(cpu->parent, cpumask, idx, false, 0, success);
-	cpu_unprepare(cpu, idx, true);
+	cluster_unprepare(cpu->parent, cpumask, idx, false, 0, ret == 0);
+	if (cpu->levels[idx].is_reset)
+		cpu_pm_exit();
 }
 
 #ifdef CONFIG_CPU_IDLE_MULTIPLE_DRIVERS
@@ -708,7 +677,6 @@ static int lpm_suspend_enter(suspend_state_t state)
 	struct lpm_cluster *cluster = lpm_cpu->parent;
 	const struct cpumask *cpumask = get_cpu_mask(cpu);
 	int idx;
-	bool success;
 	int ret;
 
 	for (idx = lpm_cpu->nlevels - 1; idx >= 0; idx--) {
@@ -717,7 +685,7 @@ static int lpm_suspend_enter(suspend_state_t state)
 	}
 	if (idx < 0) {
 		pr_err("Failed suspend\n");
-		return 0;
+		return -EBUSY;
 	}
 
 	/*
@@ -729,15 +697,12 @@ static int lpm_suspend_enter(suspend_state_t state)
 	clock_debug_print_enabled();
 	regulator_debug_print_enabled();
 
-	cpu_prepare(lpm_cpu, idx, false);
 	cluster_prepare(cluster, cpumask, idx, false, 0);
 
 	ret = psci_enter_sleep(lpm_cpu, idx, false);
-	success = (ret == 0);
 
-	cluster_unprepare(cluster, cpumask, idx, false, 0, success);
-	cpu_unprepare(lpm_cpu, idx, false);
-	return 0;
+	cluster_unprepare(cluster, cpumask, idx, false, 0, ret == 0);
+	return ret;
 }
 
 static const struct platform_suspend_ops lpm_suspend_ops = {
