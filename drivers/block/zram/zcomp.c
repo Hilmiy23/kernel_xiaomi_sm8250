@@ -58,6 +58,7 @@ static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm)
 	void *local_copy, *buffer;
 	int ret;
 
+	/* Allocations can enter reclaim, which takes the stream lock. */
 	ret = comp->ops->create_ctx(comp->params, &ctx);
 	if (ret)
 		return ret;
@@ -75,9 +76,12 @@ static int zcomp_strm_init(struct zcomp *comp, struct zcomp_strm *zstrm)
 		return -ENOMEM;
 	}
 
+	/* A migrated task can still hold a pointer from before CPU offline. */
+	mutex_lock(&zstrm->lock);
 	zstrm->ctx = ctx;
 	zstrm->local_copy = local_copy;
 	zstrm->buffer = buffer;
+	mutex_unlock(&zstrm->lock);
 	return 0;
 }
 
@@ -135,8 +139,9 @@ struct zcomp_strm *zcomp_stream_get(struct zcomp *comp)
 		 * cpu_dead() from releasing this stream under us, however
 		 * there is still a race window between raw_cpu_ptr() and
 		 * mutex_lock(), during which we could have been migrated
-		 * from a CPU that has already destroyed its stream.  If
-		 * so then unlock and re-try on the current CPU.
+		 * from a CPU that has already destroyed its stream (or is
+		 * still rebuilding it).  If so then unlock and re-try on
+		 * the current CPU.
 		 */
 		mutex_lock(&zstrm->lock);
 		if (likely(zstrm->buffer))
