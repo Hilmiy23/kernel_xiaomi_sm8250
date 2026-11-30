@@ -157,7 +157,7 @@ static void persistent_ram_update_header_ecc(struct persistent_ram_zone *prz)
 				  prz->par_header);
 }
 
-static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
+static void persistent_ram_ecc_old(struct persistent_ram_zone *prz, size_t used)
 {
 	struct persistent_ram_buffer *buffer = prz->buffer;
 	uint8_t *block;
@@ -168,7 +168,7 @@ static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
 
 	block = buffer->data;
 	par = prz->par_buffer;
-	while (block < buffer->data + buffer_size(prz)) {
+	while (block < buffer->data + used) {
 		int numerr;
 		int size = prz->ecc_info.block_size;
 		if (block + size > buffer->data + prz->buffer_size)
@@ -296,7 +296,8 @@ void persistent_ram_save_old(struct persistent_ram_zone *prz)
 	size_t size = buffer_size(prz);
 	size_t start = buffer_start(prz);
 
-	if (!size)
+	/* A new dump can rewind the ring between the size and cursor reads. */
+	if (!size || size > prz->buffer_size || start > size)
 		return;
 
 	/*
@@ -311,7 +312,7 @@ void persistent_ram_save_old(struct persistent_ram_zone *prz)
 		persistent_ram_free_old(prz);
 
 	if (!prz->old_log) {
-		persistent_ram_ecc_old(prz);
+		persistent_ram_ecc_old(prz, size);
 		prz->old_log = kvzalloc(size, GFP_KERNEL);
 	}
 	if (!prz->old_log) {
