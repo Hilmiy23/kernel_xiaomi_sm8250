@@ -1923,6 +1923,13 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	ufs_qcom_init_sysfs(hba);
 
+	/* Munch can boot with a vendor DTBO that omits "force-g4". */
+	if (IS_ENABLED(CONFIG_BOARD_MUNCH) &&
+	    of_alias_get_id(dev->of_node, "ufshc") == 1) {
+		hba->force_g4 = true;
+		dev_info(dev, "Starting with G4 PHY calibration\n");
+	}
+
 	ufs_qcom_save_host_ptr(hba);
 
 	goto out;
