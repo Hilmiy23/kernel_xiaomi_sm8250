@@ -302,10 +302,9 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 			continue;
 		header_length = ramoops_read_kmsg_hdr(prz, &record->time,
 						      &record->compressed);
-		/* Clear and skip this DMESG record if it has no valid header */
+		/* A writer may already be replacing this invalid snapshot. */
 		if (!header_length) {
 			persistent_ram_free_old(prz);
-			persistent_ram_zap(prz);
 			prz = NULL;
 		}
 	}
