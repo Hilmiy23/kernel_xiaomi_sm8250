@@ -37,6 +37,7 @@
 #include <linux/pstore_ram.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_fdt.h>
 #include <linux/memblock.h>
 #include <linux/rcupdate.h>
 
@@ -1041,6 +1042,41 @@ static struct platform_device ramoops_dev  = {
 	},
 };
 
+#ifdef CONFIG_OF_EARLY_FLATTREE
+static int __init ramoops_reserved_node(unsigned long node, const char *name,
+				       void *data)
+{
+	const char *status;
+	int len;
+
+	if (!of_flat_dt_is_compatible(node, "ramoops"))
+		return 0;
+	status = of_get_flat_dt_prop(node, "status", &len);
+	if (!status)
+		return 1;
+	return (len == sizeof("okay") && !memcmp(status, "okay", len)) ||
+	       (len == sizeof("ok") && !memcmp(status, "ok", len));
+}
+
+static bool __init ramoops_has_dt_reservation(void)
+{
+	int node;
+
+	if (!initial_boot_params)
+		return false;
+	node = of_get_flat_dt_subnode_by_name(of_get_flat_dt_root(),
+					     "reserved-memory");
+	if (node < 0)
+		return false;
+	return of_scan_flat_dt_subnodes(node, ramoops_reserved_node, NULL);
+}
+#else
+static bool __init ramoops_has_dt_reservation(void)
+{
+	return false;
+}
+#endif
+
 static int __init ramoops_memreserve(char *p)
 {
 	unsigned long size;
@@ -1053,6 +1089,8 @@ static int __init ramoops_memreserve(char *p)
 		pr_err("reserved region is too small\n");
 		return -EINVAL;
 	}
+	if (ramoops_has_dt_reservation())
+		return 0;
 	if (memblock_reserve(0xB0000000, size)) {
 		pr_err("could not reserve ramoops memory\n");
 		return -ENOMEM;
