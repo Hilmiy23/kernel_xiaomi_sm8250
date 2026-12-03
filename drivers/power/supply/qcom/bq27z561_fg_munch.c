@@ -2398,7 +2398,7 @@ static const struct attribute_group fg_attr_group = {
 };
 
 
-static int fg_dump_registers(struct bq_fg_chip *bq)
+static void fg_dump_registers(struct bq_fg_chip *bq)
 {
 	int i;
 	int ret;
@@ -2409,8 +2409,6 @@ static int fg_dump_registers(struct bq_fg_chip *bq)
 		if (!ret)
 			bq_dbg(PR_REGISTER, "Reg[%02X] = 0x%04X\n", fg_dump_regs[i], val);
 	}
-
-	return ret;
 }
 
 static int fg_get_lifetime_data(struct bq_fg_chip *bq)
@@ -2782,12 +2780,11 @@ static int fg_check_full_status(struct bq_fg_chip *bq)
 static void fg_monitor_workfunc(struct work_struct *work)
 {
 	struct bq_fg_chip *bq = container_of(work, struct bq_fg_chip, monitor_work.work);
-	int rc;
 	int period = MONITOR_WORK_10S;
+
 	if (!bq->old_hw) {
-		rc = fg_dump_registers(bq);
-		/*if (rc < 0)
-			return;*/
+		if (READ_ONCE(debug_mask) & PR_REGISTER)
+			fg_dump_registers(bq);
 		fg_update_status(bq);
 		period = fg_check_full_status(bq);
 		fg_update_charge_full(bq);
