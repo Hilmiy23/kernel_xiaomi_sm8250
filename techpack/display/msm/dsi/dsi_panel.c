@@ -5097,9 +5097,11 @@ int dsi_panel_switch(struct dsi_panel *panel)
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_TIMING_SWITCH cmds, rc=%d\n",
 		       panel->name, rc);
+	else
+		DSI_DEBUG("[%s] timing switch target %u Hz\n", panel->name,
+			  panel->cur_mode->timing.refresh_rate);
 
 	mutex_unlock(&panel->panel_lock);
-	display_utc_time_marker("DSI_CMD_SET_TIMING_SWITCH");
 	return rc;
 }
 
