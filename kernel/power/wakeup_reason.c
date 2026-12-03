@@ -53,8 +53,12 @@ static const char *default_irq_name = "(unnamed)";
 static struct kobject *kobj;
 
 static bool capture_reasons;
-static bool suspend_abort;
-static bool abnormal_wake;
+static enum {
+	WAKEUP_REASON_NONE,
+	WAKEUP_REASON_ABORT,
+	WAKEUP_REASON_ABORT_STAGE,
+	WAKEUP_REASON_ABNORMAL,
+} non_irq_reason;
 static char non_irq_wake_reason[MAX_SUSPEND_ABORT_LEN];
 
 static ktime_t last_monotime; /* monotonic time before last suspend */
@@ -204,13 +208,13 @@ static void __log_abort_or_abnormal_wake(bool abort, const char *fmt,
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
 	/* Suspend abort or abnormal wake reason has already been logged. */
-	if (suspend_abort || abnormal_wake) {
+	if (non_irq_reason == WAKEUP_REASON_ABORT ||
+	    non_irq_reason == WAKEUP_REASON_ABNORMAL) {
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		return;
 	}
 
-	suspend_abort = abort;
-	abnormal_wake = !abort;
+	non_irq_reason = abort ? WAKEUP_REASON_ABORT : WAKEUP_REASON_ABNORMAL;
 	vsnprintf(non_irq_wake_reason, MAX_SUSPEND_ABORT_LEN, fmt, args);
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
@@ -223,6 +227,19 @@ void log_suspend_abort_reason(const char *fmt, ...)
 	va_start(args, fmt);
 	__log_abort_or_abnormal_wake(true, fmt, args);
 	va_end(args);
+}
+
+void log_suspend_abort_stage(const char *stage, int error)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wakeup_reason_lock, flags);
+	if (non_irq_reason == WAKEUP_REASON_NONE) {
+		non_irq_reason = WAKEUP_REASON_ABORT_STAGE;
+		scnprintf(non_irq_wake_reason, sizeof(non_irq_wake_reason),
+			  "%s failed: %d", stage, error);
+	}
+	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 }
 
 void log_abnormal_wakeup_reason(const char *fmt, ...)
@@ -242,11 +259,18 @@ void clear_wakeup_reasons(void)
 
 	delete_list(&leaf_irqs);
 	delete_list(&parent_irqs);
-	suspend_abort = false;
-	abnormal_wake = false;
+	non_irq_reason = WAKEUP_REASON_NONE;
 	capture_reasons = true;
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
+}
+
+/* The stage is a fallback if no wakeup IRQ was captured during unwind. */
+static bool report_suspend_abort(void)
+{
+	return non_irq_reason == WAKEUP_REASON_ABORT ||
+	       (non_irq_reason == WAKEUP_REASON_ABORT_STAGE &&
+		list_empty(&leaf_irqs));
 }
 
 static void print_wakeup_sources(void)
@@ -258,7 +282,7 @@ static void print_wakeup_sources(void)
 
 	capture_reasons = false;
 
-	if (suspend_abort) {
+	if (report_suspend_abort()) {
 		pr_info("Abort: %s\n", non_irq_wake_reason);
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		return;
@@ -268,7 +292,7 @@ static void print_wakeup_sources(void)
 		list_for_each_entry(n, &leaf_irqs, siblings)
 			pr_info("Resume caused by IRQ %d, %s\n", n->irq,
 				n->irq_name);
-	else if (abnormal_wake)
+	else if (non_irq_reason == WAKEUP_REASON_ABNORMAL)
 		pr_info("Resume caused by %s\n", non_irq_wake_reason);
 	else
 		pr_info("Resume cause unknown\n");
@@ -285,7 +309,7 @@ static ssize_t last_resume_reason_show(struct kobject *kobj,
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
-	if (suspend_abort) {
+	if (report_suspend_abort()) {
 		buf_offset = scnprintf(buf, PAGE_SIZE, "Abort: %s",
 				       non_irq_wake_reason);
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
@@ -297,7 +321,7 @@ static ssize_t last_resume_reason_show(struct kobject *kobj,
 			buf_offset += scnprintf(buf + buf_offset,
 						PAGE_SIZE - buf_offset,
 						"%d %s\n", n->irq, n->irq_name);
-	else if (abnormal_wake)
+	else if (non_irq_reason == WAKEUP_REASON_ABNORMAL)
 		buf_offset = scnprintf(buf, PAGE_SIZE, "-1 %s",
 				       non_irq_wake_reason);
 
