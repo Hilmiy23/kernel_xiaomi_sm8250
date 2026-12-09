@@ -25,6 +25,83 @@
 #error "please don't include this file directly"
 #endif
 
+#define __LL_SC_ATOMIC64(op)	__LL_SC_CALL(atomic64_##op)
+
+#ifdef ARM64_LSE_ATOMICS_ALWAYS
+
+/* Only the alternatives path needs the out-of-line LL/SC ABI. */
+#define LSE_ATOMIC_FETCH_OP(prefix, v_t, i_t, w, op, insn, cl...)	\
+static __always_inline i_t prefix##_fetch_##op(i_t i, v_t *v)		\
+{									\
+	i_t old;							\
+									\
+	asm volatile(__LSE_ASM(insn "\t%" #w "[i], %" #w "[old], %[v]")	\
+		     : [old] "=r" (old), [v] "+Q" (v->counter)		\
+		     : [i] "r" (i)					\
+		     : cl);						\
+	return old;							\
+}
+
+#define LSE_ATOMIC_OPS(prefix, v_t, i_t, w, op, insn)			\
+static __always_inline void prefix##_##op(i_t i, v_t *v)		\
+{									\
+	asm volatile(__LSE_ASM("st" #insn "\t%" #w "[i], %[v]")		\
+		     : [v] "+Q" (v->counter)				\
+		     : [i] "r" (i));					\
+}									\
+LSE_ATOMIC_FETCH_OP(prefix, v_t, i_t, w, op##_relaxed, "ld" #insn)	\
+LSE_ATOMIC_FETCH_OP(prefix, v_t, i_t, w, op##_acquire,			\
+		    "ld" #insn "a", "memory")				\
+LSE_ATOMIC_FETCH_OP(prefix, v_t, i_t, w, op##_release,			\
+		    "ld" #insn "l", "memory")				\
+LSE_ATOMIC_FETCH_OP(prefix, v_t, i_t, w, op, "ld" #insn "al", "memory")
+
+#define LSE_ATOMIC_DERIVED_OPS(prefix, v_t, i_t, suffix...)		\
+static __always_inline i_t prefix##_fetch_and##suffix(i_t i, v_t *v)	\
+{									\
+	return prefix##_fetch_andnot##suffix(~i, v);			\
+}									\
+static __always_inline i_t prefix##_fetch_sub##suffix(i_t i, v_t *v)	\
+{									\
+	return prefix##_fetch_add##suffix(-i, v);			\
+}									\
+static __always_inline i_t prefix##_add_return##suffix(i_t i, v_t *v)	\
+{									\
+	return prefix##_fetch_add##suffix(i, v) + i;			\
+}									\
+static __always_inline i_t prefix##_sub_return##suffix(i_t i, v_t *v)	\
+{									\
+	return prefix##_fetch_sub##suffix(i, v) - i;			\
+}
+
+#define LSE_ATOMIC_DEFINE(prefix, v_t, i_t, w)				\
+LSE_ATOMIC_OPS(prefix, v_t, i_t, w, add,    add)			\
+LSE_ATOMIC_OPS(prefix, v_t, i_t, w, andnot, clr)			\
+LSE_ATOMIC_OPS(prefix, v_t, i_t, w, or,     set)			\
+LSE_ATOMIC_OPS(prefix, v_t, i_t, w, xor,    eor)			\
+static __always_inline void prefix##_and(i_t i, v_t *v)			\
+{									\
+	prefix##_andnot(~i, v);						\
+}									\
+static __always_inline void prefix##_sub(i_t i, v_t *v)			\
+{									\
+	prefix##_add(-i, v);						\
+}									\
+LSE_ATOMIC_DERIVED_OPS(prefix, v_t, i_t, _relaxed)			\
+LSE_ATOMIC_DERIVED_OPS(prefix, v_t, i_t, _acquire)			\
+LSE_ATOMIC_DERIVED_OPS(prefix, v_t, i_t, _release)			\
+LSE_ATOMIC_DERIVED_OPS(prefix, v_t, i_t)
+
+LSE_ATOMIC_DEFINE(atomic, atomic_t, int, w)
+LSE_ATOMIC_DEFINE(atomic64, atomic64_t, long, x)
+
+#undef LSE_ATOMIC_DEFINE
+#undef LSE_ATOMIC_DERIVED_OPS
+#undef LSE_ATOMIC_OPS
+#undef LSE_ATOMIC_FETCH_OP
+
+#else /* ARM64_LSE_ATOMICS_ALWAYS */
+
 #define __LL_SC_ATOMIC(op)	__LL_SC_CALL(atomic_##op)
 #define ATOMIC_OP(op, asm_op)						\
 static inline void atomic_##op(int i, atomic_t *v)			\
@@ -230,7 +307,6 @@ ATOMIC_FETCH_OP_SUB(        , al, "memory")
 #undef ATOMIC_FETCH_OP_SUB
 #undef __LL_SC_ATOMIC
 
-#define __LL_SC_ATOMIC64(op)	__LL_SC_CALL(atomic64_##op)
 #define ATOMIC64_OP(op, asm_op)						\
 static inline void atomic64_##op(long i, atomic64_t *v)			\
 {									\
@@ -434,6 +510,8 @@ ATOMIC64_FETCH_OP_SUB(        , al, "memory")
 
 #undef ATOMIC64_FETCH_OP_SUB
 
+#endif /* ARM64_LSE_ATOMICS_ALWAYS */
+
 static inline long atomic64_dec_if_positive(atomic64_t *v)
 {
 	register long x0 asm ("x0") = (long)v;
@@ -461,9 +539,25 @@ static inline long atomic64_dec_if_positive(atomic64_t *v)
 
 #undef __LL_SC_ATOMIC64
 
+#ifdef ARM64_LSE_ATOMICS_ALWAYS
+
+#define __CMPXCHG_CASE(w, sz, name, type, order, cl...)			\
+static __always_inline unsigned long __cmpxchg_case_##name(		\
+		volatile void *ptr, type old, type new)			\
+{									\
+	asm volatile(__LSE_ASM("cas" order sz "\t%" #w "[old], "	\
+			       "%" #w "[new], %[v]")			\
+		     : [old] "+r" (old), [v] "+Q" (*(type *)ptr)	\
+		     : [new] "rZ" (new)					\
+		     : cl);						\
+	return old;							\
+}
+
+#else /* ARM64_LSE_ATOMICS_ALWAYS */
+
 #define __LL_SC_CMPXCHG(op)	__LL_SC_CALL(__cmpxchg_case_##op)
 
-#define __CMPXCHG_CASE(w, sz, name, mb, cl...)				\
+#define __CMPXCHG_CASE(w, sz, name, type, order, cl...)			\
 static inline unsigned long __cmpxchg_case_##name(volatile void *ptr,	\
 						  unsigned long old,	\
 						  unsigned long new)	\
@@ -479,31 +573,33 @@ static inline unsigned long __cmpxchg_case_##name(volatile void *ptr,	\
 	__nops(2),							\
 	/* LSE atomics */						\
 	"	mov	" #w "16, %" #w "[old]\n"			\
-	"	cas" #mb #sz "\t" #w "16, %" #w "[new], %[v]\n"		\
+	"	cas" order sz "\t" #w "16, %" #w "[new], %[v]\n"	\
 	"	mov	%" #w "[ret], " #w "16")			\
-	: [ret] "+r" (x0), [v] "+Q" (*(unsigned long *)ptr)		\
+	: [ret] "+r" (x0), [v] "+Q" (*(type *)ptr)			\
 	: [old] "r" (x1), [new] "r" (x2)				\
 	: __LSE_CLOBBERS_TMP(cl));					\
 									\
 	return x0;							\
 }
 
-__CMPXCHG_CASE(w, b,     1,   )
-__CMPXCHG_CASE(w, h,     2,   )
-__CMPXCHG_CASE(w,  ,     4,   )
-__CMPXCHG_CASE(x,  ,     8,   )
-__CMPXCHG_CASE(w, b, acq_1,  a, "memory")
-__CMPXCHG_CASE(w, h, acq_2,  a, "memory")
-__CMPXCHG_CASE(w,  , acq_4,  a, "memory")
-__CMPXCHG_CASE(x,  , acq_8,  a, "memory")
-__CMPXCHG_CASE(w, b, rel_1,  l, "memory")
-__CMPXCHG_CASE(w, h, rel_2,  l, "memory")
-__CMPXCHG_CASE(w,  , rel_4,  l, "memory")
-__CMPXCHG_CASE(x,  , rel_8,  l, "memory")
-__CMPXCHG_CASE(w, b,  mb_1, al, "memory")
-__CMPXCHG_CASE(w, h,  mb_2, al, "memory")
-__CMPXCHG_CASE(w,  ,  mb_4, al, "memory")
-__CMPXCHG_CASE(x,  ,  mb_8, al, "memory")
+#endif /* ARM64_LSE_ATOMICS_ALWAYS */
+
+__CMPXCHG_CASE(w, "b",     1,  u8, "")
+__CMPXCHG_CASE(w, "h",     2, u16, "")
+__CMPXCHG_CASE(w, "",      4, u32, "")
+__CMPXCHG_CASE(x, "",      8, u64, "")
+__CMPXCHG_CASE(w, "b", acq_1,  u8, "a", "memory")
+__CMPXCHG_CASE(w, "h", acq_2, u16, "a", "memory")
+__CMPXCHG_CASE(w, "",  acq_4, u32, "a", "memory")
+__CMPXCHG_CASE(x, "",  acq_8, u64, "a", "memory")
+__CMPXCHG_CASE(w, "b", rel_1,  u8, "l", "memory")
+__CMPXCHG_CASE(w, "h", rel_2, u16, "l", "memory")
+__CMPXCHG_CASE(w, "",  rel_4, u32, "l", "memory")
+__CMPXCHG_CASE(x, "",  rel_8, u64, "l", "memory")
+__CMPXCHG_CASE(w, "b",  mb_1,  u8, "al", "memory")
+__CMPXCHG_CASE(w, "h",  mb_2, u16, "al", "memory")
+__CMPXCHG_CASE(w, "",   mb_4, u32, "al", "memory")
+__CMPXCHG_CASE(x, "",   mb_8, u64, "al", "memory")
 
 #undef __LL_SC_CMPXCHG
 #undef __CMPXCHG_CASE
