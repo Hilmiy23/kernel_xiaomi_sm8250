@@ -368,18 +368,7 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 				arg = (arg / 2) - 1;
 			break;
 		case PIN_CONFIG_OUTPUT:
-			/* set output value */
-			raw_spin_lock_irqsave(&pctrl->lock, flags);
-			val = readl_relaxed(pctrl->regs + g->io_reg);
-			if (arg)
-				val |= BIT(g->out_bit);
-			else
-				val &= ~BIT(g->out_bit);
-			writel_relaxed(val, pctrl->regs + g->io_reg);
-			raw_spin_unlock_irqrestore(&pctrl->lock, flags);
-
-			/* enable output */
-			arg = 1;
+			arg = !!arg;
 			break;
 		case PIN_CONFIG_INPUT_ENABLE:
 			/* disable output */
@@ -398,6 +387,16 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 		}
 
 		raw_spin_lock_irqsave(&pctrl->lock, flags);
+		if (param == PIN_CONFIG_OUTPUT) {
+			/* Set the output latch before enabling the driver. */
+			val = readl_relaxed(pctrl->regs + g->io_reg);
+			if (arg)
+				val |= BIT(g->out_bit);
+			else
+				val &= ~BIT(g->out_bit);
+			writel_relaxed(val, pctrl->regs + g->io_reg);
+			arg = 1;
+		}
 		val = readl_relaxed(pctrl->regs + g->ctl_reg);
 		val &= ~(mask << bit);
 		val |= arg << bit;
