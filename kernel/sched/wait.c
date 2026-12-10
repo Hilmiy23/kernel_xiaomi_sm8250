@@ -188,7 +188,7 @@ EXPORT_SYMBOL_GPL(__wake_up_locked_key_bookmark);
 void __wake_up_sync_key(struct wait_queue_head *wq_head, unsigned int mode,
 			int nr_exclusive, void *key)
 {
-	int wake_flags = 1; /* XXX WF_SYNC */
+	int wake_flags = WF_SYNC;
 
 	if (unlikely(!wq_head))
 		return;
