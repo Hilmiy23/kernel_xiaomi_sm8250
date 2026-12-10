@@ -28,6 +28,9 @@
 struct cass_cpu_cand {
 	int cpu;
 	bool fits;
+	bool rt_blocked;
+	bool rt_pinned;
+	bool softirq_busy;
 	unsigned int exit_lat;
 	unsigned int nr_running;
 	unsigned long cap;
@@ -124,6 +127,10 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 #define cass_eq(a, b) ({ res = (a) == (b); })
 	long res;
 
+	/* Prefer a CPU that can dispatch the RT wakee immediately. */
+	if (cass_cmp(b->rt_blocked, a->rt_blocked))
+		goto done;
+
 	/* Honor uclamp even when neither CPU can reach the minimum. */
 	if ((a->cap_uclamp < uc_min || b->cap_uclamp < uc_min) &&
 	    cass_cmp(a->cap_uclamp, b->cap_uclamp))
@@ -137,6 +144,14 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (b->eff_util > b->cap_max && a->eff_util > a->cap_max &&
 	    cass_cmp(b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max,
 		     a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max))
+		goto done;
+
+	/* Avoid displacing a pinned RT task when capacity permits. */
+	if (cass_cmp(b->rt_pinned, a->rt_pinned))
+		goto done;
+
+	/* Avoid CPUs occupied by long softirqs. */
+	if (cass_cmp(b->softirq_busy, a->softirq_busy))
 		goto done;
 
 	/* Prefer the CPU that fits the task */
@@ -268,11 +283,6 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		curr->fits = __util_fits_cpu(p_util, uc_min, uc_max, cpu,
 					     &curr->cap_uclamp) > 0;
 
-		/* Prefer the CPU that more closely meets the uclamp minimum */
-		if (best && curr->cap_uclamp < uc_min &&
-		    curr->cap_uclamp < best->cap_uclamp)
-			continue;
-
 		/*
 		 * Check if this CPU is idle or only has SCHED_IDLE tasks. For
 		 * sync wakes, treat the current CPU as idle if @current is the
@@ -285,6 +295,37 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 
 			sync_idle = rq->nr_running - delayed == 1;
 		}
+
+		curr->rt_blocked = false;
+		curr->rt_pinned = false;
+		curr->softirq_busy = false;
+		/*
+		 * The RT wrapper holds RCU and handles valid sync handoffs
+		 * before calling CASS.
+		 */
+		if (rt) {
+			struct task_struct *rq_curr = READ_ONCE(rq->curr);
+
+			if (rq_curr) {
+				int prio = READ_ONCE(rq_curr->prio);
+				bool realtime = rt_prio(prio);
+
+				curr->rt_blocked = realtime &&
+						   prio <= p->prio;
+				curr->rt_pinned = realtime &&
+					READ_ONCE(rq_curr->nr_cpus_allowed) < 2;
+				curr->softirq_busy =
+					task_may_not_preempt(rq_curr, cpu);
+				sync_idle = sync_idle && !realtime;
+			}
+		}
+
+		/* Bypass the boost check when only @curr can dispatch RT. */
+		if (best && curr->cap_uclamp < uc_min &&
+		    curr->cap_uclamp < best->cap_uclamp &&
+		    (curr->rt_blocked || !best->rt_blocked))
+			continue;
+
 		if (sync_idle || choose_idle_cpu(cpu, p)) {
 			/* Nonzero exit latency indicates this CPU is idle */
 			curr->exit_lat = 1;
@@ -323,7 +364,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 * can handle the projected load.
 		 */
 		if (curr->exit_lat && !has_idle && curr->fits &&
-		    curr->eff_util <= curr->cap_max &&
+		    !curr->rt_blocked && !curr->rt_pinned &&
+		    !curr->softirq_busy && curr->eff_util <= curr->cap_max &&
 		    ((latency_sensitive && uc_min <= curr->cap_uclamp) ||
 		     uc_min <= arch_scale_min_freq_capacity(cpu)) &&
 		    !cass_prime_cpu(curr)) {
