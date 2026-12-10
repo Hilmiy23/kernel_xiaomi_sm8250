@@ -201,6 +201,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	int this_cpu = raw_smp_processor_id();
 	int p_cpu = task_cpu(p);
 	unsigned long p_util, p_util_avg, p_util_est, uc_min, uc_max;
+	bool latency_sensitive = false;
 	bool has_idle = false;
 	int cidx = 0, cpu, prev_llc_id;
 
@@ -214,6 +215,12 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 	uc_max = uclamp_eff_value(p, UCLAMP_MAX);
 	uc_min = min(uc_min, uc_max);
+
+	if (IS_ENABLED(CONFIG_UCLAMP_TASK_GROUP) && uc_min) {
+		rcu_read_lock();
+		latency_sensitive = uclamp_latency_sensitive(p);
+		rcu_read_unlock();
+	}
 
 	/*
 	 * When the LLC spans all CPUs (e.g. DynamIQ), every candidate shares
@@ -310,12 +317,15 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		/*
 		 * A busy candidate may be more energy efficient when @p is
 		 * boosted above the idle CPU's minimum capacity or the idle
-		 * CPU is prime. Only discard busy candidates once an idle CPU
-		 * fits @p and can handle the projected load.
+		 * CPU is prime. Latency-sensitive tasks may bypass the
+		 * frequency floor if the current capacity meets their boost.
+		 * Only discard busy candidates once an idle CPU fits @p and
+		 * can handle the projected load.
 		 */
 		if (curr->exit_lat && !has_idle && curr->fits &&
 		    curr->eff_util <= curr->cap_max &&
-		    uc_min <= arch_scale_min_freq_capacity(cpu) &&
+		    ((latency_sensitive && uc_min <= curr->cap_uclamp) ||
+		     uc_min <= arch_scale_min_freq_capacity(cpu)) &&
 		    !cass_prime_cpu(curr)) {
 			best = curr;
 			has_idle = true;
