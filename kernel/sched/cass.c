@@ -264,21 +264,6 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		curr->cpu = cpu;
 		if ((sync && cpu == this_cpu && rq->nr_running == 1) ||
 		    choose_idle_cpu(cpu, p)) {
-			/*
-			 * A non-idle candidate may be better for energy
-			 * efficiency when @p is uclamp boosted above @curr's
-			 * minimum capacity, or when the only idle candidate
-			 * found so far is the prime CPU. Otherwise, prefer idle
-			 * candidates.
-			 */
-			if (!has_idle && curr->fits &&
-			    uc_min <= arch_scale_min_freq_capacity(cpu) &&
-			    !cass_prime_cpu(curr)) {
-				/* Discard any previous non-idle candidate */
-				best = curr;
-				has_idle = true;
-			}
-
 			/* Nonzero exit latency indicates this CPU is idle */
 			curr->exit_lat = 1;
 
@@ -311,6 +296,20 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 * disregards thermal pressure.
 		 */
 		curr->eff_util = max(curr->util + curr->hard_util, uc_min);
+
+		/*
+		 * A busy candidate may be more energy efficient when @p is
+		 * boosted above the idle CPU's minimum capacity or the idle
+		 * CPU is prime. Only discard busy candidates once an idle CPU
+		 * fits @p and can handle the projected load.
+		 */
+		if (curr->exit_lat && !has_idle && curr->fits &&
+		    curr->eff_util <= curr->cap_max &&
+		    uc_min <= arch_scale_min_freq_capacity(cpu) &&
+		    !cass_prime_cpu(curr)) {
+			best = curr;
+			has_idle = true;
+		}
 
 		/* Clamp the utilization to the minimum performance threshold */
 		if (curr->util < uc_min)
