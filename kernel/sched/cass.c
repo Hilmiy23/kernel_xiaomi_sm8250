@@ -36,18 +36,18 @@ struct cass_cpu_cand {
 	unsigned long cap_no_therm;
 	unsigned long cap_orig;
 	unsigned long eff_util;
-	unsigned long hard_util;
 	unsigned long util;
 };
 
 static __always_inline
 void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 		   int p_cpu, unsigned long p_util_avg,
-		   unsigned long p_util_est)
+		   unsigned long p_util_est, unsigned long uc_min,
+		   unsigned long uc_max)
 {
 	struct rq *rq = cpu_rq(c->cpu);
 	struct cfs_rq *cfs_rq = &rq->cfs;
-	unsigned long est;
+	unsigned long est, irq, hard_util;
 
 	/* PELT includes the wakee's blocked load on its previous CPU. */
 	c->util = READ_ONCE(cfs_rq->avg.util_avg);
@@ -72,7 +72,8 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	}
 
 	/* Get the utilization of everything other than CFS tasks */
-	c->hard_util = cpu_util_rt(rq) + cpu_util_dl(rq) + cpu_util_irq(rq);
+	irq = cpu_util_irq(rq);
+	hard_util = cpu_util_rt(rq) + cpu_util_dl(rq) + irq;
 
 	/*
 	 * Account for lost capacity due to time spent in RT/DL tasks and IRQs.
@@ -80,10 +81,17 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	 * order to produce consistently balanced task placement results between
 	 * CFS and RT tasks when CASS selects a CPU for them.
 	 */
-	c->cap = c->cap_max - min(c->hard_util, c->cap_max - 1);
+	c->cap = c->cap_max - min(hard_util, c->cap_max - 1);
 
 	/* Get the current capacity with thermal pressure excluded */
-	c->cap_no_therm = c->cap_orig - min(c->hard_util, c->cap_orig - 1);
+	c->cap_no_therm = c->cap_orig - min(hard_util, c->cap_orig - 1);
+
+	/* Preserve IRQ and deadline bandwidth under an explicit clamp. */
+	c->eff_util = c->util + hard_util;
+	if (uc_max < SCHED_CAPACITY_SCALE)
+		c->eff_util = min(c->eff_util, uc_max);
+	c->eff_util = max3(c->eff_util, uc_min, irq + cpu_bw_dl(rq));
+	c->util = max(c->util, uc_min);
 }
 
 /*
@@ -197,8 +205,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	int cidx = 0, cpu, prev_llc_id;
 
 	/*
-	 * Get the utilization and uclamp minimum threshold for this task. Note
-	 * that RT tasks don't have per-entity load tracking.
+	 * Get the utilization and clamp thresholds for this task. RT tasks
+	 * lack per-entity load tracking.
 	 */
 	p_util = rt ? 0 : task_util_est(p);
 	p_util_avg = rt ? 0 : task_util(p);
@@ -235,6 +243,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
+		unsigned long eff_min = uc_min, eff_max = uc_max;
 		bool sync_idle = false;
 
 		/* RT and DL load is accounted for separately. */
@@ -290,18 +299,13 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		if (has_idle && !curr->fits)
 			continue;
 
-		/* Get this CPU's capacity and utilization */
+		/* Keep active clamps, including those from SCHED_IDLE tasks. */
+		if (!sync_idle && uclamp_is_used() && !uclamp_rq_is_idle(rq)) {
+			eff_min = max(eff_min, uclamp_rq_get(rq, UCLAMP_MIN));
+			eff_max = max(eff_max, uclamp_rq_get(rq, UCLAMP_MAX));
+		}
 		cass_cpu_util(curr, this_cpu, sync, p_cpu, p_util_avg,
-			      p_util_est);
-
-		/*
-		 * Calculate the effective utilization for this CPU candidate;
-		 * i.e., the utilization calculated by the CPU governor. This is
-		 * needed to evaluate whether or not a throttled CPU is
-		 * overloaded, since the relative utilization calculation
-		 * disregards thermal pressure.
-		 */
-		curr->eff_util = max(curr->util + curr->hard_util, uc_min);
+			      p_util_est, eff_min, eff_max);
 
 		/*
 		 * A busy candidate may be more energy efficient when @p is
@@ -316,10 +320,6 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			best = curr;
 			has_idle = true;
 		}
-
-		/* Clamp the utilization to the minimum performance threshold */
-		if (curr->util < uc_min)
-			curr->util = uc_min;
 
 		/*
 		 * Calculate the relative utilization for this CPU candidate
