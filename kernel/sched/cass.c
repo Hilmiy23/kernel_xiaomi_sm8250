@@ -235,6 +235,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
+		bool sync_idle = false;
 
 		/* RT and DL load is accounted for separately. */
 		curr->nr_running = READ_ONCE(rq->cfs.h_nr_runnable);
@@ -259,11 +260,16 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		/*
 		 * Check if this CPU is idle or only has SCHED_IDLE tasks. For
 		 * sync wakes, treat the current CPU as idle if @current is the
-		 * only running task.
+		 * only running task. For fair wakes, exclude delayed tasks
+		 * from the runnable count.
 		 */
 		curr->cpu = cpu;
-		if ((sync && cpu == this_cpu && rq->nr_running == 1) ||
-		    choose_idle_cpu(cpu, p)) {
+		if (sync && cpu == this_cpu) {
+			unsigned int delayed = rt ? 0 : cfs_h_nr_delayed(rq);
+
+			sync_idle = rq->nr_running - delayed == 1;
+		}
+		if (sync_idle || choose_idle_cpu(cpu, p)) {
 			/* Nonzero exit latency indicates this CPU is idle */
 			curr->exit_lat = 1;
 
