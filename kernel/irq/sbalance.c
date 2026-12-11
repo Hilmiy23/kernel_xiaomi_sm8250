@@ -177,7 +177,8 @@ static int move_irq_to_cpu(struct bal_irq *bi, int cpu)
 	if (irq_movable(desc) && !irqd_is_setaffinity_pending(data) &&
 	    READ_ONCE(desc->last_cpu) == bi->delivery_cpu &&
 	    cpumask_equal(irq_data_get_affinity_mask(data),
-			  to_cpumask(bi->affinity)))
+			  to_cpumask(bi->affinity)) &&
+	    !cpumask_equal(to_cpumask(bi->affinity), cpumask_of(cpu)))
 		ret = irq_set_affinity_locked(data, cpumask_of(cpu), false);
 
 	if (!ret) {
