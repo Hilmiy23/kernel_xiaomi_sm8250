@@ -28,6 +28,7 @@
 struct cass_cpu_cand {
 	int cpu;
 	bool fits;
+	bool overloaded;
 	bool rt_blocked;
 	bool rt_pinned;
 	bool softirq_busy;
@@ -94,6 +95,8 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	if (uc_max < SCHED_CAPACITY_SCALE)
 		c->eff_util = min(c->eff_util, uc_max);
 	c->eff_util = max3(c->eff_util, uc_min, irq + cpu_bw_dl(rq));
+	/* No task can use a CPU whose entire capacity is spent in IRQs. */
+	c->overloaded = irq >= c->cap_max || c->eff_util > c->cap_max;
 	c->util = max(c->util, uc_min);
 }
 
@@ -137,11 +140,11 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		goto done;
 
 	/* Prefer the CPU that's not overloaded */
-	if (cass_cmp(b->eff_util > b->cap_max, a->eff_util > a->cap_max))
+	if (cass_cmp(b->overloaded, a->overloaded))
 		goto done;
 
 	/* Prefer the CPU that's less overloaded if they're both overloaded */
-	if (b->eff_util > b->cap_max && a->eff_util > a->cap_max &&
+	if (b->overloaded && a->overloaded &&
 	    cass_cmp(b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max,
 		     a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max))
 		goto done;
@@ -365,7 +368,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 */
 		if (curr->exit_lat && !has_idle && curr->fits &&
 		    !curr->rt_blocked && !curr->rt_pinned &&
-		    !curr->softirq_busy && curr->eff_util <= curr->cap_max &&
+		    !curr->softirq_busy && !curr->overloaded &&
 		    ((latency_sensitive && uc_min <= curr->cap_uclamp) ||
 		     uc_min <= arch_scale_min_freq_capacity(cpu)) &&
 		    !cass_prime_cpu(curr)) {
