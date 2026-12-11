@@ -143,11 +143,19 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (cass_cmp(b->overloaded, a->overloaded))
 		goto done;
 
-	/* Prefer the CPU that's less overloaded if they're both overloaded */
-	if (b->overloaded && a->overloaded &&
-	    cass_cmp(b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max,
-		     a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max))
-		goto done;
+	/* Both candidates have the same overload status here. */
+	if (a->overloaded) {
+		unsigned long ua = a->eff_util, ub = b->eff_util;
+
+		/* Scaling by at least one preserves order. */
+		if (a->cap_max != b->cap_max ||
+		    a->cap_max > SCHED_CAPACITY_SCALE) {
+			ua = ua * SCHED_CAPACITY_SCALE / a->cap_max;
+			ub = ub * SCHED_CAPACITY_SCALE / b->cap_max;
+		}
+		if (cass_cmp(ub, ua))
+			goto done;
+	}
 
 	/* Avoid displacing a pinned RT task when capacity permits. */
 	if (cass_cmp(b->rt_pinned, a->rt_pinned))
