@@ -85,6 +85,11 @@ static u32 __accumulate_pelt_segments(u64 periods, u32 d1, u32 d3)
 
 #define cap_scale(v, s) ((v)*(s) >> SCHED_CAPACITY_SHIFT)
 
+enum pelt_signal {
+	PELT_ACTIVITY,
+	PELT_PRESSURE,
+};
+
 /*
  * Accumulate the three separate parts of the sum; d1 the remainder
  * of the last (incomplete) period, d2 the span of full periods and d3
@@ -108,12 +113,13 @@ static u32 __accumulate_pelt_segments(u64 periods, u32 d1, u32 d3)
  */
 static __always_inline u64
 accumulate_sum(u64 delta, struct sched_avg *sa,
-	       unsigned long load, unsigned long runnable, int running)
+	       unsigned long load, unsigned long runnable, int running,
+	       enum pelt_signal signal)
 {
 	u32 contrib = (u32)delta; /* p == 0 -> delta < 1024 */
 	u64 periods;
 	u64 divider;
-	bool eas_enable = sched_energy_enabled();
+	bool eas_enable = signal == PELT_ACTIVITY && sched_energy_enabled();
 
 	delta += sa->period_contrib;
 	periods = delta / 1024; /* A period is 1024us (~1ms) */
@@ -155,7 +161,8 @@ accumulate_sum(u64 delta, struct sched_avg *sa,
 
 	if (load) {
 		sa->load_sum += load * contrib;
-		sa->load_sum = min_t(u64, sa->load_sum, divider * load);
+		if (signal == PELT_ACTIVITY)
+			sa->load_sum = min_t(u64, sa->load_sum, divider * load);
 	}
 
 	if (runnable) {
@@ -203,7 +210,8 @@ accumulate_sum(u64 delta, struct sched_avg *sa,
  */
 static __always_inline int
 ___update_load_sum(u64 now, struct sched_avg *sa,
-		  unsigned long load, unsigned long runnable, int running)
+		  unsigned long load, unsigned long runnable, int running,
+		  enum pelt_signal signal)
 {
 	u64 delta;
 
@@ -248,7 +256,7 @@ ___update_load_sum(u64 now, struct sched_avg *sa,
 	 * Step 1: accumulate *_sum since last_update_time. If we haven't
 	 * crossed period boundaries, finish.
 	 */
-	if (!accumulate_sum(delta, sa, load, runnable, running))
+	if (!accumulate_sum(delta, sa, load, runnable, running, signal))
 		return 0;
 
 	return 1;
@@ -319,7 +327,7 @@ ___update_load_avg(struct sched_avg *sa, unsigned long load)
 
 int __update_load_avg_blocked_se(u64 now, struct sched_entity *se)
 {
-	if (___update_load_sum(now, &se->avg, 0, 0, 0)) {
+	if (___update_load_sum(now, &se->avg, 0, 0, 0, PELT_ACTIVITY)) {
 		___update_load_avg(&se->avg, se_weight(se));
                 trace_sched_load_se(se);
 		return 1;
@@ -331,7 +339,7 @@ int __update_load_avg_blocked_se(u64 now, struct sched_entity *se)
 int __update_load_avg_se(u64 now, struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
 	if (___update_load_sum(now, &se->avg, !!se->on_rq, se_runnable(se),
-				cfs_rq->curr == se)) {
+				cfs_rq->curr == se, PELT_ACTIVITY)) {
 
 		___update_load_avg(&se->avg, se_weight(se));
 		cfs_se_util_change(&se->avg);
@@ -349,7 +357,7 @@ int __update_load_avg_cfs_rq(u64 now, struct cfs_rq *cfs_rq)
 	if (___update_load_sum(now, &cfs_rq->avg,
 				scale_load_down(cfs_rq->load.weight),
 				cfs_rq->h_nr_runnable,
-				cfs_rq->curr != NULL)) {
+				cfs_rq->curr != NULL, PELT_ACTIVITY)) {
 
                 ___update_load_avg(&cfs_rq->avg, 1);
 
@@ -374,10 +382,8 @@ int __update_load_avg_cfs_rq(u64 now, struct cfs_rq *cfs_rq)
 
 int update_rt_rq_load_avg(u64 now, struct rq *rq, int running)
 {
-	if (___update_load_sum(now, &rq->avg_rt,
-				running,
-				running,
-				running)) {
+	if (___update_load_sum(now, &rq->avg_rt, running, running, running,
+			       PELT_ACTIVITY)) {
 
                 ___update_load_avg(&rq->avg_rt, 1);
 
@@ -402,10 +408,8 @@ int update_rt_rq_load_avg(u64 now, struct rq *rq, int running)
 
 int update_dl_rq_load_avg(u64 now, struct rq *rq, int running)
 {
-	if (___update_load_sum(now, &rq->avg_dl,
-				running,
-				running,
-				running)) {
+	if (___update_load_sum(now, &rq->avg_dl, running, running, running,
+			       PELT_ACTIVITY)) {
 
 		___update_load_avg(&rq->avg_dl, 1);
 		return 1;
@@ -416,26 +420,15 @@ int update_dl_rq_load_avg(u64 now, struct rq *rq, int running)
 
 #ifdef CONFIG_SCHED_THERMAL_PRESSURE
 /*
- * thermal:
- *
- *   load_sum = \Sum se->avg.load_sum but se->avg.load_sum is not tracked
- *
- *   util_avg and runnable_load_avg are not supported and meaningless.
- *
- * Unlike rt/dl utilization tracking that track time spent by a cpu
- * running a rt/dl task through util_avg, the average thermal pressure is
- * tracked through load_avg. This is because thermal pressure signal is
- * time weighted "delta" capacity unlike util_avg which is binary.
- * "delta capacity" =  actual capacity  -
- *			capped capacity a cpu due to a thermal event.
+ * Thermal pressure is the capacity lost to a thermal limit. Track it in
+ * load_avg, weighting each sample by its duration. Its average can exceed
+ * the latest sample after a partial release.
  */
 
 int update_thermal_load_avg(u64 now, struct rq *rq, u64 capacity)
 {
-	if (___update_load_sum(now, &rq->avg_thermal,
-			       capacity,
-			       capacity,
-			       capacity)) {
+	if (___update_load_sum(now, &rq->avg_thermal, capacity, 0, 0,
+			       PELT_PRESSURE)) {
 		___update_load_avg(&rq->avg_thermal, 1);
 		trace_pelt_thermal_tp(rq);
 		return 1;
@@ -480,14 +473,10 @@ int update_irq_load_avg(struct rq *rq, u64 running)
 	 * We can safely remove running from rq->clock because
 	 * rq->clock += delta with delta >= running
 	 */
-	ret = ___update_load_sum(rq->clock - running, &rq->avg_irq,
-				0,
-				0,
-				0);
-	ret += ___update_load_sum(rq->clock, &rq->avg_irq,
-				1,
-				1,
-				1);
+	ret = ___update_load_sum(rq->clock - running, &rq->avg_irq, 0, 0, 0,
+				 PELT_ACTIVITY);
+	ret += ___update_load_sum(rq->clock, &rq->avg_irq, 1, 1, 1,
+				  PELT_ACTIVITY);
 
 	if (ret)
 		___update_load_avg(&rq->avg_irq, 1);
