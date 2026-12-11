@@ -7,6 +7,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -129,73 +130,71 @@ static const u16 cpufreq_qcom_epss_std_offsets[REG_ARRAY_SIZE] = {
 static struct cpufreq_counter qcom_cpufreq_counter[NR_CPUS];
 static struct cpufreq_qcom *qcom_freq_domain_map[NR_CPUS];
 
-static unsigned int qcom_cpufreq_hw_get(unsigned int cpu);
+static unsigned int qcom_cpufreq_hw_domain_freq(struct cpufreq_qcom *c)
+{
+	u32 index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
+
+	return c->table[min(index, c->lut_max_entries - 1)].frequency;
+}
 
 static ssize_t dcvsh_freq_limit_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct cpufreq_qcom *c = container_of(attr, struct cpufreq_qcom,
 						freq_limit_attr);
-	return snprintf(buf, PAGE_SIZE, "%lu\n", c->dcvsh_freq_limit);
+	return snprintf(buf, PAGE_SIZE, "%lu\n",
+			READ_ONCE(c->dcvsh_freq_limit));
 }
 
-static unsigned long limits_mitigation_notify(struct cpufreq_qcom *c,
-					bool limit)
+static unsigned int dcvsh_policy_max_freq(unsigned int cpu)
 {
 	struct cpufreq_policy *policy;
-	u32 cpu;
-	unsigned long freq;
-	unsigned long max_capacity, capacity;
+	unsigned int max_freq = 0;
 
-	cpu = cpumask_first(&c->related_cpus);
-	policy = cpufreq_cpu_get_raw(cpu);
-	capacity = max_capacity = arch_scale_cpu_capacity(cpu);
-
-	if (limit) {
-		freq = readl_relaxed(c->reg_bases[REG_DOMAIN_STATE]) &
-				GENMASK(7, 0);
-		freq = DIV_ROUND_CLOSEST_ULL(freq * c->xo_rate, 1000);
-		if (policy) {
-			capacity = freq * max_capacity;
-			capacity /= policy->cpuinfo.max_freq;
-		}
-	} else {
-		if (!policy)
-			freq = U32_MAX;
-		else
-			freq = policy->cpuinfo.max_freq;
+	policy = cpufreq_cpu_get_related(cpu);
+	if (policy) {
+		down_read(&policy->rwsem);
+		if (!cpumask_empty(policy->cpus))
+			max_freq = policy->cpuinfo.max_freq;
+		up_read(&policy->rwsem);
+		cpufreq_cpu_put(policy);
 	}
 
-	/* A hardware frequency above the policy maximum is not pressure. */
-	capacity = min(capacity, max_capacity);
-	arch_set_thermal_pressure(&c->related_cpus, max_capacity - capacity);
-	trace_dcvsh_freq(cpumask_first(&c->related_cpus), freq);
-	c->dcvsh_freq_limit = freq;
-
-	return freq;
+	return max_freq;
 }
 
-static void limits_dcvsh_poll(struct work_struct *work)
+static unsigned long dcvsh_get_limit(struct cpufreq_qcom *c)
 {
-	struct cpufreq_qcom *c = container_of(work, struct cpufreq_qcom,
-						freq_poll_work.work);
-	unsigned long freq_limit, dcvsh_freq;
-	u32 regval, cpu;
+	u32 lval = readl_relaxed(c->reg_bases[REG_DOMAIN_STATE]);
 
-	mutex_lock(&c->dcvsh_lock);
+	lval &= GENMASK(7, 0);
+	return DIV_ROUND_CLOSEST_ULL((u64)lval * c->xo_rate, 1000);
+}
 
-	cpu = cpumask_first(&c->related_cpus);
+/* Called with dcvsh_lock held and the interrupt disabled. */
+static void dcvsh_check_throttle(struct cpufreq_qcom *c, bool from_irq)
+{
+	unsigned int cpu = cpumask_first(&c->related_cpus);
+	unsigned int max_freq = dcvsh_policy_max_freq(cpu);
+	unsigned long freq = U32_MAX, pressure = 0;
+	u32 regval;
 
-	freq_limit = limits_mitigation_notify(c, true);
+	/* The ready callback resumes polling when the policy comes online. */
+	if (!max_freq)
+		goto publish;
 
-	dcvsh_freq = qcom_cpufreq_hw_get(cpu);
+	freq = dcvsh_get_limit(c);
+	/* Report the IRQ sample and let the delayed poll confirm release. */
+	if (from_irq || freq < qcom_cpufreq_hw_domain_freq(c)) {
+		unsigned long capacity = arch_scale_cpu_capacity(cpu);
 
-	if (freq_limit < dcvsh_freq) {
+		if (freq < max_freq)
+			pressure = capacity - div_u64((u64)freq * capacity,
+						      max_freq);
 		mod_delayed_work(system_highpri_wq, &c->freq_poll_work,
 				msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
 	} else {
-		/* Update scheduler for throttle removal */
-		limits_mitigation_notify(c, false);
+		freq = max_freq;
 
 		regval = readl_relaxed(c->reg_bases[REG_INTR_CLR]);
 		regval |= GT_IRQ_STATUS;
@@ -204,7 +203,21 @@ static void limits_dcvsh_poll(struct work_struct *work)
 		c->is_irq_enabled = true;
 		enable_irq(c->dcvsh_irq);
 	}
+publish:
+	arch_set_thermal_pressure(&c->related_cpus, pressure);
+	trace_dcvsh_freq(cpu, freq);
+	WRITE_ONCE(c->dcvsh_freq_limit, freq);
+}
 
+static void limits_dcvsh_poll(struct work_struct *work)
+{
+	struct cpufreq_qcom *c = container_of(work, struct cpufreq_qcom,
+						freq_poll_work.work);
+
+	mutex_lock(&c->dcvsh_lock);
+	/* A newer sample may have been queued while this worker waited. */
+	if (!c->is_irq_enabled && !delayed_work_pending(&c->freq_poll_work))
+		dcvsh_check_throttle(c, false);
 	mutex_unlock(&c->dcvsh_lock);
 }
 
@@ -217,8 +230,7 @@ static bool dcvsh_core_count_change(struct cpufreq_qcom *c)
 	spin_lock_irqsave(&c->skip_data.lock, flags);
 	index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
 
-	freq = readl_relaxed(c->reg_bases[REG_DOMAIN_STATE]) & GENMASK(7, 0);
-	freq = DIV_ROUND_CLOSEST_ULL(freq * c->xo_rate, 1000);
+	freq = dcvsh_get_limit(c);
 
 	if ((index == c->skip_data.final_index) &&
 			(freq == c->skip_data.prev_freq)) {
@@ -251,10 +263,7 @@ static irqreturn_t dcvsh_handle_isr(int irq, void *data)
 
 		c->is_irq_enabled = false;
 		disable_irq_nosync(c->dcvsh_irq);
-		limits_mitigation_notify(c, true);
-		mod_delayed_work(system_highpri_wq, &c->freq_poll_work,
-				msecs_to_jiffies(LIMITS_POLLING_DELAY_MS));
-
+		dcvsh_check_throttle(c, true);
 	}
 done:
 	mutex_unlock(&c->dcvsh_lock);
@@ -316,20 +325,12 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 {
-	struct cpufreq_qcom *c;
-	struct cpufreq_policy *policy;
-	unsigned int index;
+	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
 
-	policy = cpufreq_cpu_get_raw(cpu);
 	if (!policy)
 		return 0;
 
-	c = policy->driver_data;
-
-	index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
-	index = min(index, c->lut_max_entries - 1);
-
-	return policy->freq_table[index].frequency;
+	return qcom_cpufreq_hw_domain_freq(policy->driver_data);
 }
 
 static unsigned int
@@ -384,22 +385,23 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	if (c->dcvsh_irq > 0 && !c->is_irq_requested) {
 		snprintf(c->dcvsh_irq_name, sizeof(c->dcvsh_irq_name),
 					"dcvsh-irq-%d", policy->cpu);
+		c->dcvsh_freq_limit = U32_MAX;
+		c->is_irq_enabled = true;
 		ret = devm_request_threaded_irq(cpu_dev, c->dcvsh_irq, NULL,
 			dcvsh_handle_isr, IRQF_TRIGGER_HIGH | IRQF_ONESHOT |
 			IRQF_NO_SUSPEND, c->dcvsh_irq_name, c);
 		if (ret) {
+			c->is_irq_enabled = false;
 			dev_err(cpu_dev, "Failed to register irq %d\n", ret);
 			return ret;
 		}
 
 		c->is_irq_requested = true;
-		c->is_irq_enabled = true;
 
 		sysfs_attr_init(&c->freq_limit_attr.attr);
 		c->freq_limit_attr.attr.name = "dcvsh_freq_limit";
 		c->freq_limit_attr.show = dcvsh_freq_limit_show;
 		c->freq_limit_attr.attr.mode = 0444;
-		c->dcvsh_freq_limit = U32_MAX;
 		device_create_file(cpu_dev, &c->freq_limit_attr);
 	}
 
@@ -415,8 +417,17 @@ static struct freq_attr *qcom_cpufreq_hw_attr[] = {
 static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 {
 	static struct thermal_cooling_device *cdev[NR_CPUS];
+	struct cpufreq_qcom *c = policy->driver_data;
 	struct device_node *np;
 	unsigned int cpu = policy->cpu;
+
+	if (c->is_irq_requested) {
+		mutex_lock(&c->dcvsh_lock);
+		if (!c->is_irq_enabled)
+			queue_delayed_work(system_highpri_wq,
+					   &c->freq_poll_work, 0);
+		mutex_unlock(&c->dcvsh_lock);
+	}
 
 	if (cdev[cpu])
 		return;
