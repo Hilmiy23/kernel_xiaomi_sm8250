@@ -55,6 +55,8 @@ struct bal_irq {
 	unsigned int delta_nr;
 	unsigned int old_nr;
 	unsigned int delivery_cpu;
+	unsigned int target_cpu;
+	unsigned int target_nr;
 	unsigned long affinity[];
 };
 
@@ -79,7 +81,11 @@ void sbalance_desc_add(struct irq_desc *desc)
 	if (WARN_ON(!bi))
 		return;
 
-	*bi = (typeof(*bi)){ .desc = desc, .delivery_cpu = nr_cpu_ids };
+	*bi = (typeof(*bi)){
+		.desc = desc,
+		.delivery_cpu = nr_cpu_ids,
+		.target_cpu = nr_cpu_ids,
+	};
 	spin_lock(&bal_irq_lock);
 	list_add_tail_rcu(&bi->node, &bal_irq_list);
 	spin_unlock(&bal_irq_lock);
@@ -126,6 +132,7 @@ static bool update_irq_data(struct bal_irq *bi)
 	cpu = READ_ONCE(desc->last_cpu);
 	if (!irq_movable(desc) || cpu >= nr_cpu_ids || !cpu_active(cpu)) {
 		bi->delivery_cpu = nr_cpu_ids;
+		bi->target_cpu = nr_cpu_ids;
 		goto unlock;
 	}
 
@@ -133,8 +140,20 @@ static bool update_irq_data(struct bal_irq *bi)
 	 * The requested affinity can differ from the CPU that serviced the
 	 * IRQ. Only compare counter samples from the same CPU.
 	 */
-	nr = *per_cpu_ptr(desc->kstat_irqs, cpu);
-	bi->delta_nr = cpu == bi->delivery_cpu ? nr - bi->old_nr : 0;
+	nr = READ_ONCE(*per_cpu_ptr(desc->kstat_irqs, cpu));
+	if (cpu == bi->delivery_cpu) {
+		/* An idle poll must not discard a pending target sample. */
+		if (nr == bi->old_nr)
+			goto unlock;
+		bi->delta_nr = nr - bi->old_nr;
+	} else if (cpu == bi->target_cpu) {
+		bi->delta_nr = nr - bi->target_nr;
+	} else {
+		/* First poll or a move to an unsampled CPU. */
+		bi->delta_nr = 0;
+	}
+
+	bi->target_cpu = nr_cpu_ids;
 	bi->delivery_cpu = cpu;
 	bi->old_nr = nr;
 	if (bi->delta_nr && !irqd_is_setaffinity_pending(&desc->irq_data)) {
@@ -160,6 +179,14 @@ static int move_irq_to_cpu(struct bal_irq *bi, int cpu)
 	    cpumask_equal(irq_data_get_affinity_mask(data),
 			  to_cpumask(bi->affinity)))
 		ret = irq_set_affinity_locked(data, cpumask_of(cpu), false);
+
+	if (!ret) {
+		/* Keep both baselines until the IRQ fires again. */
+		bi->old_nr = READ_ONCE(*per_cpu_ptr(desc->kstat_irqs,
+						    bi->delivery_cpu));
+		bi->target_cpu = cpu;
+		bi->target_nr = READ_ONCE(*per_cpu_ptr(desc->kstat_irqs, cpu));
+	}
 	raw_spin_unlock_irq(&desc->lock);
 
 	if (!ret)
