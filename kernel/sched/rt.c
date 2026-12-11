@@ -1388,9 +1388,10 @@ static inline bool should_honor_rt_sync(struct rq *rq, struct task_struct *p,
 	 * and force it to run for a likely small time after the RT wakee is
 	 * done. So, only honor RT sync wakeups from RT wakers.
 	 */
-	return sync && task_has_rt_policy(rq->curr) &&
-		p->prio <= rq->rt.highest_prio.next &&
-		rq->rt.rt_nr_running <= 2;
+	return sync && in_task() && !(current->flags & PF_EXITING) &&
+	       !dl_task(current) && task_has_rt_policy(rq->curr) &&
+	       p->prio <= rq->rt.highest_prio.next &&
+	       rq->rt.rt_nr_running <= 2;
 }
 #else
 static inline bool should_honor_rt_sync(struct rq *rq, struct task_struct *p,
