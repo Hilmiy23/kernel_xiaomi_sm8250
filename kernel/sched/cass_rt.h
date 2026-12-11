@@ -31,7 +31,7 @@ cass_select_task_rq_rt_filtered(struct task_struct *p, int cpu, int wake_flags)
 	    cpumask_test_cpu(this_cpu, lowest_mask))
 		target = this_cpu;
 	else
-		target = cass_select_task_rq_rt(p, cpu, wake_flags,
+		target = cass_select_task_rq_rt(p, cpu, wake_flags & ~WF_SYNC,
 						lowest_mask);
 	rcu_read_unlock();
 
