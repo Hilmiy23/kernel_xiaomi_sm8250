@@ -7,6 +7,18 @@
 int cass_select_task_rq_rt(struct task_struct *p, int prev_cpu, int wake_flags,
 			   const struct cpumask *cpus);
 
+static bool cass_rt_fits_capacity(struct task_struct *p, int cpu)
+{
+	unsigned long min_util = uclamp_eff_value(p, UCLAMP_MIN);
+	unsigned long capacity;
+
+	if (!min_util)
+		return true;
+
+	capacity = capacity_limit_of(cpu, arch_scale_thermal_pressure(cpu));
+	return min(min_util, uclamp_eff_value(p, UCLAMP_MAX)) <= capacity;
+}
+
 static int
 cass_select_task_rq_rt_filtered(struct task_struct *p, int cpu, int wake_flags)
 {
@@ -22,7 +34,7 @@ cass_select_task_rq_rt_filtered(struct task_struct *p, int cpu, int wake_flags)
 	rcu_read_lock();
 	/* Keep RT priority and softirq admission ahead of load balancing. */
 	if (!cpupri_find_fitness(&task_rq(p)->rd->cpupri, p, lowest_mask,
-				 rt_task_fits_capacity)) {
+				 cass_rt_fits_capacity)) {
 		rcu_read_unlock();
 		return select_task_rq_rt(p, cpu, wake_flags);
 	}
