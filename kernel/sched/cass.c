@@ -43,6 +43,17 @@ struct cass_cpu_cand {
 	unsigned long util;
 };
 
+/* Mirror scale_rt_capacity() and keep the ranking divisor positive. */
+static __always_inline unsigned long
+cass_scale_capacity(unsigned long cap, unsigned long used, unsigned long irq)
+{
+	if (unlikely(used >= cap || irq >= cap))
+		return 1;
+	if (!used || !irq)
+		return cap - used - irq;
+	return max(scale_irq_capacity(cap - used, irq, cap), 1UL);
+}
+
 static __always_inline
 void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 		   int p_cpu, unsigned long p_util_avg,
@@ -51,7 +62,7 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 {
 	struct rq *rq = cpu_rq(c->cpu);
 	struct cfs_rq *cfs_rq = &rq->cfs;
-	unsigned long est, irq, hard_util;
+	unsigned long est, irq, used;
 
 	/* PELT includes the wakee's blocked load on its previous CPU. */
 	c->util = READ_ONCE(cfs_rq->avg.util_avg);
@@ -77,7 +88,7 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 
 	/* Get the utilization of everything other than CFS tasks */
 	irq = cpu_util_irq(rq);
-	hard_util = cpu_util_rt(rq) + cpu_util_dl(rq) + irq;
+	used = cpu_util_rt(rq) + cpu_util_dl(rq);
 
 	/*
 	 * Account for lost capacity due to time spent in RT/DL tasks and IRQs.
@@ -85,13 +96,13 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	 * order to produce consistently balanced task placement results between
 	 * CFS and RT tasks when CASS selects a CPU for them.
 	 */
-	c->cap = c->cap_max - min(hard_util, c->cap_max - 1);
-
-	/* Get the current capacity with thermal pressure excluded */
-	c->cap_no_therm = c->cap_orig - min(hard_util, c->cap_orig - 1);
+	c->cap = cass_scale_capacity(c->cap_max, used, irq);
+	c->cap_no_therm = c->cap;
+	if (c->cap_orig != c->cap_max)
+		c->cap_no_therm = cass_scale_capacity(c->cap_orig, used, irq);
 
 	/* Preserve IRQ and deadline bandwidth under an explicit clamp. */
-	c->eff_util = c->util + hard_util;
+	c->eff_util = c->util + used + irq;
 	if (uc_max < SCHED_CAPACITY_SCALE)
 		c->eff_util = min(c->eff_util, uc_max);
 	c->eff_util = max3(c->eff_util, uc_min, irq + cpu_bw_dl(rq));
