@@ -48,7 +48,9 @@ static int convert_prio(int prio)
 static inline int __cpupri_find(struct cpupri *cp, struct task_struct *p,
 				struct cpumask *lowest_mask, int idx)
 {
-	struct cpupri_vec *vec  = &cp->pri_to_cpu[idx];
+	struct root_domain *rd = container_of(cp, struct root_domain, cpupri);
+	struct cpupri_vec *vec = &cp->pri_to_cpu[idx];
+	int cpu;
 	int skip = 0;
 
 	if (!atomic_read(&(vec)->count))
@@ -77,25 +79,18 @@ static inline int __cpupri_find(struct cpupri *cp, struct task_struct *p,
 	if (skip)
 		return 0;
 
-	if (cpumask_any_and(&p->cpus_allowed, vec->mask) >= nr_cpu_ids)
+	/* Runnable deadline tasks take precedence over every RT priority. */
+	if (!lowest_mask) {
+		for_each_cpu_and(cpu, &p->cpus_allowed, vec->mask) {
+			if (cpumask_test_cpu(cpu, rd->cpudl.free_cpus))
+				return 1;
+		}
 		return 0;
-
-	if (lowest_mask) {
-		cpumask_and(lowest_mask, &p->cpus_allowed, vec->mask);
-		cpumask_and(lowest_mask, lowest_mask, cpu_active_mask);
-		/*
-		 * We have to ensure that we have at least one bit
-		 * still set in the array, since the map could have
-		 * been concurrently emptied between the first and
-		 * second reads of vec->mask.  If we hit this
-		 * condition, simply act as though we never hit this
-		 * priority level and continue on.
-		 */
-		if (cpumask_empty(lowest_mask))
-			return 0;
 	}
 
-	return 1;
+	cpumask_and(lowest_mask, &p->cpus_allowed, vec->mask);
+	cpumask_and(lowest_mask, lowest_mask, cpu_active_mask);
+	return cpumask_and(lowest_mask, lowest_mask, rd->cpudl.free_cpus);
 }
 
 int cpupri_find(struct cpupri *cp, struct task_struct *p,
