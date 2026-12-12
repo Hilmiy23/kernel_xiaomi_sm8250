@@ -581,9 +581,19 @@ static void pm_qos_irq_notify(struct irq_affinity_notify *notify,
 					struct pm_qos_request, irq_notify);
 	struct pm_qos_constraints *c =
 				pm_qos_array[req->pm_qos_class]->constraints;
+	unsigned long cpus = 0;
+	int value;
 
-	pm_qos_update_target_cpus(c, &req->node, PM_QOS_UPDATE_REQ,
-				  req->node.prio, *cpumask_bits(mask), false);
+	/* An affinity change only affects the per-CPU limits. */
+	spin_lock(&pm_qos_lock);
+	pm_qos_set_value_for_cpus(req, c, &cpus, *cpumask_bits(mask),
+				  PM_QOS_UPDATE_REQ, false);
+	value = pm_qos_read_value(c);
+	spin_unlock(&pm_qos_lock);
+
+	trace_pm_qos_update_target(PM_QOS_UPDATE_REQ, value, value);
+	if (cpus && c->notifiers)
+		blocking_notifier_call_chain(c->notifiers, value, &cpus);
 }
 #endif
 
