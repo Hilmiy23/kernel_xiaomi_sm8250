@@ -7,6 +7,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/msm_adreno_devfreq.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 
 #include "devfreq_trace.h"
@@ -307,6 +308,12 @@ static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
 {
 	struct devfreq_msm_adreno_tz_data *priv;
 	int result = 0;
+
+	/* The core also sends STOP after a failed START. */
+	if ((event == DEVFREQ_GOV_START || event == DEVFREQ_GOV_STOP) &&
+	    !of_device_is_compatible(devfreq->dev.parent->of_node,
+				     "qcom,kgsl-busmon"))
+		return -EINVAL;
 
 	mutex_lock(&devfreq->lock);
 	priv = devfreq->data;
