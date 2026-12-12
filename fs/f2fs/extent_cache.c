@@ -676,17 +676,18 @@ static unsigned int __destroy_extent_node(struct inode *inode,
 				READ_EXTENT_CACHE_SHRINK_NUMBER :
 				AGE_EXTENT_CACHE_SHRINK_NUMBER;
 	unsigned int node_cnt = 0;
+	bool more;
 
 	if (!et || !atomic_read(&et->node_cnt))
 		return 0;
 
-	while (atomic_read(&et->node_cnt)) {
+	do {
 		write_lock(&et->lock);
 		node_cnt += __free_extent_tree(sbi, et, nr_shrink);
+		/* Writeback can refill a live tree as soon as we unlock. */
+		more = atomic_read(&et->node_cnt);
 		write_unlock(&et->lock);
-	}
-
-	f2fs_bug_on(sbi, atomic_read(&et->node_cnt));
+	} while (more);
 
 	return node_cnt;
 }
