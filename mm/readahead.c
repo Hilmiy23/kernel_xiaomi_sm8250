@@ -153,7 +153,7 @@ out:
  */
 unsigned int __do_page_cache_readahead(struct address_space *mapping,
 		struct file *filp, pgoff_t offset, unsigned long nr_to_read,
-		unsigned long lookahead_size, bool forced)
+		unsigned long lookahead_size, bool willneed)
 {
 	struct inode *inode = mapping->host;
 	struct page *page;
@@ -212,21 +212,16 @@ unsigned int __do_page_cache_readahead(struct address_space *mapping,
 		read_pages(mapping, filp, &page_pool, nr_pages, gfp_mask);
 	BUG_ON(!list_empty(&page_pool));
 
-	/*
-	 * Stamp MADV_WILLNEED pages so MGLRU gives them an extra trip
-	 * in the active list before eviction.
-	 *
-	 * Run a post-readahead lookup so both newly read pages and pages
-	 * already present in the page cache receive the hint flag.
-	 */
-	if (forced && lru_gen_enabled()) {
+	/* Pin both resident and newly read pages against reuse. */
+	if (willneed && lru_gen_enabled()) {
 		unsigned long i;
 
 		for (i = 0; i < nr_to_read; i++) {
-			struct page *p = xa_load(&mapping->i_pages, offset + i);
-
-			if (p && !xa_is_value(p))
-				set_bit(PG_willneed_hint, &p->flags);
+			page = find_get_page(mapping, offset + i);
+			if (!page)
+				continue;
+			set_bit(PG_willneed_hint, &page->flags);
+			put_page(page);
 		}
 	}
 
@@ -238,8 +233,9 @@ out:
  * Chunk the readahead into 2 megabyte units, so that we don't pin too much
  * memory at once.
  */
-int force_page_cache_readahead(struct address_space *mapping, struct file *filp,
-			       pgoff_t offset, unsigned long nr_to_read)
+static int __force_page_cache_readahead(struct address_space *mapping,
+		struct file *filp, pgoff_t offset, unsigned long nr_to_read,
+		bool willneed)
 {
 	struct backing_dev_info *bdi = inode_to_bdi(mapping->host);
 	struct file_ra_state *ra = &filp->f_ra;
@@ -259,12 +255,20 @@ int force_page_cache_readahead(struct address_space *mapping, struct file *filp,
 
 		if (this_chunk > nr_to_read)
 			this_chunk = nr_to_read;
-		__do_page_cache_readahead(mapping, filp, offset, this_chunk, 0, true);
+		__do_page_cache_readahead(mapping, filp, offset, this_chunk, 0,
+					  willneed);
 
 		offset += this_chunk;
 		nr_to_read -= this_chunk;
 	}
 	return 0;
+}
+
+int force_page_cache_readahead(struct address_space *mapping, struct file *filp,
+			       pgoff_t offset, unsigned long nr_to_read)
+{
+	return __force_page_cache_readahead(mapping, filp, offset, nr_to_read,
+					    true);
 }
 
 /*
@@ -540,7 +544,8 @@ void page_cache_sync_readahead(struct address_space *mapping,
 
 	/* be dumb */
 	if (filp && (filp->f_mode & FMODE_RANDOM)) {
-		force_page_cache_readahead(mapping, filp, offset, req_size);
+		__force_page_cache_readahead(mapping, filp, offset, req_size,
+					     false);
 		return;
 	}
 
