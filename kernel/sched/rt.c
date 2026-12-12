@@ -1407,7 +1407,8 @@ static void
 enqueue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 {
 	struct sched_rt_entity *rt_se = &p->rt;
-	bool sync = !!(flags & ENQUEUE_WAKEUP_SYNC);
+	/* Only the waker can hand its CPU to the wakee. */
+	bool sync = (flags & ENQUEUE_WAKEUP_SYNC) && rq->curr == current;
 
 	schedtune_enqueue_task(p, cpu_of(rq));
 
