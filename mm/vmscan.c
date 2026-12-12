@@ -3724,6 +3724,16 @@ static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_
 		if (!mem_cgroup_trylock_pages(memcg))
 			break;
 
+		/*
+		 * The iterator pins mm_count, but 4.19 exit_mmap() can free
+		 * VMAs without taking mmap_sem. Pin mm_users for this batch
+		 * only and release it before cond_resched().
+		 */
+		if (!mmget_not_zero(mm)) {
+			mem_cgroup_unlock_pages();
+			break;
+		}
+
 		/* the caller might be holding the lock for write */
 		if (down_read_trylock(&mm->mmap_sem)) {
 			err = walk_page_range(mm, walk->next_addr, ULONG_MAX,
@@ -3733,6 +3743,7 @@ static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_
 		}
 
 		mem_cgroup_unlock_pages();
+		mmput_async(mm);
 
 		if (walk->batched) {
 			spin_lock_irq(&lruvec->lru_lock);
