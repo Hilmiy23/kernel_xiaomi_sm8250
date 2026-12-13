@@ -389,21 +389,13 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
  * @sg_cpu: the sugov data for the cpu to boost
  * @time: the update time from the caller
  * @max_cap: the max CPU capacity
+ * @advance: this CPU triggered the policy update
  *
- * A CPU running a task which woken up after an IO operation can have its
- * utilization boosted to speed up the completion of those IO operations.
- * The IO boost value is increased each time a task wakes up from IO, in
- * sugov_iowait_apply(), and it's instead decreased by this function,
- * each time an increase has not been requested (!iowait_boost_pending).
- *
- * A CPU which also appears to have been idle for at least one tick has also
- * its IO boost utilization reset.
- *
- * This mechanism is designed to boost high frequently IO waiting tasks, while
- * being more conservative on tasks which does sporadic IO operations.
+ * A sibling can use the boost until it expires, but only the CPU that
+ * requested it may consume a pending increase or decay the boost.
  */
 static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
-			       unsigned long max_cap)
+					unsigned long max_cap, bool advance)
 {
 	/* No boost currently required */
 	if (!sg_cpu->iowait_boost)
@@ -413,18 +405,15 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 	if (sugov_iowait_reset(sg_cpu, time, false))
 		return 0;
 
-	if (!sg_cpu->iowait_boost_pending) {
-		/*
-		 * No boost pending; reduce the boost value.
-		 */
-		sg_cpu->iowait_boost >>= 1;
-		if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN) {
-			sg_cpu->iowait_boost = 0;
-			return 0;
+	if (advance) {
+		if (sg_cpu->iowait_boost_pending) {
+			sg_cpu->iowait_boost_pending = false;
+		} else {
+			sg_cpu->iowait_boost >>= 1;
+			if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN)
+				sg_cpu->iowait_boost = 0;
 		}
 	}
-
-	sg_cpu->iowait_boost_pending = false;
 
 	/*
 	 * sg_cpu->util is already in capacity scale; convert iowait_boost
@@ -457,7 +446,7 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
 		return false;
 
-	boost = sugov_iowait_apply(sg_cpu, time, max_cap);
+	boost = sugov_iowait_apply(sg_cpu, time, max_cap, true);
 	sugov_get_util(sg_cpu, boost);
 
 	return true;
@@ -526,7 +515,8 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long boost;
 
-		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
+		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap,
+					    j_sg_cpu == sg_cpu);
 		sugov_get_util(j_sg_cpu, boost);
 
 		util = max(j_sg_cpu->util, util);
