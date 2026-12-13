@@ -313,8 +313,6 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 		return 0;
 	}
 
-	hw->get_cnt(hw);
-
 	for (i = 0; i < hw->num_cores; i++) {
 		ratio = hw->core_stats[i].inst_count;
 

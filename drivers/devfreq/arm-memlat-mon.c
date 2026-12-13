@@ -252,11 +252,13 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 	}
 }
 
-static unsigned long get_cnt(struct memlat_hwmon *hw)
+/* Publish only complete samples to asynchronous devfreq updates. */
+static void memlat_publish_stats(struct memlat_mon *mon)
 {
-	struct memlat_mon *mon = to_mon(hw);
 	struct memlat_cpu_grp *cpu_grp = mon->cpu_grp;
 	unsigned int cpu;
+
+	lockdep_assert_held(&mon->hw.df->lock);
 
 	for_each_cpu(cpu, &mon->cpus) {
 		struct cpu_data *cpu_data = to_cpu_data(cpu_grp, cpu);
@@ -285,8 +287,6 @@ static unsigned long get_cnt(struct memlat_hwmon *hw)
 		else
 			devstats->wb_pct = 0;
 	}
-
-	return 0;
 }
 
 static void delete_event(struct event_data *event)
@@ -454,6 +454,7 @@ static void memlat_update_freqs(struct memlat_cpu_grp *cpu_grp)
 
 		df = mon->hw.df;
 		mutex_lock(&df->lock);
+		memlat_publish_stats(mon);
 		ret = update_devfreq(df);
 		if (ret < 0)
 			dev_err_ratelimited(mon->hw.dev,
@@ -933,7 +934,6 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 	hw->stop_hwmon = &stop_hwmon;
 	hw->suspend_hwmon = &suspend_hwmon;
 	hw->resume_hwmon = &resume_hwmon;
-	hw->get_cnt = &get_cnt;
 	if (of_get_child_count(dev->of_node))
 		hw->get_child_of_node = &parse_child_nodes;
 	hw->request_update_ms = &request_update_ms;
