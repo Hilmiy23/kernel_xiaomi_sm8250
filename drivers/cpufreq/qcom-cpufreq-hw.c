@@ -57,6 +57,7 @@ static bool accumulative_counter;
 
 struct skipped_freq {
 	bool skip;
+	bool requested;
 	u32 freq;
 	u32 cc;
 	u32 prev_index;
@@ -303,16 +304,33 @@ EXPORT_SYMBOL_GPL(qcom_cpufreq_get_cpu_cycle_counter);
 static void qcom_cpufreq_hw_set_index(struct cpufreq_qcom *c,
 				    unsigned int index)
 {
+	struct skipped_freq *skip = &c->skip_data;
 	unsigned long flags;
 
-	if (c->skip_data.skip && index == c->skip_data.high_temp_index) {
-		spin_lock_irqsave(&c->skip_data.lock, flags);
-		writel_relaxed(c->skip_data.final_index,
-				c->reg_bases[REG_PERF_STATE]);
-		spin_unlock_irqrestore(&c->skip_data.lock, flags);
-	} else {
+	if (!skip->skip) {
 		writel_relaxed(index, c->reg_bases[REG_PERF_STATE]);
+		return;
 	}
+
+	spin_lock_irqsave(&skip->lock, flags);
+	skip->requested = index == skip->high_temp_index;
+	if (skip->requested)
+		index = skip->final_index;
+	writel_relaxed(index, c->reg_bases[REG_PERF_STATE]);
+	spin_unlock_irqrestore(&skip->lock, flags);
+}
+
+static void qcom_cpufreq_hw_set_temp(struct cpufreq_qcom *c, bool hot)
+{
+	struct skipped_freq *skip = &c->skip_data;
+	unsigned long flags;
+
+	/* policy->cur is updated only after the driver returns. */
+	spin_lock_irqsave(&skip->lock, flags);
+	skip->final_index = hot ? skip->high_temp_index : skip->low_temp_index;
+	if (skip->requested)
+		writel_relaxed(skip->final_index, c->reg_bases[REG_PERF_STATE]);
+	spin_unlock_irqrestore(&skip->lock, flags);
 }
 
 static int
@@ -663,6 +681,9 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 			devm_kfree(dev, of_table);
 
 	if (c->skip_data.skip) {
+		/* Seed the logical request before CPUFreq takes over. */
+		c->skip_data.requested =
+			qcom_cpufreq_hw_domain_freq(c) == c->skip_data.freq;
 		pr_info("%s Skip: Index[%u], Frequency[%u], Core Count %u, Final Index %u Actual Index %u Prev_Freq[%u] Prev_Index[%u] Prev_CC[%u]\n",
 				__func__, c->skip_data.high_temp_index,
 				c->skip_data.freq, c->skip_data.cc,
@@ -843,12 +864,6 @@ static int cpufreq_hw_set_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cooling_cdev *cpu_cdev = cdev->devdata;
 	struct cpufreq_policy *policy;
-	struct cpufreq_qcom *c;
-	unsigned long flags;
-
-
-	if (cpu_cdev->cpu_id == -1)
-		return -ENODEV;
 
 	if (state > CPUFREQ_HW_HIGH_TEMP_LEVEL)
 		return -EINVAL;
@@ -860,24 +875,10 @@ static int cpufreq_hw_set_cur_state(struct thermal_cooling_device *cdev,
 	if (!policy)
 		return 0;
 
-	c = policy->driver_data;
+	qcom_cpufreq_hw_set_temp(policy->driver_data, state);
 	cpu_cdev->cpu_cooling_state = state;
 
-	if (state == CPUFREQ_HW_HIGH_TEMP_LEVEL) {
-		spin_lock_irqsave(&c->skip_data.lock, flags);
-		c->skip_data.final_index = c->skip_data.high_temp_index;
-		spin_unlock_irqrestore(&c->skip_data.lock, flags);
-	} else {
-		spin_lock_irqsave(&c->skip_data.lock, flags);
-		c->skip_data.final_index = c->skip_data.low_temp_index;
-		spin_unlock_irqrestore(&c->skip_data.lock, flags);
-	}
-
-	if (policy->cur != c->skip_data.freq)
-		return 0;
-
-	return qcom_cpufreq_hw_target_index(policy,
-					c->skip_data.high_temp_index);
+	return 0;
 }
 
 static int cpufreq_hw_get_cur_state(struct thermal_cooling_device *cdev,
@@ -919,7 +920,6 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 				GFP_KERNEL);
 		if (!cpu_cdev)
 			return -ENOMEM;
-		cpu_cdev->cpu_id = -1;
 		cpu_cdev->cpu_cooling_state = false;
 		cpu_cdev->cdev = NULL;
 		cpu_cdev->np = cpu_np;
@@ -946,8 +946,7 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 					pr_err("Cooling register failed for %s, ret: %ld\n",
 						cdev_name,
 						PTR_ERR(cpu_cdev->cdev));
-					c->skip_data.final_index =
-						c->skip_data.high_temp_index;
+					qcom_cpufreq_hw_set_temp(c, true);
 					break;
 				}
 				pr_info("CPUFREQ-HW cooling device %d %s\n",
