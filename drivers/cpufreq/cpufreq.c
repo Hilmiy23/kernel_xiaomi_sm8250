@@ -546,6 +546,9 @@ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 		idx = cpufreq_frequency_table_target(policy, target_freq,
 						     CPUFREQ_RELATION_L);
 		policy->cached_resolved_idx = idx;
+		if (unlikely(idx < 0))
+			return 0;
+
 		return policy->freq_table[idx].frequency;
 	}
 

@@ -178,6 +178,11 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 {
 	unsigned int freq;
 
+	if (unlikely(!next_freq)) {
+		sg_policy->need_freq_update = true;
+		return;
+	}
+
 	if (!sugov_update_next_freq(sg_policy, time, next_freq))
 		return;
 

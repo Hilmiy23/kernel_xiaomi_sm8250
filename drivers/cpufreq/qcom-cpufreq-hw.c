@@ -333,20 +333,51 @@ static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 	return qcom_cpufreq_hw_domain_freq(policy->driver_data);
 }
 
+static int qcom_cpufreq_hw_verify(struct cpufreq_policy *policy)
+{
+	struct cpufreq_frequency_table *pos;
+	unsigned int low = UINT_MAX, high = 0;
+
+	if (!policy->freq_table)
+		return -ENODEV;
+
+	cpufreq_verify_within_cpu_limits(policy);
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		if (pos->frequency >= policy->min)
+			low = min(low, pos->frequency);
+		if (pos->frequency <= policy->max)
+			high = max(high, pos->frequency);
+	}
+	if (!high || low == UINT_MAX)
+		return -EINVAL;
+
+	/* If both bounds fall in the same LUT gap, honor the ceiling. */
+	policy->max = high;
+	policy->min = min(low, high);
+	return 0;
+}
+
 static unsigned int
 qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 			    unsigned int target_freq)
 {
-	int index;
+	struct cpufreq_qcom *c = policy->driver_data;
+	int index = policy->cached_resolved_idx;
 
-	index = policy->cached_resolved_idx;
-	if (index < 0)
+	/* The core may have clamped a previously resolved request. */
+	if (unlikely((unsigned int)index >= c->lut_max_entries ||
+		     c->table[index].frequency != target_freq)) {
+		index = cpufreq_frequency_table_target(policy, target_freq,
+						       CPUFREQ_RELATION_L);
+		if (unlikely((unsigned int)index >= c->lut_max_entries))
+			return 0;
+	}
+
+	if (unlikely(c->table[index].frequency > READ_ONCE(policy->max)))
 		return 0;
 
-	if (qcom_cpufreq_hw_target_index(policy, index))
-		return 0;
-
-	return policy->freq_table[index].frequency;
+	qcom_cpufreq_hw_set_index(c, index);
+	return c->table[index].frequency;
 }
 
 static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
@@ -455,7 +486,7 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY,
-	.verify		= cpufreq_generic_frequency_table_verify,
+	.verify		= qcom_cpufreq_hw_verify,
 	.target_index	= qcom_cpufreq_hw_target_index,
 	.get		= qcom_cpufreq_hw_get,
 	.init		= qcom_cpufreq_hw_cpu_init,
