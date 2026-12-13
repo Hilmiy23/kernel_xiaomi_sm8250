@@ -193,16 +193,17 @@ static int memlat_hp_state;
 static inline void read_event(struct event_data *event,
 			      const struct event_data *sample)
 {
+	struct perf_event *pevent = event->pevent;
 	u64 total, enabled, running;
 
-	if (!event->pevent)
+	if (!pevent)
 		return;
 
 	/* Share the absolute count, never another monitor's baseline. */
-	if (sample && sample->pevent == event->pevent)
+	if (sample && sample->pevent == pevent)
 		total = sample->prev_count;
 	else
-		total = perf_event_read_value(event->pevent, &enabled, &running);
+		total = perf_event_read_value(pevent, &enabled, &running);
 
 	event->last_delta = total - event->prev_count;
 	event->prev_count = total;
@@ -235,7 +236,8 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 			cpu_data->stall_pct = 100;
 		else
 			cpu_data->stall_pct = div64_u64(
-				100ULL * common_evs[STALL_IDX].last_delta, cycles);
+				100ULL * common_evs[STALL_IDX].last_delta,
+				cycles);
 	}
 
 	for (i = 0; i < cpu_grp->num_mons; i++) {
