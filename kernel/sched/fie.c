@@ -142,14 +142,14 @@ static void fie_sample(unsigned int cpu, struct cpu_pmu *pmu, bool force)
 	if (ticks < min_sample_ticks)
 		return;
 
-	/* A stopped PMU must not publish a zero scale for an active CPU. */
-	if (unlikely(!cycles)) {
+	/* Small positive deltas can also truncate to a zero scale. */
+	scale = div64_u64(cycles * pmu->mult, ticks * pmu->div);
+	if (unlikely(!scale)) {
 		fie_invalidate(cpu, pmu);
 		return;
 	}
 
 	pmu->prev = cur;
-	scale = div64_u64(cycles * pmu->mult, ticks * pmu->div);
 	scale = min_t(u64, scale, SCHED_CAPACITY_SCALE);
 	/* A concurrent cpufreq reference change must reject this old sample. */
 	if (!topology_set_counter_freq_scale(cpu, scale, pmu->max_freq)) {
@@ -183,7 +183,8 @@ void fie_idle_enter(void)
 	unsigned long flags;
 
 	local_irq_save(flags);
-	if (static_branch_unlikely(&fie_ready) && cpu_active(cpu))
+	/* Idle exit discards any baseline seeded here. */
+	if (static_branch_unlikely(&fie_ready) && cpu_active(cpu) && pmu->valid)
 		fie_sample(cpu, pmu, true);
 	/* Keep tracking idle boundaries while sampling is paused. */
 	pmu->idle = true;
