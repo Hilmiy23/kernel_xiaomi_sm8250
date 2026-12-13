@@ -724,6 +724,7 @@ static int qcom_get_related_cpus(int index, struct cpumask *m)
 		if (ret < 0)
 			continue;
 
+		of_node_put(args.np);
 		if (index == args.args[0])
 			cpumask_set_cpu(cpu, m);
 	}
@@ -850,9 +851,11 @@ static int qcom_resources_init(struct platform_device *pdev)
 
 		ret = of_parse_phandle_with_args(cpu_np, "qcom,freq-domain",
 				"#freq-domain-cells", 0, &args);
+		of_node_put(cpu_np);
 		if (ret < 0)
 			return ret;
 
+		of_node_put(args.np);
 		ret = qcom_cpu_resources_init(pdev, cpu, args.args[0],
 					      args.args[1], xo_rate,
 					      cpu_hw_rate);
@@ -922,8 +925,10 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 	for_each_available_child_of_node(np, cpu_np) {
 		cpu_cdev = devm_kzalloc(&pdev->dev, sizeof(*cpu_cdev),
 				GFP_KERNEL);
-		if (!cpu_cdev)
+		if (!cpu_cdev) {
+			of_node_put(cpu_np);
 			return -ENOMEM;
+		}
 		cpu_cdev->cpu_cooling_state = false;
 		cpu_cdev->cdev = NULL;
 		cpu_cdev->np = cpu_np;
@@ -958,6 +963,7 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 				break;
 			}
 		}
+		of_node_put(phandle);
 	}
 
 	return 0;
