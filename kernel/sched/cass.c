@@ -32,6 +32,7 @@ struct cass_cpu_cand {
 	bool rt_blocked;
 	bool rt_pinned;
 	bool softirq_busy;
+	bool util_scaled;
 	unsigned int exit_lat;
 	unsigned int nr_running;
 	unsigned long cap;
@@ -109,6 +110,7 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	/* No task can use a CPU whose entire capacity is spent in IRQs. */
 	c->overloaded = irq >= c->cap_max || c->eff_util > c->cap_max;
 	c->util = max(c->util, uc_min);
+	c->util_scaled = false;
 }
 
 /*
@@ -126,10 +128,24 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
 	       arch_scale_cpu_capacity(nr_cpu_ids - 2) != SCHED_CAPACITY_SCALE;
 }
 
+/*
+ * Rank against capacity before thermal pressure so a throttled CPU does
+ * not push a disproportionate share of its load onto the other CPUs.
+ * Keep the integer quotient for ties and reuse it if this candidate wins.
+ */
+static __always_inline unsigned long cass_relative_util(struct cass_cpu_cand *c)
+{
+	if (!c->util_scaled) {
+		c->util = c->util * SCHED_CAPACITY_SCALE / c->cap_no_therm;
+		c->util_scaled = true;
+	}
+
+	return c->util;
+}
+
 /* Returns true if @a is a better CPU than @b */
 static __always_inline
-bool cass_cpu_better(const struct cass_cpu_cand *a,
-		     const struct cass_cpu_cand *b,
+bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 		     unsigned long uc_min,
 		     int this_cpu, int prev_cpu, int prev_llc_id, bool sync)
 {
@@ -185,7 +201,7 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		goto done;
 
 	/* Prefer the CPU with lower relative utilization */
-	if (cass_cmp(b->util, a->util))
+	if (cass_cmp(cass_relative_util(b), cass_relative_util(a)))
 		goto done;
 
 	/* PELT may not distinguish CPUs during a burst of wakeups. */
@@ -246,9 +262,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	 * Get the utilization and clamp thresholds for this task. RT tasks
 	 * lack per-entity load tracking.
 	 */
-	p_util = rt ? 0 : task_util_est(p);
 	p_util_avg = rt ? 0 : task_util(p);
 	p_util_est = rt ? 0 : _task_util_est(p);
+	p_util = IS_ENABLED(CONFIG_SCHED_WALT) ? p_util_avg :
+		 max(p_util_avg, p_util_est);
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 	uc_max = uclamp_eff_value(p, UCLAMP_MAX);
 	uc_min = min(uc_min, uc_max);
@@ -290,21 +307,6 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		unsigned long eff_min = uc_min, eff_max = uc_max;
 		bool sync_idle = false;
 
-		/* RT and DL load is accounted for separately. */
-		curr->nr_running = READ_ONCE(rq->cfs.h_nr_runnable);
-
-		/* Get the original, maximum _possible_ capacity of this CPU */
-		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
-
-		/* Count overlapping policy and thermal ceilings only once. */
-		curr->cap_max =
-			max(capacity_limit_of(cpu, thermal_load_avg(rq)), 1UL);
-
-		/* Use the fitness ceiling to rank boosted tasks. */
-		curr->cap_uclamp = 0;
-		curr->fits = __util_fits_cpu(p_util, uc_min, uc_max, cpu,
-					     &curr->cap_uclamp) > 0;
-
 		/*
 		 * Check if this CPU is idle or only has SCHED_IDLE tasks. For
 		 * sync wakes, treat the current CPU as idle if @current is the
@@ -342,13 +344,25 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			}
 		}
 
+		/* Once an idle CPU fits, a busy candidate cannot replace it. */
+		if (has_idle && !sync_idle && !choose_idle_cpu(cpu, p))
+			continue;
+
+		/* Use the fitness ceiling to rank boosted tasks. */
+		curr->cap_uclamp = 0;
+		curr->fits = __util_fits_cpu(p_util, uc_min, uc_max, cpu,
+					     &curr->cap_uclamp) > 0;
+
+		if (has_idle && !curr->fits)
+			continue;
+
 		/* Bypass the boost check when only @curr can dispatch RT. */
 		if (best && curr->cap_uclamp < uc_min &&
 		    curr->cap_uclamp < best->cap_uclamp &&
 		    (curr->rt_blocked || !best->rt_blocked))
 			continue;
 
-		if (sync_idle || choose_idle_cpu(cpu, p)) {
+		if (has_idle || sync_idle || choose_idle_cpu(cpu, p)) {
 			/* Nonzero exit latency indicates this CPU is idle */
 			curr->exit_lat = 1;
 
@@ -357,17 +371,19 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			if (idle_state)
 				curr->exit_lat += idle_state->exit_latency;
 		} else {
-			/* Skip non-idle CPUs if there's an idle candidate */
-			if (has_idle)
-				continue;
-
 			/* Zero exit latency indicates this CPU isn't idle */
 			curr->exit_lat = 0;
 		}
 
-		/* Keep an unfit idle CPU from replacing a fitting one. */
-		if (has_idle && !curr->fits)
-			continue;
+		/* RT and DL load is accounted for separately. */
+		curr->nr_running = READ_ONCE(rq->cfs.h_nr_runnable);
+
+		/* Get the original, maximum _possible_ capacity of this CPU */
+		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
+
+		/* Count overlapping policy and thermal ceilings only once. */
+		curr->cap_max =
+			max(capacity_limit_of(cpu, thermal_load_avg(rq)), 1UL);
 
 		/* Keep active clamps, including those from SCHED_IDLE tasks. */
 		if (!sync_idle && uclamp_is_used() && !uclamp_rq_is_idle(rq)) {
@@ -394,22 +410,6 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			best = curr;
 			has_idle = true;
 		}
-
-		/*
-		 * Calculate the relative utilization for this CPU candidate
-		 * without thermal pressure included. Thermal pressure needs to
-		 * be disregarded in order to fairly distribute load such that
-		 * higher P-states aren't pushed on CPUs that are throttled to a
-		 * lesser degree. For example, if CPU A were throttled to 50% of
-		 * its maximum possible capacity, and CASS targeted 20% relative
-		 * load on all CPUs, CPU A would receive (20% * 50%) = 10% load
-		 * relative to its maximum possible P-state. This burden would
-		 * then be redistributed to other CPUs, causing a load imbalance
-		 * that would reduce CASS's energy efficiency due to
-		 * disproportionate P-states.
-		 */
-		curr->util =
-			curr->util * SCHED_CAPACITY_SCALE / curr->cap_no_therm;
 
 		/*
 		 * Check if this CPU is better than the best CPU found so far.
