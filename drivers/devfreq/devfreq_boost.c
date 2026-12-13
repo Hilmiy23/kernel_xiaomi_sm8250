@@ -140,7 +140,10 @@ static void devfreq_max_unboost(struct work_struct *work)
 
 static void devfreq_update_boosts(struct boost_dev *b, unsigned long state)
 {
-	struct devfreq *df = b->df;
+	struct devfreq *df = READ_ONCE(b->df);
+
+	if (!df)
+		return;
 
 	mutex_lock(&df->lock);
 	if (state & BIT(SCREEN_OFF)) {
@@ -206,8 +209,10 @@ static int msm_drm_notifier_cb(struct notifier_block *nb,
 				CONFIG_DEVFREQ_WAKE_BOOST_DURATION_MS);
 		} else {
 			set_bit(SCREEN_OFF, &b->state);
-			wake_up(&b->boost_waitq);
 		}
+
+		/* Extending an existing wake boost doesn't wake the worker. */
+		wake_up(&b->boost_waitq);
 	}
 
 	return NOTIFY_OK;
