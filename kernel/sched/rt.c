@@ -448,44 +448,35 @@ static inline int on_rt_rq(struct sched_rt_entity *rt_se)
 	return rt_se->on_rq;
 }
 
-#ifdef CONFIG_UCLAMP_TASK
-/*
- * Verify the fitness of task @p to run on @cpu taking into account the uclamp
- * settings.
- *
- * This check is only important for heterogeneous systems where uclamp_min value
- * is higher than the capacity of a @cpu. For non-heterogeneous system this
- * function will always return true.
- *
- * The function will return true if the capacity of the @cpu is >= the
- * uclamp_min and false otherwise.
- *
- * Note that uclamp_min will be clamped to uclamp_max if uclamp_min
- * > uclamp_max.
- */
-static inline bool rt_task_fits_capacity(struct task_struct *p, int cpu)
+/* CASS wakeups and RT migration must use the same capacity ceiling. */
+static inline bool __rt_task_fits_capacity(struct task_struct *p, int cpu)
 {
-	unsigned int min_cap;
-	unsigned int max_cap;
-	unsigned int cpu_cap;
+#ifdef CONFIG_UCLAMP_TASK
+	unsigned long min_cap = uclamp_eff_value(p, UCLAMP_MIN);
+	unsigned long cpu_cap;
 
-	/* Only heterogeneous systems can benefit from this check */
-	if (!static_branch_unlikely(&sched_asym_cpucapacity))
+	if (!min_cap)
 		return true;
 
-	min_cap = uclamp_eff_value(p, UCLAMP_MIN);
-	max_cap = uclamp_eff_value(p, UCLAMP_MAX);
-
-	cpu_cap = capacity_orig_of(cpu);
-
-	return cpu_cap >= min(min_cap, max_cap);
-}
+#ifdef CONFIG_SCHED_CASS
+	cpu_cap = capacity_limit_of(cpu, arch_scale_thermal_pressure(cpu));
 #else
+	cpu_cap = capacity_orig_of(cpu);
+#endif
+	return cpu_cap >= min(min_cap, uclamp_eff_value(p, UCLAMP_MAX));
+#else
+	return true;
+#endif
+}
+
 static inline bool rt_task_fits_capacity(struct task_struct *p, int cpu)
 {
+#ifdef CONFIG_UCLAMP_TASK
+	if (static_branch_unlikely(&sched_asym_cpucapacity))
+		return __rt_task_fits_capacity(p, cpu);
+#endif
 	return true;
 }
-#endif
 
 #ifdef CONFIG_RT_GROUP_SCHED
 
