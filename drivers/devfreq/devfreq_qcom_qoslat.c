@@ -37,11 +37,8 @@ static int update_qos_level(struct device *dev, struct qoslat_data *d,
 {
 	struct qmp_pkt pkt;
 	char mbox_msg[MAX_MSG_LEN + 1] = {0};
-	char *qos_msg = "off";
+	const char *qos_msg = level == QOS_LEVEL_ON ? "on" : "off";
 	int ret;
-
-	if (level == QOS_LEVEL_ON)
-		qos_msg = "on";
 
 	snprintf(mbox_msg, MAX_MSG_LEN, "{class: ddr, perfmode: %s}", qos_msg);
 	pkt.size = MAX_MSG_LEN;
@@ -49,7 +46,8 @@ static int update_qos_level(struct device *dev, struct qoslat_data *d,
 
 	ret = mbox_send_message(d->mbox, &pkt);
 	if (ret < 0) {
-		dev_err_ratelimited(dev, "Failed to send mbox message: %d\n", ret);
+		dev_err_ratelimited(dev, "DDR perfmode %s failed: %d\n",
+				    qos_msg, ret);
 		return ret;
 	}
 
