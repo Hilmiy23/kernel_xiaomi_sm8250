@@ -70,6 +70,7 @@ struct time_in_idle {
  *	cooling	devices.
  * @clipped_freq: integer value representing the absolute value of the clipped
  *	frequency.
+ * @user_limit: independent ceiling requested through cpu_limits, in kHz.
  * @cpufreq_floor_state: integer value representing the frequency floor state
  *	of cpufreq cooling devices.
  * @floor_freq: integer value representing the absolute value of the floor
@@ -92,6 +93,7 @@ struct cpufreq_cooling_device {
 	u32 last_load;
 	unsigned int cpufreq_state;
 	unsigned int clipped_freq;
+	unsigned int user_limit;
 	unsigned int cpufreq_floor_state;
 	unsigned int floor_freq;
 	unsigned int max_level;
@@ -120,6 +122,11 @@ static void update_thermal_pressure(struct cpufreq_policy *policy,
 	arch_set_thermal_pressure_source(policy->related_cpus,
 					 max_capacity - capacity,
 					 THERMAL_PRESSURE_SW);
+}
+
+static unsigned int cpufreq_cooling_limit(struct cpufreq_cooling_device *cdev)
+{
+	return min(READ_ONCE(cdev->clipped_freq), cdev->user_limit);
 }
 
 /**
@@ -153,22 +160,8 @@ static int cpufreq_thermal_notifier(struct notifier_block *nb,
 		if (policy->cpu != cpufreq_cdev->policy->cpu)
 			continue;
 
-		/*
-		 * policy->max is the maximum allowed frequency defined by user
-		 * and clipped_freq is the maximum that thermal constraints
-		 * allow.
-		 *
-		 * If clipped_freq is lower than policy->max, then we need to
-		 * readjust policy->max.
-		 *
-		 * But, if clipped_freq is greater than policy->max, we don't
-		 * need to do anything.
-		 *
-		 * Similarly, if policy minimum set by the user is less than
-		 * the floor_frequency, then adjust the policy->min.
-		 */
-		if (clipped_freq > cpufreq_cdev->clipped_freq)
-			clipped_freq = cpufreq_cdev->clipped_freq;
+		clipped_freq = min_t(unsigned long, clipped_freq,
+				     cpufreq_cooling_limit(cpufreq_cdev));
 	}
 	cpufreq_verify_within_limits(policy, floor_freq, clipped_freq);
 	update_thermal_pressure(policy, clipped_freq);
@@ -177,28 +170,46 @@ static int cpufreq_thermal_notifier(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
-void cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
+int cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
 {
-	struct cpufreq_cooling_device *cpufreq_cdev;
-	struct thermal_cooling_device *cdev;
-	unsigned int cdev_cpu;
-	unsigned int level;
+	struct cpufreq_cooling_device *cdev;
+	struct cpufreq_frequency_table *pos;
+	unsigned int limit, policy_cpu = nr_cpu_ids;
+	bool changed = false;
 
-	list_for_each_entry(cpufreq_cdev, &cpufreq_cdev_list, node) {
-		sscanf(cpufreq_cdev->cdev->type, "thermal-cpufreq-%d", &cdev_cpu);
-		if (cdev_cpu == cpu) {
-			for (level = 0; level <= cpufreq_cdev->max_level; level++) {
-				int target_freq = cpufreq_cdev->em->table[level].frequency;
-				if (max_freq <= target_freq) {
-					cdev = cpufreq_cdev->cdev;
-					if (cdev)
-						cdev->ops->set_cur_state(cdev, cpufreq_cdev->max_level - level);
-					break;
-				}
-			}
-			break;
+	if (cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	get_online_cpus();
+	mutex_lock(&cooling_list_lock);
+	list_for_each_entry(cdev, &cpufreq_cdev_list, node) {
+		struct cpufreq_policy *policy = cdev->policy;
+
+		if (!cpumask_test_cpu(cpu, policy->related_cpus) ||
+		    !policy->freq_table)
+			continue;
+
+		/* Zero selects the lowest row. The top row releases the cap. */
+		limit = policy->cpuinfo.min_freq;
+		cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+			if (pos->frequency <= max_freq)
+				limit = max(limit, pos->frequency);
 		}
+		if (limit >= policy->cpuinfo.max_freq)
+			limit = UINT_MAX;
+		changed = cdev->user_limit != limit;
+		cdev->user_limit = limit;
+		policy_cpu = policy->cpu;
+		break;
 	}
+	mutex_unlock(&cooling_list_lock);
+
+	/* The policy notifier takes cooling_list_lock again. */
+	if (changed)
+		cpufreq_update_policy(policy_cpu);
+	put_online_cpus();
+
+	return policy_cpu < nr_cpu_ids ? 0 : -ENODEV;
 }
 
 #ifdef CONFIG_ENERGY_MODEL
@@ -450,7 +461,7 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 
 	clip_freq = get_state_freq(cpufreq_cdev, state);
 	cpufreq_cdev->cpufreq_state = state;
-	cpufreq_cdev->clipped_freq = clip_freq;
+	WRITE_ONCE(cpufreq_cdev->clipped_freq, clip_freq);
 
 	/* Check if the device has a platform mitigation function that
 	 * can handle the CPU freq mitigation, if not, notify cpufreq
@@ -723,6 +734,7 @@ __cpufreq_cooling_register(struct device_node *np,
 	if (IS_ERR(cdev))
 		goto free_idle_time;
 
+	cpufreq_cdev->user_limit = UINT_MAX;
 	cpufreq_cdev->clipped_freq = get_state_freq(cpufreq_cdev, 0);
 	cpufreq_cdev->floor_freq = get_state_freq(cpufreq_cdev,
 					cpufreq_cdev->max_level);
@@ -875,7 +887,7 @@ void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 	list_for_each_entry(other, &cpufreq_cdev_list, node) {
 		if (other->policy == cpufreq_cdev->policy)
 			clipped_freq = min_t(unsigned long, clipped_freq,
-						other->clipped_freq);
+						cpufreq_cooling_limit(other));
 	}
 	update_thermal_pressure(cpufreq_cdev->policy, clipped_freq);
 	/* Unregister the notifier for the last cpufreq cooling device */

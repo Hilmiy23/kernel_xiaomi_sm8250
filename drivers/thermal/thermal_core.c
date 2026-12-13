@@ -1818,18 +1818,18 @@ cpu_limits_show(struct device *dev,
 }
 
 static ssize_t
-cpu_limits_store(struct device *dev,
-				      struct device_attribute *attr, const char *buf, size_t len)
+cpu_limits_store(struct device *dev, struct device_attribute *attr,
+		 const char *buf, size_t len)
 {
-	unsigned int cpu;
-	unsigned int max;
+	unsigned int cpu, max_freq;
+	int ret;
 
-	if (sscanf(buf, "cpu%u %u", &cpu, &max) != CPU_LIMITS_PARAM_NUM) {
-		pr_err("input param error, can not prase param\n");
+	if (sscanf(buf, "cpu%u %u", &cpu, &max_freq) != CPU_LIMITS_PARAM_NUM)
 		return -EINVAL;
-	}
 
-	cpu_limits_set_level(cpu, max);
+	ret = cpu_limits_set_level(cpu, max_freq);
+	if (ret)
+		return ret;
 
 	return len;
 }

@@ -36,9 +36,9 @@ struct cpu_cooling_ops {
 	plat_mitig_t ceil_limit, floor_limit;
 };
 
-void cpu_limits_set_level(unsigned int cpu, unsigned int max_freq);
-
 #ifdef CONFIG_CPU_THERMAL
+int cpu_limits_set_level(unsigned int cpu, unsigned int max_freq);
+
 /**
  * cpufreq_cooling_register - function to create cpufreq cooling device.
  * @policy: cpufreq policy.
@@ -69,6 +69,11 @@ cpufreq_platform_cooling_register(struct cpufreq_policy *policy,
 void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev);
 
 #else /* !CONFIG_CPU_THERMAL */
+static inline int cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
+{
+	return -ENODEV;
+}
+
 static inline struct thermal_cooling_device *
 cpufreq_cooling_register(struct cpufreq_policy *policy)
 {
