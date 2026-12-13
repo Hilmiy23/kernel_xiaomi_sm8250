@@ -34,21 +34,38 @@ struct devfreq_qcom_fw {
 	struct list_head voters;
 	struct list_head voter;
 	unsigned int index;
+	bool index_valid;
+	struct notifier_block panic_nb;
 };
 
 static DEFINE_SPINLOCK(voter_lock);
 static unsigned int ftbl_row_size = FTBL_ROW_SIZE;
-static struct device *dev_node;
+
+/* The parent owns the aggregate. Each child retains its own request. */
+static void devfreq_qcom_update_vote(struct devfreq_qcom_fw *pd)
+{
+	struct devfreq_qcom_fw *v;
+	unsigned int index = 0;
+
+	list_for_each_entry(v, &pd->voters, voter)
+		index = max(index, v->index);
+
+	if (pd->index_valid && pd->index == index)
+		return;
+
+	writel_relaxed(index, pd->perf_base);
+	pd->index = index;
+	pd->index_valid = true;
+}
 
 static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 				  u32 flags)
 {
-	struct devfreq_qcom_fw *d = dev_get_drvdata(dev), *pd, *v;
+	struct devfreq_qcom_fw *d = dev_get_drvdata(dev);
 	struct devfreq_dev_profile *p = &d->dp;
 	unsigned int index;
 	unsigned long lflags;
 	struct dev_pm_opp *opp;
-	void __iomem *perf_base = d->perf_base;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (!IS_ERR(opp))
@@ -65,18 +82,13 @@ static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 		return -EINVAL;
 	}
 
-	d->index = index;
-
 	spin_lock_irqsave(&voter_lock, lflags);
-	/* Voter */
-	if (!perf_base) {
-		pd = dev_get_drvdata(dev->parent);
-		list_for_each_entry(v, &pd->voters, voter)
-			index = max(index, v->index);
-		perf_base = pd->perf_base;
+	if (d->perf_base) {
+		writel_relaxed(index, d->perf_base);
+	} else {
+		WRITE_ONCE(d->index, index);
+		devfreq_qcom_update_vote(dev_get_drvdata(dev->parent));
 	}
-
-	writel_relaxed(index, perf_base);
 	spin_unlock_irqrestore(&voter_lock, lflags);
 
 	return 0;
@@ -85,7 +97,8 @@ static int devfreq_qcom_fw_target(struct device *dev, unsigned long *freq,
 static int devfreq_panic_callback(struct notifier_block *nfb,
 					unsigned long event, void *unused)
 {
-	struct devfreq_qcom_fw *d = dev_get_drvdata(dev_node);
+	struct devfreq_qcom_fw *d = container_of(nfb, struct devfreq_qcom_fw,
+						 panic_nb);
 	void __iomem *base;
 
 	pr_err("%s: L3-DOMAIN\n", __func__);
@@ -97,10 +110,18 @@ static int devfreq_panic_callback(struct notifier_block *nfb,
 	return NOTIFY_OK;
 }
 
-static struct notifier_block devfreq_panic_notifier = {
-	.notifier_call = devfreq_panic_callback,
-	.priority = 1,
-};
+static void devfreq_qcom_release_hw(void *data)
+{
+	struct device *dev = data;
+	struct devfreq_qcom_fw *d = dev_get_drvdata(dev);
+
+	/* Also unwind any children created by a partial populate. */
+	of_platform_depopulate(dev);
+	if (d->panic_nb.notifier_call)
+		atomic_notifier_chain_unregister(&panic_notifier_list,
+						 &d->panic_nb);
+	dev_pm_opp_remove_table(dev);
+}
 
 static int devfreq_qcom_fw_get_cur_freq(struct device *dev,
 						 unsigned long *freq)
@@ -111,7 +132,7 @@ static int devfreq_qcom_fw_get_cur_freq(struct device *dev,
 
 	/* Voter */
 	if (!d->perf_base) {
-		index = d->index;
+		index = READ_ONCE(d->index);
 	} else {
 		index = readl_relaxed(d->perf_base);
 		index = min(index, p->max_state - 1);
@@ -237,17 +258,19 @@ static int devfreq_qcom_init_hw(struct platform_device *pdev)
 			goto out;
 		}
 
-		atomic_notifier_chain_register(&panic_notifier_list,
-						&devfreq_panic_notifier);
-		dev_node = dev;
+		d->panic_nb.notifier_call = devfreq_panic_callback;
+		ret = atomic_notifier_chain_register(&panic_notifier_list,
+						     &d->panic_nb);
+		if (ret)
+			goto out;
 	}
 
 	INIT_LIST_HEAD(&d->voters);
 	dev_set_drvdata(dev, d);
+	return devm_add_action_or_reset(dev, devfreq_qcom_release_hw, dev);
 
 out:
-	if (ret)
-		dev_pm_opp_remove_table(dev);
+	dev_pm_opp_remove_table(dev);
 	return ret;
 }
 
@@ -282,12 +305,31 @@ static int devfreq_qcom_copy_opp(struct device *src_dev, struct device *dst_dev)
 	return ret;
 }
 
+static void devfreq_qcom_remove_voter(void *data)
+{
+	struct device *dev = data;
+	struct devfreq_qcom_fw *d = dev_get_drvdata(dev);
+	struct devfreq_qcom_fw *pd = dev_get_drvdata(dev->parent);
+	unsigned long flags;
+
+	spin_lock_irqsave(&voter_lock, flags);
+	list_del(&d->voter);
+	if (pd->index_valid)
+		devfreq_qcom_update_vote(pd);
+	spin_unlock_irqrestore(&voter_lock, flags);
+	dev_pm_opp_remove_table(dev);
+}
+
 static int devfreq_qcom_init_voter(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device *par_dev = dev->parent;
 	struct devfreq_qcom_fw *d, *pd = dev_get_drvdata(par_dev);
-	int ret = 0;
+	unsigned long flags;
+	int ret;
+
+	if (!pd)
+		return -EPROBE_DEFER;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
 	if (!d)
@@ -299,10 +341,12 @@ static int devfreq_qcom_init_voter(struct platform_device *pdev)
 		return ret;
 	}
 
-	list_add(&d->voter, &pd->voters);
 	dev_set_drvdata(dev, d);
+	spin_lock_irqsave(&voter_lock, flags);
+	list_add(&d->voter, &pd->voters);
+	spin_unlock_irqrestore(&voter_lock, flags);
 
-	return 0;
+	return devm_add_action_or_reset(dev, devfreq_qcom_remove_voter, dev);
 }
 
 static int devfreq_qcom_fw_driver_probe(struct platform_device *pdev)
@@ -322,14 +366,9 @@ static int devfreq_qcom_fw_driver_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/*
-	 * If device has voter children, do no register directly with devfreq
-	 */
-	if (of_get_available_child_count(dev->of_node)) {
-		of_platform_populate(dev->of_node, NULL, NULL, dev);
-		dev_info(dev, "Devfreq QCOM Firmware parent dev inited.\n");
-		return 0;
-	}
+	/* Tear down voters before releasing the parent's register mapping. */
+	if (of_get_available_child_count(dev->of_node))
+		return of_platform_populate(dev->of_node, NULL, NULL, dev);
 
 	d = dev_get_drvdata(dev);
 	p = &d->dp;
@@ -354,10 +393,26 @@ static const struct of_device_id match_table[] = {
 	{}
 };
 
+static int __maybe_unused devfreq_qcom_fw_resume(struct device *dev)
+{
+	struct devfreq_qcom_fw *d = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	/* The desired state register may have lost its contents. */
+	spin_lock_irqsave(&voter_lock, flags);
+	if (d->index_valid)
+		writel_relaxed(d->index, d->perf_base);
+	spin_unlock_irqrestore(&voter_lock, flags);
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(devfreq_qcom_fw_pm, NULL, devfreq_qcom_fw_resume);
+
 static struct platform_driver devfreq_qcom_fw_driver = {
 	.probe = devfreq_qcom_fw_driver_probe,
 	.driver = {
 		.name = "devfreq-qcom-fw",
+		.pm = &devfreq_qcom_fw_pm,
 		.of_match_table = match_table,
 	},
 };
