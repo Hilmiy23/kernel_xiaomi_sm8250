@@ -900,9 +900,12 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 	}
 
 	mutex_lock(&cpu_grp->init_mons_lock);
+	if (cpu_grp->num_inited_mons >= cpu_grp->num_mons) {
+		mutex_unlock(&cpu_grp->init_mons_lock);
+		return -ENOSPC;
+	}
+
 	mon = &cpu_grp->mons[cpu_grp->num_inited_mons];
-	mon->is_active = false;
-	mon->requested_update_ms = 0;
 	mon->cpu_grp = cpu_grp;
 
 	if (get_mask_from_dev_handle(pdev, &mon->cpus)) {
@@ -1015,6 +1018,13 @@ static int memlat_mon_probe(struct platform_device *pdev, bool is_compute)
 		cpu_grp->num_inited_mons++;
 
 unlock_out:
+	if (ret) {
+		of_node_put(mon->hw.of_node);
+		/* A different child can claim this slot on the next probe. */
+		mutex_lock(&cpu_grp->mons_lock);
+		memset(mon, 0, sizeof(*mon));
+		mutex_unlock(&cpu_grp->mons_lock);
+	}
 	mutex_unlock(&cpu_grp->init_mons_lock);
 	return ret;
 }

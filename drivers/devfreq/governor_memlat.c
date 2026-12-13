@@ -539,6 +539,7 @@ static struct memlat_node *register_common(struct device *dev,
 		of_child = hw->get_child_of_node(dev);
 		hw->freq_map = init_core_dev_map(dev, of_child,
 					"qcom,core-dev-table");
+		of_node_put(of_child);
 	} else {
 		hw->freq_map = init_core_dev_map(dev, NULL,
 					"qcom,core-dev-table");
@@ -548,11 +549,31 @@ static struct memlat_node *register_common(struct device *dev,
 		return ERR_PTR(-EINVAL);
 	}
 
+	return node;
+}
+
+static int register_monitor(struct memlat_node *node, int *use_cnt)
+{
+	int ret = 0;
+
+	mutex_lock(&state_lock);
+	/* Adding a governor can immediately start an existing device. */
 	mutex_lock(&list_lock);
 	list_add_tail(&node->list, &memlat_list);
 	mutex_unlock(&list_lock);
 
-	return node;
+	if (!*use_cnt)
+		ret = devfreq_add_governor(node->gov);
+	if (ret) {
+		mutex_lock(&list_lock);
+		list_del(&node->list);
+		mutex_unlock(&list_lock);
+	} else {
+		(*use_cnt)++;
+	}
+	mutex_unlock(&state_lock);
+
+	return ret;
 }
 
 int register_compute(struct device *dev, struct memlat_hwmon *hw)
@@ -566,15 +587,9 @@ int register_compute(struct device *dev, struct memlat_hwmon *hw)
 		goto out;
 	}
 
-	mutex_lock(&state_lock);
 	node->gov = &devfreq_gov_compute;
 	node->attr_grp = &compute_dev_attr_group;
-
-	if (!compute_use_cnt)
-		ret = devfreq_add_governor(&devfreq_gov_compute);
-	if (!ret)
-		compute_use_cnt++;
-	mutex_unlock(&state_lock);
+	ret = register_monitor(node, &compute_use_cnt);
 
 out:
 	if (!ret)
@@ -596,15 +611,9 @@ int register_memlat(struct device *dev, struct memlat_hwmon *hw)
 		goto out;
 	}
 
-	mutex_lock(&state_lock);
 	node->gov = &devfreq_gov_memlat;
 	node->attr_grp = &memlat_dev_attr_group;
-
-	if (!memlat_use_cnt)
-		ret = devfreq_add_governor(&devfreq_gov_memlat);
-	if (!ret)
-		memlat_use_cnt++;
-	mutex_unlock(&state_lock);
+	ret = register_monitor(node, &memlat_use_cnt);
 
 out:
 	if (!ret)
