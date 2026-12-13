@@ -523,9 +523,34 @@ static int cpuhp_qcom_online(unsigned int cpu)
 {
 	struct cpufreq_qcom_boost *b = &per_cpu(cpufreq_boost_pcpu, cpu);
 	struct cpufreq_qcom *c = b->c;
+	struct cpufreq_policy *policy;
+	unsigned int ceiling = UINT_MAX;
+	int index;
 
-	/* Set the max frequency by default before the governor takes over */
-	qcom_cpufreq_hw_set_index(c, b->max_index);
+	policy = cpufreq_cpu_get_related(cpu);
+	if (policy) {
+		/* A sibling already controls this domain's PERF_STATE. */
+		if (!cpumask_empty(policy->cpus)) {
+			cpufreq_cpu_put(policy);
+			return 0;
+		}
+
+		ceiling = READ_ONCE(policy->max);
+		cpufreq_cpu_put(policy);
+	}
+
+	/* Start a cold domain at the highest permitted non-boost row. */
+	for (index = b->max_index; index >= 0; index--) {
+		struct cpufreq_frequency_table *row = &c->table[index];
+
+		if (row->frequency == CPUFREQ_ENTRY_INVALID ||
+		    row->frequency > ceiling ||
+		    (row->flags & CPUFREQ_BOOST_FREQ))
+			continue;
+
+		qcom_cpufreq_hw_set_index(c, index);
+		break;
+	}
 	return 0;
 }
 
