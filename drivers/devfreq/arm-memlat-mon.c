@@ -60,6 +60,7 @@ struct cpu_data {
 	struct memlat_cpu_grp	*cpu_grp;
 	unsigned int		cpu;
 	struct event_data common_evs[NUM_COMMON_EVS];
+	struct event_data *last_miss;
 	unsigned long freq;
 	unsigned long stall_pct;
 };
@@ -189,19 +190,22 @@ static inline unsigned int memlat_cpu_index(const cpumask_t *cpus,
 
 static int memlat_hp_state;
 
-#define MAX_COUNT_LIM 0xFFFFFFFFFFFFFFFF
-static inline void read_event(struct event_data *event)
+static inline void read_event(struct event_data *event,
+			      const struct event_data *sample)
 {
-	unsigned long ev_count = 0;
 	u64 total, enabled, running;
 
 	if (!event->pevent)
 		return;
 
-	total = perf_event_read_value(event->pevent, &enabled, &running);
-	ev_count = total - event->prev_count;
+	/* Share the absolute count, never another monitor's baseline. */
+	if (sample && sample->pevent == event->pevent)
+		total = sample->prev_count;
+	else
+		total = perf_event_read_value(event->pevent, &enabled, &running);
+
+	event->last_delta = total - event->prev_count;
 	event->prev_count = total;
-	event->last_delta = ev_count;
 }
 
 static void update_counts(struct memlat_cpu_grp *cpu_grp)
@@ -217,19 +221,21 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 	for_each_cpu(cpu, &cpu_grp->cpus) {
 		struct cpu_data *cpu_data = to_cpu_data(cpu_grp, cpu);
 		struct event_data *common_evs = cpu_data->common_evs;
+		unsigned long cycles;
 
+		cpu_data->last_miss = NULL;
 		for (i = 0; i < NUM_COMMON_EVS; i++)
-			read_event(&common_evs[i]);
+			read_event(&common_evs[i], NULL);
 
-		if (!common_evs[STALL_IDX].pevent)
-			common_evs[STALL_IDX].last_delta =
-				common_evs[CYC_IDX].last_delta;
-
-		cpu_data->freq =
-			common_evs[CYC_IDX].last_delta / max(1UL, delta);
-		cpu_data->stall_pct = common_evs[CYC_IDX].last_delta ?
-			div64_u64(100ULL * common_evs[STALL_IDX].last_delta,
-				  common_evs[CYC_IDX].last_delta) : 0;
+		cycles = common_evs[CYC_IDX].last_delta;
+		cpu_data->freq = cycles / max(1UL, delta);
+		if (!cycles)
+			cpu_data->stall_pct = 0;
+		else if (!common_evs[STALL_IDX].pevent)
+			cpu_data->stall_pct = 100;
+		else
+			cpu_data->stall_pct = div64_u64(
+				100ULL * common_evs[STALL_IDX].last_delta, cycles);
 	}
 
 	for (i = 0; i < cpu_grp->num_mons; i++) {
@@ -242,11 +248,15 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 		for_each_cpu(cpu, &mon->cpus) {
 			unsigned int mon_idx =
 				memlat_cpu_index(&mon->cpus, cpu);
-			read_event(&mon->miss_ev[mon_idx]);
+			struct cpu_data *data = to_cpu_data(cpu_grp, cpu);
+			struct event_data *miss = &mon->miss_ev[mon_idx];
+
+			read_event(miss, data->last_miss);
+			data->last_miss = miss;
 
 			if (mon->wb_ev_id && mon->access_ev_id) {
-				read_event(&mon->wb_ev[mon_idx]);
-				read_event(&mon->access_ev[mon_idx]);
+				read_event(&mon->wb_ev[mon_idx], NULL);
+				read_event(&mon->access_ev[mon_idx], NULL);
 			}
 		}
 	}
