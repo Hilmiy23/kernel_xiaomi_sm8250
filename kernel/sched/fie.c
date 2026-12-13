@@ -142,6 +142,12 @@ static void fie_sample(unsigned int cpu, struct cpu_pmu *pmu, bool force)
 	if (ticks < min_sample_ticks)
 		return;
 
+	/* A stopped PMU must not publish a zero scale for an active CPU. */
+	if (unlikely(!cycles)) {
+		fie_invalidate(cpu, pmu);
+		return;
+	}
+
 	pmu->prev = cur;
 	scale = div64_u64(cycles * pmu->mult, ticks * pmu->div);
 	scale = min_t(u64, scale, SCHED_CAPACITY_SCALE);
@@ -221,10 +227,8 @@ static int fie_cpuhp_up(unsigned int cpu)
 	}
 
 	local_irq_save(flags);
+	/* The first active scheduler or idle update seeds the baseline. */
 	*pmu = (struct cpu_pmu) { .event = event };
-	/* A pinned event may be unscheduled despite successful allocation. */
-	if (static_branch_unlikely(&fie_ready) && !READ_ONCE(fie_suspended))
-		fie_sample(cpu, pmu, true);
 	local_irq_restore(flags);
 	return 0;
 }
