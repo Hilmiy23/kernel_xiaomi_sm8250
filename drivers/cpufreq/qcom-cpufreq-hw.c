@@ -78,6 +78,7 @@ struct cpufreq_qcom {
 	unsigned long xo_rate;
 	unsigned long cpu_hw_rate;
 	unsigned long dcvsh_freq_limit;
+	unsigned long last_pressure;
 	struct delayed_work freq_poll_work;
 	struct mutex dcvsh_lock;
 	struct device_attribute freq_limit_attr;
@@ -205,7 +206,10 @@ static void dcvsh_check_throttle(struct cpufreq_qcom *c, bool from_irq)
 		enable_irq(c->dcvsh_irq);
 	}
 publish:
-	arch_set_thermal_pressure(&c->related_cpus, pressure);
+	if (pressure != c->last_pressure) {
+		arch_set_thermal_pressure(&c->related_cpus, pressure);
+		c->last_pressure = pressure;
+	}
 	trace_dcvsh_freq(cpu, freq);
 	WRITE_ONCE(c->dcvsh_freq_limit, freq);
 }
