@@ -2113,6 +2113,8 @@ int __cpufreq_driver_target(struct cpufreq_policy *policy,
 		return -EINVAL;
 
 	index = cpufreq_frequency_table_target(policy, target_freq, relation);
+	if (unlikely(index < 0))
+		return index;
 
 	return __target_index(policy, index);
 }
