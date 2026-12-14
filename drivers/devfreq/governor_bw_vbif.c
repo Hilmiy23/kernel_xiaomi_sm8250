@@ -11,10 +11,9 @@
 
 static getbw_func extern_get_bw;
 static void *extern_get_bw_data;
-unsigned long *dev_ab;
-static unsigned long dev_ib;
+static unsigned long *dev_ab;
 
-DEFINE_MUTEX(df_lock);
+static DEFINE_MUTEX(df_lock);
 static struct devfreq *df;
 
 /*
@@ -22,21 +21,19 @@ static struct devfreq *df;
  * It just calls an external function that should be registered
  * by KGSL driver to get and return a value for frequency.
  */
-static int devfreq_vbif_get_freq(struct devfreq *df,
-				unsigned long *freq)
+static int devfreq_vbif_get_freq(struct devfreq *devfreq,
+				 unsigned long *freq)
 {
-	unsigned long ab, ib;
+	if (devfreq != df || !dev_ab)
+		return -ENODEV;
 
-	if (!extern_get_bw) {
+	if (extern_get_bw)
+		extern_get_bw(freq, dev_ab, extern_get_bw_data);
+	else {
 		*freq = 0;
-		return 0;
+		*dev_ab = 0;
 	}
 
-	extern_get_bw(&ib, &ab, extern_get_bw_data);
-	dev_ib = ib;
-	*dev_ab = ab;
-
-	*freq = dev_ib;
 	return 0;
 }
 
@@ -68,49 +65,53 @@ int devfreq_vbif_update_bw(void)
 static int devfreq_vbif_ev_handler(struct devfreq *devfreq,
 					unsigned int event, void *data)
 {
-	int ret;
-	struct devfreq_dev_status stat;
+	struct devfreq_dev_status stat = {};
+	int ret = 0;
 
 	switch (event) {
 	case DEVFREQ_GOV_START:
+		if (!devfreq->profile->get_dev_status)
+			return -ENODEV;
+
+		ret = devfreq->profile->get_dev_status(devfreq->dev.parent,
+						       &stat);
+		if (ret || !stat.private_data)
+			return ret ?: -ENODEV;
+
 		mutex_lock(&df_lock);
-		df = devfreq;
-		if (df->profile->get_dev_status &&
-			!df->profile->get_dev_status(df->dev.parent, &stat) &&
-			stat.private_data)
-			dev_ab = stat.private_data;
-		else
-			pr_warn("Device doesn't take AB votes!\n");
-
-		mutex_unlock(&df_lock);
-
-		dev_ib = 0;
-		*dev_ab = 0;
-
-		ret = devfreq_vbif_update_bw();
-		if (ret) {
-			pr_err("Unable to update BW! Gov start failed!\n");
-			return ret;
+		if (df) {
+			ret = -EBUSY;
+			goto unlock;
 		}
-		/*
-		 * Normally at this point governors start the polling with
-		 * devfreq_monitor_start(df);
-		 * This governor doesn't poll, but expect external calls
-		 * of its devfreq_vbif_update_bw() function
-		 */
-		pr_debug("Enabled MSM VBIF governor\n");
+
+		/* Keep external requests out until the first vote succeeds. */
+		mutex_lock(&devfreq->lock);
+		df = devfreq;
+		dev_ab = stat.private_data;
+		ret = update_devfreq(devfreq);
+		if (ret) {
+			df = NULL;
+			dev_ab = NULL;
+		}
+		mutex_unlock(&devfreq->lock);
 		break;
 
 	case DEVFREQ_GOV_STOP:
 		mutex_lock(&df_lock);
-		df = NULL;
-		mutex_unlock(&df_lock);
-
-		pr_debug("Disabled MSM VBIF governor\n");
+		if (df == devfreq) {
+			mutex_lock(&devfreq->lock);
+			df = NULL;
+			dev_ab = NULL;
+			mutex_unlock(&devfreq->lock);
+		}
 		break;
+	default:
+		return 0;
 	}
 
-	return 0;
+unlock:
+	mutex_unlock(&df_lock);
+	return ret;
 }
 
 static struct devfreq_governor devfreq_vbif = {
