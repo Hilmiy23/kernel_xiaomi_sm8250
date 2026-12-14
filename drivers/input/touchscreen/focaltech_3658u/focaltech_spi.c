@@ -144,8 +144,8 @@ int fts_write(u8 *writebuf, u32 writelen)
 	} else {
 		txbuf = ts_data->bus_tx_buf;
 		rxbuf = ts_data->bus_rx_buf;
-		memset(txbuf, 0x0, SPI_BUF_LENGTH);
-		memset(rxbuf, 0x0, SPI_BUF_LENGTH);
+		memset(txbuf, 0, txlen_need);
+		memset(rxbuf, 0, txlen_need);
 	}
 
 	txbuf[txlen++] = writebuf[0];
@@ -236,8 +236,8 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
 	} else {
 		txbuf = ts_data->bus_tx_buf;
 		rxbuf = ts_data->bus_rx_buf;
-		memset(txbuf, 0x0, SPI_BUF_LENGTH);
-		memset(rxbuf, 0x0, SPI_BUF_LENGTH);
+		memset(txbuf, 0, txlen_need);
+		memset(rxbuf, 0, txlen_need);
 	}
 
 	txbuf[txlen++] = cmd[0];
