@@ -112,22 +112,16 @@ int devfreq_add_devbw(struct device *dev)
 		return -ENOMEM;
 	dev_set_drvdata(dev, d);
 
-	if (of_find_property(dev->of_node, PROP_PORTS, &len)) {
-		len /= sizeof(ports[0]);
-		if (len % 2 || len > ARRAY_SIZE(ports)) {
-			dev_err(dev, "Unexpected number of ports\n");
-			return -EINVAL;
-		}
-
-		ret = of_property_read_u32_array(dev->of_node, PROP_PORTS,
-						 ports, len);
-		if (ret)
-			return ret;
-
-		num_paths = len / 2;
-	} else {
+	len = of_property_count_u32_elems(dev->of_node, PROP_PORTS);
+	if (len <= 0 || len % 2 || len > ARRAY_SIZE(ports)) {
+		dev_err(dev, "Expected one or two source/destination pairs\n");
 		return -EINVAL;
 	}
+
+	ret = of_property_read_u32_array(dev->of_node, PROP_PORTS, ports, len);
+	if (ret)
+		return ret;
+	num_paths = len / 2;
 
 	d->bw_levels[0].vectors = &d->vectors[0];
 	d->bw_levels[1].vectors = &d->vectors[MAX_PATHS];
