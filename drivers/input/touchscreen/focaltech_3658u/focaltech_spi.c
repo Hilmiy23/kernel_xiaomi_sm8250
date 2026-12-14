@@ -35,6 +35,8 @@
 /*****************************************************************************
 * Included header files
 *****************************************************************************/
+#include <linux/crc-ccitt.h>
+#include <asm/unaligned.h>
 #include "focaltech_core.h"
 
 /*****************************************************************************
@@ -100,35 +102,10 @@ static int fts_spi_transfer(u8 *tx_buf, u8 *rx_buf, u32 len)
 	return ret;
 }
 
-static void crckermit(u8 *data, u32 len, u16 *crc_out)
+static int rdata_check(const u8 *data, u32 len)
 {
-	u32 i = 0;
-	u32 j = 0;
-	u16 crc = 0xFFFF;
-
-	for (i = 0; i < len; i++) {
-		crc ^= data[i];
-		for (j = 0; j < 8; j++) {
-			if (crc & 0x01)
-				crc = (crc >> 1) ^ 0x8408;
-			else
-				crc = (crc >> 1);
-		}
-	}
-
-	*crc_out = crc;
-}
-
-static int rdata_check(u8 *rdata, u32 rlen)
-{
-	u16 crc_calc = 0;
-	u16 crc_read = 0;
-
-	crckermit(rdata, rlen - 2, &crc_calc);
-	crc_read = (u16)(rdata[rlen - 1] << 8) + rdata[rlen - 2];
-	if (crc_calc != crc_read) {
+	if (crc_ccitt(0xffff, data, len) != get_unaligned_le16(data + len))
 		return -EIO;
-	}
 
 	return 0;
 }
@@ -276,10 +253,8 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
 	for (i = 0; i < SPI_RETRY_NUMBER; i++) {
 		ret = fts_spi_transfer(txbuf, rxbuf, txlen);
 		if ((0 == ret) && ((rxbuf[3] & 0xA0) == 0)) {
-			memcpy(data, &rxbuf[dp], datalen);
-			/* crc check */
 			if (ctrl & DATA_CRC_EN) {
-				ret = rdata_check(&rxbuf[dp], txlen - dp);
+				ret = rdata_check(&rxbuf[dp], datalen);
 				if (ret < 0) {
 					FTS_DEBUG("data read(addr:%x) crc abnormal,retry:%d",
 							  cmd[0], i);
@@ -287,6 +262,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
 					continue;
 				}
 			}
+			memcpy(data, &rxbuf[dp], datalen);
 			break;
 		} else {
 			FTS_DEBUG("data read(addr:%x) status:%x,retry:%d,ret:%d",
