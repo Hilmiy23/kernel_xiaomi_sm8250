@@ -161,8 +161,6 @@ void fts_tp_state_recovery(struct fts_ts_data *ts_data)
 	/* recover TP palm mode state */
 	fts_palm_mode_recovery(ts_data);
 #endif
-	/* set touch in charge mode or not */
-	ts_data->charger_mode = false;
 	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	FTS_FUNC_EXIT();
 }
@@ -1385,46 +1383,28 @@ static int fts_power_supply_event(struct notifier_block *nb,
 	struct fts_ts_data *ts_data =
 		container_of(nb, struct fts_ts_data, power_supply_notifier);
 
-	if (ts_data)
-		queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
+	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 
 	return 0;
 }
 
-
 static void fts_power_supply_work(struct work_struct *work)
 {
-	struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data, power_supply_work);
-	bool charger_mode;
-	int ret;
+	struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data,
+						  power_supply_work);
+	int supplied;
 
-	if (ts_data == NULL)
+	/* Both resume paths resample any supply changes missed during sleep. */
+	if (READ_ONCE(ts_data->suspended))
 		return;
 #if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
-	if (ts_data->pm_suspend) {
-		FTS_ERROR("TP is in suspend mode, don't set usb status!");
+	if (READ_ONCE(ts_data->pm_suspend))
 		return;
-	}
 #endif
 	pm_stay_awake(ts_data->dev);
-	mutex_lock(&ts_data->power_supply_lock);
-	charger_mode = !!power_supply_is_system_supplied();
-	if (charger_mode != ts_data->charger_mode) {
-		ts_data->charger_mode = charger_mode;
-		FTS_INFO("%s %d\n", __func__, charger_mode);
-		if (charger_mode) {
-			FTS_INFO("%s USB is exist\n", __func__);
-			ret = fts_write_reg(FTS_REG_CHARGER_MODE_EN, 1);
-			if (ret < 0)
-				FTS_ERROR("set power supply exist fail, ret=%d", ret);
-		} else {
-			FTS_INFO("%s USB is not exist\n", __func__);
-			ret = fts_write_reg(FTS_REG_CHARGER_MODE_EN, 0);
-			if (ret < 0)
-				FTS_ERROR("set power supply not exist fail, ret=%d", ret);
-		}
-	}
-	mutex_unlock(&ts_data->power_supply_lock);
+	supplied = power_supply_is_system_supplied();
+	if (supplied >= 0)
+		fts_set_charger_mode(ts_data, supplied > 0);
 	pm_relax(ts_data->dev);
 }
 
@@ -1600,7 +1580,10 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 #endif
 
 	ts_data->power_supply_notifier.notifier_call = fts_power_supply_event;
-	power_supply_reg_notifier(&ts_data->power_supply_notifier);
+	ret = power_supply_reg_notifier(&ts_data->power_supply_notifier);
+	if (ret)
+		FTS_ERROR("Failed to register supply notifier: %d", ret);
+	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 
 	FTS_FUNC_EXIT();
 	return 0;
@@ -1722,6 +1705,7 @@ static int fts_ts_suspend(struct device *dev)
 	fts_esdcheck_suspend();
 #endif
 
+	mutex_lock(&ts_data->power_supply_lock);
 	if (ts_data->gesture_mode && !ts_data->poweroff_on_sleep) {
 		fts_gesture_suspend(ts_data);
 	} else {
@@ -1743,7 +1727,8 @@ static int fts_ts_suspend(struct device *dev)
 	}
 
 	fts_release_all_finger();
-	ts_data->suspended = true;
+	WRITE_ONCE(ts_data->suspended, true);
+	mutex_unlock(&ts_data->power_supply_lock);
 	FTS_FUNC_EXIT();
 	return 0;
 }
@@ -1788,7 +1773,10 @@ static int fts_ts_resume(struct device *dev)
 	}
 
 	ts_data->poweroff_on_sleep = false;
-	ts_data->suspended = false;
+	mutex_lock(&ts_data->power_supply_lock);
+	WRITE_ONCE(ts_data->suspended, false);
+	mutex_unlock(&ts_data->power_supply_lock);
+	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	FTS_FUNC_EXIT();
 	return 0;
 }
@@ -1799,8 +1787,10 @@ static int fts_pm_suspend(struct device *dev)
 	struct fts_ts_data *ts_data = dev_get_drvdata(dev);
 
 	FTS_INFO("system enters into pm_suspend");
-	ts_data->pm_suspend = true;
+	mutex_lock(&ts_data->power_supply_lock);
 	reinit_completion(&ts_data->pm_completion);
+	WRITE_ONCE(ts_data->pm_suspend, true);
+	mutex_unlock(&ts_data->power_supply_lock);
 	return 0;
 }
 
@@ -1809,8 +1799,12 @@ static int fts_pm_resume(struct device *dev)
 	struct fts_ts_data *ts_data = dev_get_drvdata(dev);
 
 	FTS_INFO("system resumes from pm_suspend");
-	ts_data->pm_suspend = false;
+	mutex_lock(&ts_data->power_supply_lock);
+	WRITE_ONCE(ts_data->pm_suspend, false);
+	mutex_unlock(&ts_data->power_supply_lock);
 	complete(&ts_data->pm_completion);
+	if (!READ_ONCE(ts_data->suspended))
+		queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	return 0;
 }
 

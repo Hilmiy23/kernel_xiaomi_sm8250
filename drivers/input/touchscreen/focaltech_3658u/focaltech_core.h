@@ -202,6 +202,7 @@ struct fts_ts_data {
 	bool glove_mode;
 	bool cover_mode;
 	bool charger_mode;
+	bool charger_mode_valid;
 	bool gesture_mode;      /* gesture enable or disable, default: disable */
 	/* multi-touch */
 	struct ts_event *events;
@@ -330,6 +331,7 @@ void fts_tp_state_recovery(struct fts_ts_data *ts_data);
 int fts_ex_mode_init(struct fts_ts_data *ts_data);
 int fts_ex_mode_exit(struct fts_ts_data *ts_data);
 int fts_ex_mode_recovery(struct fts_ts_data *ts_data);
+int fts_set_charger_mode(struct fts_ts_data *ts_data, bool enable);
 
 void fts_irq_disable(void);
 void fts_irq_enable(void);

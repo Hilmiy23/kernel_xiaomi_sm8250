@@ -192,50 +192,66 @@ static ssize_t fts_cover_mode_store(
 	return count;
 }
 
+int fts_set_charger_mode(struct fts_ts_data *ts_data, bool enable)
+{
+	int ret = -EBUSY;
+
+	mutex_lock(&ts_data->power_supply_lock);
+	if (ts_data->suspended)
+		goto out;
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	if (ts_data->pm_suspend)
+		goto out;
+#endif
+	ret = 0;
+	if (ts_data->charger_mode_valid && ts_data->charger_mode == enable)
+		goto out;
+
+	ret = fts_ex_mode_switch(MODE_CHARGER, enable);
+	ts_data->charger_mode_valid = !ret;
+	if (!ret)
+		ts_data->charger_mode = enable;
+
+out:
+	mutex_unlock(&ts_data->power_supply_lock);
+	return ret;
+}
+
 static ssize_t fts_charger_mode_show(
 	struct device *dev, struct device_attribute *attr, char *buf)
 {
-	int count = 0;
-	u8 val = 0;
 	struct fts_ts_data *ts_data = fts_data;
 	struct input_dev *input_dev = ts_data->input_dev;
+	int ret;
+	u8 val;
 
 	mutex_lock(&input_dev->mutex);
-	fts_read_reg(FTS_REG_CHARGER_MODE_EN, &val);
-	count = snprintf(buf + count, PAGE_SIZE, "Charger Mode:%s\n",
-					 ts_data->charger_mode ? "On" : "Off");
-	count += snprintf(buf + count, PAGE_SIZE, "Charger Reg(0x8B):%d\n", val);
+	mutex_lock(&ts_data->power_supply_lock);
+	ret = fts_read_reg(FTS_REG_CHARGER_MODE_EN, &val);
+	if (!ret)
+		ret = scnprintf(buf, PAGE_SIZE,
+				"Charger Mode:%s\nCharger Reg(0x8B):%d\n",
+				ts_data->charger_mode ? "On" : "Off", val);
+	mutex_unlock(&ts_data->power_supply_lock);
 	mutex_unlock(&input_dev->mutex);
 
-	return count;
+	return ret;
 }
 
 static ssize_t fts_charger_mode_store(
 	struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	int ret = 0;
 	struct fts_ts_data *ts_data = fts_data;
+	int ret;
 
-	if (FTS_SYSFS_ECHO_ON(buf)) {
-		if (!ts_data->charger_mode) {
-			FTS_DEBUG("enter charger mode");
-			ret = fts_ex_mode_switch(MODE_CHARGER, ENABLE);
-			if (ret >= 0) {
-				ts_data->charger_mode = ENABLE;
-			}
-		}
-	} else if (FTS_SYSFS_ECHO_OFF(buf)) {
-		if (ts_data->charger_mode) {
-			FTS_DEBUG("exit charger mode");
-			ret = fts_ex_mode_switch(MODE_CHARGER, DISABLE);
-			if (ret >= 0) {
-				ts_data->charger_mode = DISABLE;
-			}
-		}
-	}
+	if (!FTS_SYSFS_ECHO_ON(buf) && !FTS_SYSFS_ECHO_OFF(buf))
+		return -EINVAL;
 
-	FTS_DEBUG("charger mode:%d", ts_data->glove_mode);
+	ret = fts_set_charger_mode(ts_data, FTS_SYSFS_ECHO_ON(buf));
+	if (ret < 0)
+		return ret;
+
 	return count;
 }
 
@@ -274,9 +290,10 @@ int fts_ex_mode_recovery(struct fts_ts_data *ts_data)
 		fts_ex_mode_switch(MODE_COVER, ENABLE);
 	}
 
-	if (ts_data->charger_mode) {
-		fts_ex_mode_switch(MODE_CHARGER, ENABLE);
-	}
+	/* The supply worker will restore the current state after recovery. */
+	mutex_lock(&ts_data->power_supply_lock);
+	ts_data->charger_mode_valid = false;
+	mutex_unlock(&ts_data->power_supply_lock);
 
 	return 0;
 }
