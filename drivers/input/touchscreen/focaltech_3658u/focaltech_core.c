@@ -74,6 +74,7 @@ static int fts_ts_suspend(struct device *dev);
 static int fts_ts_resume(struct device *dev);
 
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+static void fts_init_touch_mode_data(struct fts_ts_data *ts_data);
 static void fts_read_palm_data(u8 reg_value);
 static int fts_palm_sensor_cmd(int value);
 static void fts_palm_mode_recovery(struct fts_ts_data *ts_data);
@@ -1427,6 +1428,20 @@ static void fts_power_supply_work(struct work_struct *work)
 	pm_relax(ts_data->dev);
 }
 
+static void fts_remove_interfaces(struct fts_ts_data *ts_data)
+{
+	fts_remove_proc(ts_data);
+	fts_remove_sysfs(ts_data);
+	fts_ex_mode_exit(ts_data);
+#if FTS_TEST_EN
+	fts_test_exit(ts_data);
+#endif
+	fts_gesture_exit(ts_data);
+#if FTS_ESDCHECK_EN
+	fts_esdcheck_exit(ts_data);
+#endif
+}
+
 static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 {
 	int ret = 0;
@@ -1449,18 +1464,31 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 			memcpy(ts_data->pdata, ts_data->dev->platform_data, pdata_size);
 		} else {
 			FTS_ERROR("platform_data is null");
-			return -ENODEV;
+			ret = -ENODEV;
+			goto err_free_pdata;
 		}
 	}
 
 	ts_data->ts_workqueue = create_singlethread_workqueue("fts_wq");
 	if (!ts_data->ts_workqueue) {
 		FTS_ERROR("create fts workqueue fail");
+		ret = -ENOMEM;
+		goto err_free_pdata;
 	}
 
 	spin_lock_init(&ts_data->irq_lock);
 	mutex_init(&ts_data->report_mutex);
 	mutex_init(&ts_data->bus_lock);
+	mutex_init(&ts_data->power_supply_lock);
+	INIT_WORK(&ts_data->power_supply_work, fts_power_supply_work);
+	INIT_WORK(&ts_data->resume_work, fts_resume_work);
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	init_completion(&ts_data->pm_completion);
+#endif
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	mutex_init(&ts_data->cmd_update_mutex);
+	fts_init_touch_mode_data(ts_data);
+#endif
 
 	/* Init communication interface */
 	ret = fts_bus_init(ts_data);
@@ -1472,7 +1500,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	ret = fts_input_init(ts_data);
 	if (ret) {
 		FTS_ERROR("input initialize fail");
-		goto err_input_init;
+		goto err_bus_init;
 	}
 
 	ret = fts_report_buffer_init(ts_data);
@@ -1502,7 +1530,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	ret = fts_get_ic_information(ts_data);
 	if (ret) {
 		FTS_ERROR("not focal IC, unregister driver");
-		goto err_irq_req;
+		goto err_power_init;
 	}
 
 	ret = fts_create_proc(ts_data);
@@ -1546,6 +1574,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	}
 #endif
 
+	device_init_wakeup(ts_data->dev, true);
 	ret = fts_irq_registration(ts_data);
 	if (ret) {
 		FTS_ERROR("request irq failed");
@@ -1556,17 +1585,6 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	if (ret) {
 		FTS_ERROR("init fw upgrade fail");
 	}
-
-	if (ts_data->ts_workqueue) {
-		INIT_WORK(&ts_data->resume_work, fts_resume_work);
-	}
-
-	device_init_wakeup(ts_data->dev, true);
-
-#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
-	init_completion(&ts_data->pm_completion);
-	ts_data->pm_suspend = false;
-#endif
 
 #if defined(CONFIG_DRM)
 	ts_data->fb_notif.notifier_call = drm_notifier_callback;
@@ -1581,9 +1599,6 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	register_early_suspend(&ts_data->early_suspend);
 #endif
 
-	ts_data->charger_mode = false;
-	mutex_init(&ts_data->power_supply_lock);
-	INIT_WORK(&ts_data->power_supply_work, fts_power_supply_work);
 	ts_data->power_supply_notifier.notifier_call = fts_power_supply_event;
 	power_supply_reg_notifier(&ts_data->power_supply_notifier);
 
@@ -1591,8 +1606,13 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	return 0;
 
 err_irq_req:
-#if FTS_POWER_SOURCE_CUST_EN
+	fts_remove_interfaces(ts_data);
+#if FTS_ESDCHECK_EN
+	cancel_delayed_work_sync(&ts_data->esdcheck_work);
+#endif
+	device_init_wakeup(ts_data->dev, false);
 err_power_init:
+#if FTS_POWER_SOURCE_CUST_EN
 	fts_power_source_exit(ts_data);
 #endif
 	if (gpio_is_valid(ts_data->pdata->reset_gpio))
@@ -1604,12 +1624,11 @@ err_gpio_config:
 	kfree_safe(ts_data->events);
 err_report_buffer:
 	input_unregister_device(ts_data->input_dev);
-err_input_init:
-	if (ts_data->ts_workqueue)
-		destroy_workqueue(ts_data->ts_workqueue);
 err_bus_init:
+	destroy_workqueue(ts_data->ts_workqueue);
 	kfree_safe(ts_data->bus_tx_buf);
 	kfree_safe(ts_data->bus_rx_buf);
+err_free_pdata:
 	kfree_safe(ts_data->pdata);
 
 	FTS_FUNC_EXIT();
@@ -1620,42 +1639,32 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 {
 	FTS_FUNC_ENTER();
 
-#if FTS_POINT_REPORT_CHECK_EN
-	fts_point_report_check_exit(ts_data);
-#endif
-
-	fts_remove_proc(ts_data);
-	fts_remove_sysfs(ts_data);
-	fts_ex_mode_exit(ts_data);
-
-	fts_fwupg_exit(ts_data);
-
-#if FTS_TEST_EN
-	fts_test_exit(ts_data);
-#endif
-
-#if FTS_ESDCHECK_EN
-	fts_esdcheck_exit(ts_data);
-#endif
-
-	fts_gesture_exit(ts_data);
-	fts_bus_exit(ts_data);
-
-	free_irq(ts_data->irq, ts_data);
-	input_unregister_device(ts_data->input_dev);
-
-	power_supply_unreg_notifier(&ts_data->power_supply_notifier);
-	mutex_destroy(&ts_data->power_supply_lock);
-
-	if (ts_data->ts_workqueue)
-		destroy_workqueue(ts_data->ts_workqueue);
-
 #if defined(CONFIG_DRM)
 	if (mi_drm_unregister_client(&ts_data->fb_notif))
-		FTS_ERROR("[DRM]Error occurred while unregistering fb_notifier.\n");
+		FTS_ERROR("Failed to unregister DRM notifier");
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
 	unregister_early_suspend(&ts_data->early_suspend);
 #endif
+	power_supply_unreg_notifier(&ts_data->power_supply_notifier);
+	cancel_work_sync(&ts_data->resume_work);
+
+	fts_remove_interfaces(ts_data);
+	fts_fwupg_exit(ts_data);
+#if FTS_ESDCHECK_EN
+	cancel_delayed_work_sync(&ts_data->esdcheck_work);
+#endif
+	free_irq(ts_data->irq, ts_data);
+
+#if FTS_POINT_REPORT_CHECK_EN
+	cancel_delayed_work_sync(&ts_data->prc_work);
+	fts_point_report_check_exit(ts_data);
+#endif
+
+	destroy_workqueue(ts_data->ts_workqueue);
+	mutex_destroy(&ts_data->power_supply_lock);
+	fts_bus_exit(ts_data);
+	input_unregister_device(ts_data->input_dev);
+	device_init_wakeup(ts_data->dev, false);
 
 	if (gpio_is_valid(ts_data->pdata->reset_gpio))
 		gpio_free(ts_data->pdata->reset_gpio);
@@ -1921,6 +1930,8 @@ static char fts_touch_vendor_read(void)
 static void fts_init_touch_mode_data(struct fts_ts_data *ts_data)
 {
 	struct fts_ts_platform_data *pdata = ts_data->pdata;
+
+	memset(&xiaomi_touch_interfaces, 0, sizeof(xiaomi_touch_interfaces));
 
 	/* Touch Game Mode Switch */
 	xiaomi_touch_interfaces.touch_mode[Touch_Game_Mode][GET_DEF_VALUE] = 0;
@@ -2286,8 +2297,6 @@ static int fts_ts_probe(struct spi_device *spi)
 	}
 
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
-	mutex_init(&ts_data->cmd_update_mutex);
-	memset(&xiaomi_touch_interfaces, 0x00, sizeof(struct xiaomi_touch_interface));
 	xiaomi_touch_interfaces.panel_vendor_read = fts_panel_vendor_read;
 	xiaomi_touch_interfaces.panel_color_read = fts_panel_color_read;
 	xiaomi_touch_interfaces.panel_display_read = fts_panel_display_read;
@@ -2300,7 +2309,6 @@ static int fts_ts_probe(struct spi_device *spi)
 	xiaomi_touch_interfaces.palm_sensor_write = fts_palm_sensor_write;
 	xiaomi_touch_interfaces.get_touch_super_resolution_factor = fts_get_touch_super_resolution_factor;
 
-	fts_init_touch_mode_data(ts_data);
 	xiaomitouch_register_modedata(&xiaomi_touch_interfaces);
 #endif
 
