@@ -1423,6 +1423,24 @@ static int fg_get_soc_decimal(struct bq_fg_chip *bq)
 	return raw_soc % 100;
 }
 
+/* Property callbacks and the monitor can discover the same supply. */
+static bool fg_get_supply(struct power_supply **slot, const char *name)
+{
+	struct power_supply *psy;
+
+	if (READ_ONCE(*slot))
+		return true;
+
+	psy = power_supply_get_by_name(name);
+	if (!psy)
+		return false;
+
+	if (cmpxchg(slot, NULL, psy))
+		power_supply_put(psy);
+
+	return true;
+}
+
 static int fg_get_cold_thermal_level(struct bq_fg_chip *bq)
 {
 	union power_supply_propval pval = {0, };
@@ -1434,12 +1452,8 @@ static int fg_get_cold_thermal_level(struct bq_fg_chip *bq)
 	if (!bq->cold_thermal_len)
 		return 0;
 
-	if (!bq->batt_psy) {
-		bq->batt_psy = power_supply_get_by_name("battery");
-		if (!bq->batt_psy) {
-			return 0;
-		}
-	}
+	if (!fg_get_supply(&bq->batt_psy, "battery"))
+		return 0;
 
 	rc = power_supply_get_property(bq->batt_psy,
 		POWER_SUPPLY_PROP_STATUS, &pval);
@@ -2527,12 +2541,8 @@ static int fg_update_charge_full(struct bq_fg_chip *bq)
 	bool charge_done;
 	union power_supply_propval prop = {0, };
 
-	if (!bq->batt_psy) {
-		bq->batt_psy = power_supply_get_by_name("battery");
-		if (!bq->batt_psy) {
-			return 0;
-		}
-	}
+	if (!fg_get_supply(&bq->batt_psy, "battery"))
+		return 0;
 
 	rc = power_supply_get_property(bq->batt_psy,
 		POWER_SUPPLY_PROP_CHARGE_DONE, &prop);
@@ -2640,16 +2650,9 @@ static int bq_battery_soc_smooth_tracking(struct bq_fg_chip *bq,
 		bq->optimiz_soc = 0;
 	}
 
-	if (!bq->usb_psy || !bq->batt_psy) {
-		bq->usb_psy = power_supply_get_by_name("usb");
-		if (!bq->usb_psy) {
-			return batt_soc;
-		}
-		bq->batt_psy = power_supply_get_by_name("battery");
-		if (!bq->batt_psy) {
-			return batt_soc;
-		}
-	}
+	if (!fg_get_supply(&bq->usb_psy, "usb") ||
+	    !fg_get_supply(&bq->batt_psy, "battery"))
+		return batt_soc;
 
 	if (last_batt_soc[bq->fg_index] < 0)
 		last_batt_soc[bq->fg_index] = batt_soc;
@@ -2786,12 +2789,10 @@ static int fg_check_full_status(struct bq_fg_chip *bq)
 	union power_supply_propval prop = {0, };
 	int rc;
 	int interval = MONITOR_WORK_10S;
-	if(!bq->usb_psy) {
-		bq->usb_psy = power_supply_get_by_name("usb");
-		if (!bq->usb_psy) {
-			return interval;
-		}
-	}
+
+	if (!fg_get_supply(&bq->usb_psy, "usb"))
+		return interval;
+
 	rc = power_supply_get_property(bq->usb_psy,
 			POWER_SUPPLY_PROP_PRESENT, &prop);
 	if(rc < 0 || !prop.intval)
@@ -3072,6 +3073,10 @@ static int bq_fg_remove(struct i2c_client *client)
 	cancel_delayed_work_sync(&bq->monitor_work);
 	sysfs_remove_group(&bq->dev->kobj, &fg_attr_group);
 	power_supply_unregister(bq->fg_psy);
+	if (bq->batt_psy)
+		power_supply_put(bq->batt_psy);
+	if (bq->usb_psy)
+		power_supply_put(bq->usb_psy);
 	device_init_wakeup(bq->dev, false);
 
 	mutex_destroy(&bq->data_lock);
