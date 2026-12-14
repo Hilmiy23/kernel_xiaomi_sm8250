@@ -945,6 +945,17 @@ static int fg_read_rsoc(struct bq_fg_chip *bq)
 	return soc;
 }
 
+static int fg_battery_status(struct bq_fg_chip *bq)
+{
+	union power_supply_propval val;
+
+	if (!bq->batt_psy || power_supply_get_property(bq->batt_psy,
+					POWER_SUPPLY_PROP_STATUS, &val))
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+
+	return val.intval;
+}
+
 #define HW_REPORT_FULL_SOC 9750
 #define CRITICAL_SOC 2790
 #define SOC_HY 2
@@ -962,8 +973,7 @@ static int fg_read_system_soc(struct bq_fg_chip *bq,
 	int unit_time = 0, delta_time = 0;
 	int change_delta = 0;
 	int soc_changed = 0;
-	int status = 0;
-	union power_supply_propval pval = {0, };
+	int status;
 
 	bat_soc = fg_read_rsoc(bq);
 	raw_soc = fg_get_raw_soc(bq, sample);
@@ -979,11 +989,7 @@ static int fg_read_system_soc(struct bq_fg_chip *bq,
 	sample->curr_failed = fg_read_current(bq, &sample->curr) < 0;
 	sample->temp = fg_read_temperature(bq, &sample->temp_failed);
 
-	if (bq->batt_psy) {
-		power_supply_get_property(bq->batt_psy,
-				POWER_SUPPLY_PROP_STATUS, &pval);
-		status = pval.intval;
-	}
+	status = fg_battery_status(bq);
 
 	soc = bq_battery_soc_smooth_tracking(bq, raw_soc, bat_soc,
 					     sample->temp, sample->curr);
@@ -1549,7 +1555,6 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 	int vbat_mv;
 	static bool shutdown_delay_cancel[FG_MAX_INDEX];
 	static bool last_shutdown_delay[FG_MAX_INDEX];
-	union power_supply_propval pval = {0, };
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -1608,11 +1613,7 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 		if (bq->shutdown_delay_enable) {
 			if (val->intval == 0) {
 				vbat_mv = fg_read_volt(bq);
-				if (bq->batt_psy) {
-					power_supply_get_property(bq->batt_psy,
-						POWER_SUPPLY_PROP_STATUS, &pval);
-					status = pval.intval;
-				}
+				status = fg_battery_status(bq);
 				bq_dbg(PR_OEM, "vbat:%d,status:%d,shutdown_delay:%d",vbat_mv,status,bq->shutdown_delay);
 				if (vbat_mv > SHUTDOWN_DELAY_VOL
 					&& status != POWER_SUPPLY_STATUS_CHARGING) {
@@ -2629,7 +2630,8 @@ static int bq_battery_soc_smooth_tracking(struct bq_fg_chip *bq,
 	static int cold_smooth[FG_MAX_INDEX];
 	static int last_status[FG_MAX_INDEX];
 	int change_delta = 0, rc;
-	int optimiz_delta = 0, status;
+	int optimiz_delta = 0;
+	int status = POWER_SUPPLY_STATUS_UNKNOWN;
 	static ktime_t last_change_time[FG_MAX_INDEX];
 	static ktime_t last_optimiz_time[FG_MAX_INDEX];
 	static ktime_t log_time;
