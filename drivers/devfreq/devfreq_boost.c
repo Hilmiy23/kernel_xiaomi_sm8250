@@ -218,9 +218,9 @@ static int msm_drm_notifier_cb(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
-static void devfreq_boost_input_event(struct input_handle *handle,
-				      unsigned int type, unsigned int code,
-				      int value)
+static void devfreq_boost_input_events(struct input_handle *handle,
+				       const struct input_value *vals,
+				       unsigned int count)
 {
 	struct df_boost_drv *d = handle->handler->private;
 	int i;
@@ -295,7 +295,7 @@ static const struct input_device_id devfreq_boost_ids[] = {
 };
 
 static struct input_handler devfreq_boost_input_handler = {
-	.event		= devfreq_boost_input_event,
+	.events		= devfreq_boost_input_events,
 	.connect	= devfreq_boost_input_connect,
 	.disconnect	= devfreq_boost_input_disconnect,
 	.name		= "devfreq_boost_handler",
