@@ -2240,6 +2240,8 @@ static inline void _close_pcl(struct kgsl_pwrctrl *pwr)
 		msm_bus_scale_unregister_client(pwr->pcl);
 
 	pwr->pcl = 0;
+	put_device(pwr->devbw);
+	pwr->devbw = NULL;
 }
 
 static void _close_gpu_cfg(struct kgsl_pwrctrl *pwr)
@@ -2429,6 +2431,7 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	 */
 	if (gpubw_dev_node) {
 		p2dev = of_find_device_by_node(gpubw_dev_node);
+		of_node_put(gpubw_dev_node);
 		if (p2dev)
 			pwr->devbw = &p2dev->dev;
 	} else {
