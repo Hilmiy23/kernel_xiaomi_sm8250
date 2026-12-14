@@ -2189,8 +2189,7 @@ static int fts_spi_test(void)
 	u8 chip_id[2] = { 0 };
 	int cnt = 0;
 	do {
-		ret = fts_read_reg(FTS_REG_CHIP_ID, &chip_id[0]);
-		ret = fts_read_reg(FTS_REG_CHIP_ID2, &chip_id[1]);
+		ret = fts_read_chip_id(&chip_id[0], &chip_id[1]);
 		if ((ret < 0) || (0x0 == chip_id[0]) || (0x0 == chip_id[1])) {
 			cnt++;
 			ret = SELFTEST_FAIL;

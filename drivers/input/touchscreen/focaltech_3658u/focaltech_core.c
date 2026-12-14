@@ -93,6 +93,17 @@ static void fts_game_mode_recovery(struct fts_ts_data *ts_data);
 
 #endif
 
+int fts_read_chip_id(u8 *idh, u8 *idl)
+{
+	int ret;
+
+	ret = fts_read_reg(FTS_REG_CHIP_ID, idh);
+	if (ret < 0)
+		return ret;
+
+	return fts_read_reg(FTS_REG_CHIP_ID2, idl);
+}
+
 /*****************************************************************************
 *  Name: fts_wait_tp_to_valid
 *  Brief: Read chip id until TP FW become valid(Timeout: TIMEOUT_READ_REG),
@@ -111,8 +122,7 @@ int fts_wait_tp_to_valid(void)
 	u8 chip_idl = fts_data->ic_info.ids.chip_idl;
 
 	do {
-		ret = fts_read_reg(FTS_REG_CHIP_ID, &idh);
-		ret = fts_read_reg(FTS_REG_CHIP_ID2, &idl);
+		ret = fts_read_chip_id(&idh, &idl);
 		if ((ret < 0) || (idh != chip_idh) || (idl != chip_idl)) {
 			FTS_DEBUG("TP Not Ready,ReadData:0x%02x%02x", idh, idl);
 		} else if ((idh == chip_idh) && (idl == chip_idl)) {
@@ -322,8 +332,7 @@ static int fts_get_ic_information(struct fts_ts_data *ts_data)
 
 
 	do {
-		ret = fts_read_reg(FTS_REG_CHIP_ID, &chip_id[0]);
-		ret = fts_read_reg(FTS_REG_CHIP_ID2, &chip_id[1]);
+		ret = fts_read_chip_id(&chip_id[0], &chip_id[1]);
 		if ((ret < 0) || (0x0 == chip_id[0]) || (0x0 == chip_id[1])) {
 			FTS_DEBUG("chip id read invalid, read:0x%02x%02x",
 					  chip_id[0], chip_id[1]);
