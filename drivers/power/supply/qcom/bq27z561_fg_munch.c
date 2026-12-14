@@ -246,7 +246,7 @@ struct bq_fg_chip {
 	struct power_supply *usb_psy;
 	struct power_supply *batt_psy;
 	struct power_supply_desc fg_psy_d;
-	struct timeval suspend_time;
+	time64_t suspend_time;
 
 	u8 digest[BATTERY_DIGEST_LEN];
 	bool verify_digest_success;
@@ -304,20 +304,6 @@ static int fg_get_raw_soc(struct bq_fg_chip *bq);
 static int fg_read_current(struct bq_fg_chip *bq, int *curr);
 static int fg_read_temperature(struct bq_fg_chip *bq);
 static int fg_check_full_status(struct bq_fg_chip *bq);
-
-static int calc_suspend_time(struct timeval *time_start, int *delta_time)
-{
-	struct timeval time_now;
-
-	*delta_time = 0;
-
-	do_gettimeofday(&time_now);
-	*delta_time = (time_now.tv_sec - time_start->tv_sec);
-	if (*delta_time < 0)
-		*delta_time = 0;
-
-	return 0;
-}
 
 static int calc_delta_time(ktime_t time_last, int *delta_time)
 {
@@ -3009,7 +2995,7 @@ static int bq_fg_suspend(struct device *dev)
 
 	cancel_delayed_work_sync(&bq->monitor_work);
 	bq->skip_reads = true;
-	do_gettimeofday(&bq->suspend_time);
+	bq->suspend_time = ktime_get_boottime_seconds();
 
 	return 0;
 }
@@ -3019,10 +3005,10 @@ static int bq_fg_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
-	int delta_time;
+	time64_t delta_time;
 
 	bq->skip_reads = false;
-	calc_suspend_time(&bq->suspend_time, &delta_time);
+	delta_time = ktime_get_boottime_seconds() - bq->suspend_time;
 
 	if (delta_time > BQ_RESUME_UPDATE_TIME) {
 		bq_dbg(PR_OEM, "suspend more than %d, update soc now\n",
