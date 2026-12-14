@@ -1924,9 +1924,8 @@ static int fg_psy_register(struct bq_fg_chip *bq)
 
 	fg_psy_cfg.drv_data = bq;
 	fg_psy_cfg.num_supplicants = 0;
-	bq->fg_psy = devm_power_supply_register(bq->dev,
-						&bq->fg_psy_d,
-						&fg_psy_cfg);
+	bq->fg_psy = power_supply_register(bq->dev, &bq->fg_psy_d,
+					   &fg_psy_cfg);
 	if (IS_ERR(bq->fg_psy)) {
 		bq_dbg(PR_OEM, "Failed to register fg_psy");
 		return PTR_ERR(bq->fg_psy);
@@ -1935,12 +1934,6 @@ static int fg_psy_register(struct bq_fg_chip *bq)
 	return 0;
 }
 
-
-static void fg_psy_unregister(struct bq_fg_chip *bq)
-{
-
-	power_supply_unregister(bq->fg_psy);
-}
 
 static const u8 fg_dump_regs[] = {
 	0x00, 0x02, 0x04, 0x06,
@@ -3018,9 +3011,11 @@ static int bq_fg_probe(struct i2c_client *client,
 	fg_get_manufacture_data(bq);
 	fg_set_fastcharge_mode(bq, false);
 
-	device_init_wakeup(bq->dev, 1);
+	ret = fg_psy_register(bq);
+	if (ret)
+		return ret;
 
-	fg_psy_register(bq);
+	device_init_wakeup(bq->dev, true);
 	fg_update_status(bq);
 
 	ret = sysfs_create_group(&bq->dev->kobj, &fg_attr_group);
@@ -3074,19 +3069,22 @@ static int bq_fg_remove(struct i2c_client *client)
 {
 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
 
-	fg_psy_unregister(bq);
+	cancel_delayed_work_sync(&bq->monitor_work);
+	sysfs_remove_group(&bq->dev->kobj, &fg_attr_group);
+	power_supply_unregister(bq->fg_psy);
+	device_init_wakeup(bq->dev, false);
 
 	mutex_destroy(&bq->data_lock);
 	mutex_destroy(&bq->i2c_rw_lock);
 
-	sysfs_remove_group(&bq->dev->kobj, &fg_attr_group);
-
 	return 0;
-
 }
 
 static void bq_fg_shutdown(struct i2c_client *client)
 {
+	struct bq_fg_chip *bq = i2c_get_clientdata(client);
+
+	cancel_delayed_work_sync(&bq->monitor_work);
 	bq_dbg(PR_OEM, "bq fuel gauge driver shutdown!\n");
 }
 
