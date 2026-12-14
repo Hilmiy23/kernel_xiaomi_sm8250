@@ -1425,14 +1425,19 @@ force_wake_put:
 		cnss_pci_force_wake_put(pci_priv);
 }
 
+static u32 cnss_pci_ticks_per_10us(struct cnss_plat_data *plat_priv)
+{
+	return READ_ONCE(plat_priv->device_freq_hz) / (USEC_PER_SEC / 10);
+}
+
 static int cnss_pci_get_device_timestamp(struct cnss_pci_data *pci_priv,
 					 u64 *time_us)
 {
-	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
+	u32 ticks_per_10us = cnss_pci_ticks_per_10us(pci_priv->plat_priv);
 	u32 low, high;
 	u64 device_ticks;
 
-	if (!plat_priv->device_freq_hz) {
+	if (!ticks_per_10us) {
 		cnss_pr_err("Device time clock frequency is not valid\n");
 		return -EINVAL;
 	}
@@ -1441,7 +1446,7 @@ static int cnss_pci_get_device_timestamp(struct cnss_pci_data *pci_priv,
 	cnss_pci_reg_read(pci_priv, QCA6390_WLAON_GLOBAL_COUNTER_CTRL4, &high);
 
 	device_ticks = (u64)high << 32 | low;
-	do_div(device_ticks, plat_priv->device_freq_hz / 100000);
+	do_div(device_ticks, ticks_per_10us);
 	*time_us = device_ticks * 10;
 
 	return 0;
@@ -1558,7 +1563,7 @@ static int cnss_pci_start_time_sync_update(struct cnss_pci_data *pci_priv)
 		return -EOPNOTSUPP;
 	}
 
-	if (!plat_priv->device_freq_hz) {
+	if (!cnss_pci_ticks_per_10us(plat_priv)) {
 		cnss_pr_dbg("Device time clock frequency is not valid, skip time sync\n");
 		return -EINVAL;
 	}
