@@ -2489,6 +2489,7 @@ static int fg_get_raw_soc(struct bq_fg_chip *bq)
 static int fg_update_charge_full(struct bq_fg_chip *bq)
 {
 	int rc;
+	bool charge_done;
 	union power_supply_propval prop = {0, };
 
 	if (!bq->batt_psy) {
@@ -2500,10 +2501,16 @@ static int fg_update_charge_full(struct bq_fg_chip *bq)
 
 	rc = power_supply_get_property(bq->batt_psy,
 		POWER_SUPPLY_PROP_CHARGE_DONE, &prop);
-	bq->charge_done = prop.intval;
+	if (rc < 0)
+		return rc;
+	charge_done = prop.intval;
 
 	rc = power_supply_get_property(bq->batt_psy,
 		POWER_SUPPLY_PROP_HEALTH, &prop);
+	if (rc < 0)
+		return rc;
+
+	bq->charge_done = charge_done;
 	bq->health = prop.intval;
 #ifndef CONFIG_DUAL_FUEL_GAUGE_BQ27Z561
 	bq_dbg(PR_OEM, "raw:%d,done:%d,full:%d,health:%d\n",
