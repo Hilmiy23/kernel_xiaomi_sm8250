@@ -40,6 +40,7 @@ struct dev_data {
 	int cur_ab;
 	int cur_ib;
 	long gov_ab;
+	struct opp_table *opp_table;
 	struct devfreq *df;
 	struct devfreq_dev_profile dp;
 };
@@ -105,8 +106,6 @@ int devfreq_add_devbw(struct device *dev)
 	u32 ports[MAX_PATHS * 2];
 	const char *gov_name;
 	int ret, len, i, num_paths;
-	struct opp_table *opp_table;
-	u32 version;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
 	if (!d)
@@ -154,22 +153,32 @@ int devfreq_add_devbw(struct device *dev)
 	p->get_dev_status = devbw_get_dev_status;
 
 	if (of_device_is_compatible(dev->of_node, "qcom,devbw-ddr")) {
-		version = (1 << of_fdt_get_ddrtype());
-		opp_table = dev_pm_opp_set_supported_hw(dev, &version, 1);
-		if (IS_ERR(opp_table)) {
+		int ddr_type = of_fdt_get_ddrtype();
+		u32 version;
+
+		if (ddr_type < 0 || ddr_type >= 32) {
+			dev_err(dev, "Invalid DDR type: %d\n", ddr_type);
+			return ddr_type < 0 ? ddr_type : -EINVAL;
+		}
+		version = BIT(ddr_type);
+		d->opp_table = dev_pm_opp_set_supported_hw(dev, &version, 1);
+		if (IS_ERR(d->opp_table)) {
 			dev_err(dev, "Failed to set supported hardware\n");
-			return PTR_ERR(opp_table);
+			return PTR_ERR(d->opp_table);
 		}
 	}
 
 	ret = dev_pm_opp_of_add_table(dev);
-	if (ret)
-		dev_err(dev, "Couldn't parse OPP table:%d\n", ret);
+	if (ret) {
+		dev_err(dev, "Couldn't parse OPP table: %d\n", ret);
+		goto put_hw;
+	}
 
 	d->bus_client = msm_bus_scale_register_client(&d->bw_data);
 	if (!d->bus_client) {
 		dev_err(dev, "Unable to register bus client\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto remove_table;
 	}
 
 	if (of_property_read_string(dev->of_node, "governor", &gov_name))
@@ -177,22 +186,33 @@ int devfreq_add_devbw(struct device *dev)
 
 	d->df = devfreq_add_device(dev, p, gov_name, NULL);
 	if (IS_ERR(d->df)) {
+		ret = PTR_ERR(d->df);
 		msm_bus_scale_unregister_client(d->bus_client);
-		return PTR_ERR(d->df);
+		goto remove_table;
 	}
 
 	if (!strcmp(dev_name(dev), "soc:qcom,cpu-llcc-ddr-bw"))
 		devfreq_register_boost_device(DEVFREQ_CPU_LLCC_DDR_BW, d->df);
 
 	return 0;
+
+remove_table:
+	dev_pm_opp_of_remove_table(dev);
+put_hw:
+	if (d->opp_table)
+		dev_pm_opp_put_supported_hw(d->opp_table);
+	return ret;
 }
 
 int devfreq_remove_devbw(struct device *dev)
 {
 	struct dev_data *d = dev_get_drvdata(dev);
 
-	msm_bus_scale_unregister_client(d->bus_client);
 	devfreq_remove_device(d->df);
+	msm_bus_scale_unregister_client(d->bus_client);
+	dev_pm_opp_of_remove_table(dev);
+	if (d->opp_table)
+		dev_pm_opp_put_supported_hw(d->opp_table);
 	return 0;
 }
 
