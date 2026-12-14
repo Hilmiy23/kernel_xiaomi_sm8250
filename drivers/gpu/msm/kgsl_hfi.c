@@ -795,6 +795,9 @@ void hfi_stop(struct gmu_device *gmu)
 	}
 
 	clear_bit(GMU_HFI_ON, &device->gmu_core.flags);
+	/* A GMU reset can stop HFI without dropping the AXI vote. */
+	if (gmu_core_scales_bandwidth(device))
+		device->pwrctrl.bus_vote_valid = false;
 }
 
 /* Entry point for external HFI requests */

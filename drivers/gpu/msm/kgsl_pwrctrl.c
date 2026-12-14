@@ -220,12 +220,21 @@ static int kgsl_bus_scale_request(struct kgsl_device *device,
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int ret = 0;
 
-	/* GMU scales BW */
-	if (gmu_core_scales_bandwidth(device))
+	if (gmu_core_scales_bandwidth(device)) {
+		/* The GMU handles peak bandwidth. AB still goes to VBIF. */
+		if (buslevel && pwr->bus_vote_valid &&
+		    buslevel == pwr->bus_vote &&
+		    device->state == KGSL_STATE_ACTIVE &&
+		    test_bit(GMU_HFI_ON, &device->gmu_core.flags) &&
+		    !test_bit(GMU_DCVS_REPLAY, &device->gmu_core.flags) &&
+		    !test_bit(GMU_FAULT, &device->gmu_core.flags))
+			return 0;
+
 		ret = gmu_core_dcvs_set(device, INVALID_DCVS_IDX, buslevel);
-	else if (pwr->pcl)
+	} else if (pwr->pcl) {
 		/* Linux bus driver scales BW */
 		ret = msm_bus_scale_client_update_request(pwr->pcl, buslevel);
+	}
 
 	if (ret)
 		dev_err(device->dev, "GPU BW scaling failure: %d\n", ret);
