@@ -392,6 +392,8 @@ struct cnss_plat_data {
 	struct completion cal_complete;
 	struct mutex dev_lock; /* mutex for register access through debugfs */
 	struct mutex driver_ops_lock; /* mutex for external driver ops */
+	struct mutex time_sync_mutex; /* protects active_time_sync_work */
+	struct delayed_work *active_time_sync_work;
 	u32 device_freq_hz;
 	u32 diag_reg_read_addr;
 	u32 diag_reg_read_mem_type;
@@ -480,8 +482,6 @@ int cnss_minidump_remove_region(struct cnss_plat_data *plat_priv,
 				void *va, phys_addr_t pa, size_t size);
 unsigned int cnss_get_timeout(struct cnss_plat_data *plat_priv,
 			      enum cnss_timeout_type);
-int cnss_pci_update_qtime_sync_period(struct device *dev,
-				      unsigned int qtime_sync_period);
 int cnss_get_gpio_value(struct cnss_plat_data *plat_priv, int gpio_num);
 
 #endif /* _CNSS_MAIN_H */

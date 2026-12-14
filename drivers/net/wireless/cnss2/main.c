@@ -2340,22 +2340,29 @@ static ssize_t qtime_sync_period_show(struct device *dev,
 	struct cnss_plat_data *plat_priv = dev_get_drvdata(dev);
 
 	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			plat_priv->ctrl_params.time_sync_period);
+			READ_ONCE(plat_priv->ctrl_params.time_sync_period));
 }
 
 static ssize_t qtime_sync_period_store(struct device *dev,
 				       struct device_attribute *attr,
 				       const char *buf, size_t count)
 {
+	struct cnss_plat_data *plat_priv = dev_get_drvdata(dev);
 	unsigned int qtime_sync_period = 0;
 
 	if (sscanf(buf, "%du", &qtime_sync_period) != 1) {
 		cnss_pr_err("Invalid qtime sync sysfs command\n");
 		return -EINVAL;
 	}
+	if (qtime_sync_period < CNSS_MIN_TIME_SYNC_PERIOD)
+		return count;
 
-	if (qtime_sync_period >= CNSS_MIN_TIME_SYNC_PERIOD)
-		cnss_pci_update_qtime_sync_period(dev, qtime_sync_period);
+	mutex_lock(&plat_priv->time_sync_mutex);
+	WRITE_ONCE(plat_priv->ctrl_params.time_sync_period, qtime_sync_period);
+	if (plat_priv->active_time_sync_work)
+		mod_delayed_work(system_wq, plat_priv->active_time_sync_work,
+				 0);
+	mutex_unlock(&plat_priv->time_sync_mutex);
 
 	return count;
 }
@@ -2708,6 +2715,7 @@ static int cnss_probe(struct platform_device *plat_dev)
 		cnss_use_fw_path_with_prefix(plat_priv);
 	cnss_set_plat_priv(plat_dev, plat_priv);
 	platform_set_drvdata(plat_dev, plat_priv);
+	mutex_init(&plat_priv->time_sync_mutex);
 	INIT_LIST_HEAD(&plat_priv->vreg_list);
 	INIT_LIST_HEAD(&plat_priv->clk_list);
 

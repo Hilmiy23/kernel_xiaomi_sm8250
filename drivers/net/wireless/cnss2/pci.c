@@ -1524,7 +1524,7 @@ static void cnss_pci_time_sync_work_hdlr(struct work_struct *work)
 		container_of(work, struct cnss_pci_data, time_sync_work.work);
 	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
 	unsigned int time_sync_period_ms =
-		plat_priv->ctrl_params.time_sync_period;
+		READ_ONCE(plat_priv->ctrl_params.time_sync_period);
 
 	if (cnss_pci_is_device_down(&pci_priv->pci_dev->dev))
 		return;
@@ -1563,40 +1563,26 @@ static int cnss_pci_start_time_sync_update(struct cnss_pci_data *pci_priv)
 		return -EINVAL;
 	}
 
+	mutex_lock(&plat_priv->time_sync_mutex);
+	if (plat_priv->active_time_sync_work)
+		cancel_delayed_work_sync(plat_priv->active_time_sync_work);
 	cnss_pci_time_sync_work_hdlr(&pci_priv->time_sync_work.work);
+	plat_priv->active_time_sync_work = &pci_priv->time_sync_work;
+	mutex_unlock(&plat_priv->time_sync_mutex);
 
 	return 0;
 }
 
 static void cnss_pci_stop_time_sync_update(struct cnss_pci_data *pci_priv)
 {
-	switch (pci_priv->device_id) {
-	case QCA6390_DEVICE_ID:
-	case QCA6490_DEVICE_ID:
-		break;
-	default:
-		return;
+	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
+
+	mutex_lock(&plat_priv->time_sync_mutex);
+	if (plat_priv->active_time_sync_work == &pci_priv->time_sync_work) {
+		plat_priv->active_time_sync_work = NULL;
+		cancel_delayed_work_sync(&pci_priv->time_sync_work);
 	}
-
-	cancel_delayed_work_sync(&pci_priv->time_sync_work);
-}
-
-int cnss_pci_update_qtime_sync_period(struct device *dev,
-				      unsigned int qtime_sync_period)
-{
-	struct cnss_plat_data *plat_priv = dev_get_drvdata(dev);
-	struct cnss_pci_data *pci_priv = plat_priv->bus_priv;
-
-	if (!plat_priv || !pci_priv)
-		return -ENODEV;
-
-	cnss_pci_stop_time_sync_update(pci_priv);
-	plat_priv->ctrl_params.time_sync_period = qtime_sync_period;
-	cnss_pci_start_time_sync_update(pci_priv);
-	cnss_pr_dbg("WLAN qtime sync period %u\n",
-		    plat_priv->ctrl_params.time_sync_period);
-
-	return 0;
+	mutex_unlock(&plat_priv->time_sync_mutex);
 }
 
 int cnss_pci_call_driver_probe(struct cnss_pci_data *pci_priv)
@@ -1706,6 +1692,7 @@ int cnss_pci_call_driver_remove(struct cnss_pci_data *pci_priv)
 		if (ret == -EAGAIN) {
 			clear_bit(CNSS_DRIVER_IDLE_SHUTDOWN,
 				  &plat_priv->driver_state);
+			cnss_pci_start_time_sync_update(pci_priv);
 			return ret;
 		}
 	}
