@@ -1049,6 +1049,30 @@ static const struct dma_buf_ops dma_buf_ops = {
 	.get_flags = ion_dma_buf_get_flags,
 };
 
+/* The caller holds dev->lock for both heap selection and allocation. */
+static unsigned int ion_camera_heap_mask(struct ion_device *dev,
+					 unsigned int mask, const char *comm)
+{
+	const unsigned int system = ION_HEAP(ION_SYSTEM_HEAP_ID);
+	const unsigned int camera = ION_HEAP(ION_CAMERA_HEAP_ID);
+	struct ion_heap *heap;
+
+	if (!IS_ENABLED(CONFIG_ION_CAMERA_HEAP) ||
+	    (mask != system && mask != (system | camera)))
+		return mask;
+
+	if (!strnstr(comm, "provider@", TASK_COMM_LEN) &&
+	    !strnstr(comm, ".android.camera", TASK_COMM_LEN))
+		return mask;
+
+	plist_for_each_entry(heap, &dev->heaps, node) {
+		if (heap->id == ION_CAMERA_HEAP_ID)
+			return camera;
+	}
+
+	return mask;
+}
+
 struct dma_buf *ion_alloc_dmabuf(size_t len, unsigned int heap_id_mask,
 				 unsigned int flags, int pid_info)
 {
@@ -1059,54 +1083,33 @@ struct dma_buf *ion_alloc_dmabuf(size_t len, unsigned int heap_id_mask,
 	struct dma_buf *dmabuf;
 	char task_comm[TASK_COMM_LEN];
 	char caller_task_comm[TASK_COMM_LEN];
-	bool camera_heap_found = false;
-	struct task_struct *p = current->group_leader;
-	unsigned int system_heap_id = ION_HEAP(ION_SYSTEM_HEAP_ID);
-	unsigned int system_heap_id1 = ION_HEAP(ION_SYSTEM_HEAP_ID) | ION_HEAP(ION_CAMERA_HEAP_ID);
+	const char *comm = task_comm;
 
 	pr_debug("%s: len %zu heap_id_mask %u flags %x\n", __func__,
 		 len, heap_id_mask, flags);
-	/*
-	 * traverse the list of heaps available in this system in priority
-	 * order.  If the heap type is supported by the client, and matches the
-	 * request of the caller allocate from it.  Repeat until allocate has
-	 * succeeded or all heaps have been tried
-	 */
+
 	len = PAGE_ALIGN(len);
 
 	if (!len)
 		return ERR_PTR(-EINVAL);
 
-	down_read(&dev->lock);
-	plist_for_each_entry(heap, &dev->heaps, node) {
-                if ((1 << heap->id) & (1 << ION_CAMERA_HEAP_ID))
-			camera_heap_found = true;
-        }
-	up_read(&dev->lock);
+	get_task_comm(task_comm, current->group_leader);
+	if (pid_info > 0) {
+		struct task_struct *p = find_get_task_by_vpid(pid_info);
 
-	if (pid_info <= 0) {
-		get_task_comm(task_comm, p);
-		if (strstr(task_comm, "provider@") || strstr(task_comm, ".android.camera")) {
-			if ((heap_id_mask == system_heap_id || heap_id_mask == system_heap_id1) && camera_heap_found == true)
-				heap_id_mask = 1 << ION_CAMERA_HEAP_ID;
-		}
-        } else {
-		get_task_comm(task_comm, p);
-		p = find_get_task_by_vpid(pid_info);
 		if (p) {
 			get_task_comm(caller_task_comm, p);
 			put_task_struct(p);
 		} else {
-			p = current->group_leader;
-			get_task_comm(caller_task_comm, p);
+			get_task_comm(caller_task_comm, current->group_leader);
 		}
-		if (strstr(caller_task_comm, "provider@") || strstr(caller_task_comm, ".android.camera")) {
-			if ((heap_id_mask == system_heap_id || heap_id_mask == system_heap_id1) && camera_heap_found == true)
-                                heap_id_mask = 1 << ION_CAMERA_HEAP_ID;
-		}
+		comm = caller_task_comm;
 	}
 
 	down_read(&dev->lock);
+	heap_id_mask = ion_camera_heap_mask(dev, heap_id_mask, comm);
+
+	/* Try the requested heaps in priority order. */
 	plist_for_each_entry(heap, &dev->heaps, node) {
 		/* if the caller didn't specify this heap id */
 		if (!((1 << heap->id) & heap_id_mask))
