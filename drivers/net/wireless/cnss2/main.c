@@ -2348,14 +2348,14 @@ static ssize_t qtime_sync_period_store(struct device *dev,
 				       const char *buf, size_t count)
 {
 	struct cnss_plat_data *plat_priv = dev_get_drvdata(dev);
-	unsigned int qtime_sync_period = 0;
+	unsigned int qtime_sync_period;
+	int ret;
 
-	if (sscanf(buf, "%du", &qtime_sync_period) != 1) {
-		cnss_pr_err("Invalid qtime sync sysfs command\n");
-		return -EINVAL;
-	}
+	ret = kstrtouint(buf, 10, &qtime_sync_period);
+	if (ret)
+		return ret;
 	if (qtime_sync_period < CNSS_MIN_TIME_SYNC_PERIOD)
-		return count;
+		return -EINVAL;
 
 	mutex_lock(&plat_priv->time_sync_mutex);
 	WRITE_ONCE(plat_priv->ctrl_params.time_sync_period, qtime_sync_period);
