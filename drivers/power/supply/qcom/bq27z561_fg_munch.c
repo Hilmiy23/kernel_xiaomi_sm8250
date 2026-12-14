@@ -298,11 +298,22 @@ struct bq_fg_chip {
 			pr_debug(fmt, ##__VA_ARGS__);	\
 	} while (0)
 
+struct fg_soc_sample {
+	int rm;
+	int fcc;
+	int raw_soc;
+	int curr;
+	int temp;
+	bool capacity_failed;
+	bool curr_failed;
+	bool temp_failed;
+};
+
 static int bq_battery_soc_smooth_tracking(struct bq_fg_chip *chip,
 		int raw_soc, int soc, int temp, int curr);
-static int fg_get_raw_soc(struct bq_fg_chip *bq);
+static int fg_get_raw_soc(struct bq_fg_chip *bq, struct fg_soc_sample *sample);
 static int fg_read_current(struct bq_fg_chip *bq, int *curr);
-static int fg_read_temperature(struct bq_fg_chip *bq);
+static int fg_read_temperature(struct bq_fg_chip *bq, bool *failed);
 static int fg_check_full_status(struct bq_fg_chip *bq);
 
 static int calc_delta_time(ktime_t time_last, int *delta_time)
@@ -941,10 +952,10 @@ static int fg_read_rsoc(struct bq_fg_chip *bq)
 #define SOC_PROPORTION_C 92
 #define VBAT_HOLD_ONE_PERCENT 3410
 #define HOLD_ONE_PERCENT_COUNT 5
-static int fg_read_system_soc(struct bq_fg_chip *bq)
+static int fg_read_system_soc(struct bq_fg_chip *bq,
+			      struct fg_soc_sample *sample)
 {
-	int soc, temp, raw_soc, bat_soc;
-	int curr = 0;
+	int soc, raw_soc, bat_soc;
 	static ktime_t last_change_time = -1;
 	static int hold_soc_count;
 	static bool hold_flag = true;
@@ -955,7 +966,8 @@ static int fg_read_system_soc(struct bq_fg_chip *bq)
 	union power_supply_propval pval = {0, };
 
 	bat_soc = fg_read_rsoc(bq);
-	raw_soc = fg_get_raw_soc(bq);
+	raw_soc = fg_get_raw_soc(bq, sample);
+	sample->raw_soc = raw_soc;
 	if (bq->charge_full) {
 		if (raw_soc > BQ_REPORT_FULL_SOC)
 			soc = 100;
@@ -964,15 +976,17 @@ static int fg_read_system_soc(struct bq_fg_chip *bq)
 		bq->update_now = true;
 	}
 
-	fg_read_current(bq, &curr);
-	temp = fg_read_temperature(bq);
+	sample->curr_failed = fg_read_current(bq, &sample->curr) < 0;
+	sample->temp = fg_read_temperature(bq, &sample->temp_failed);
+
 	if (bq->batt_psy) {
 		power_supply_get_property(bq->batt_psy,
 				POWER_SUPPLY_PROP_STATUS, &pval);
 		status = pval.intval;
 	}
 
-	soc = bq_battery_soc_smooth_tracking(bq, raw_soc, bat_soc, temp, curr);
+	soc = bq_battery_soc_smooth_tracking(bq, raw_soc, bat_soc,
+					     sample->temp, sample->curr);
 
 	if (raw_soc > HW_REPORT_FULL_SOC || status == POWER_SUPPLY_STATUS_FULL) {
 		if ((raw_soc == 10000) && (bq->last_soc < 99)
@@ -1084,7 +1098,7 @@ static int fg_read_system_soc(struct bq_fg_chip *bq)
 }
 
 static int i2c_error_cnt[FG_MAX_INDEX];
-static int fg_read_temperature(struct bq_fg_chip *bq)
+static int fg_read_temperature(struct bq_fg_chip *bq, bool *failed)
 {
 	int ret;
 	u16 temp = 0;
@@ -1098,6 +1112,8 @@ static int fg_read_temperature(struct bq_fg_chip *bq)
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_TEMP], &temp);
 	if (ret < 0) {
+		if (failed)
+			*failed = true;
 		bq_dbg(PR_OEM, "could not read temperature, ret = %d\n", ret);
 		if (i2c_error_cnt[bq->fg_index]++ >= 3) {
 			i2c_error_cnt[bq->fg_index] = 3;
@@ -1159,7 +1175,7 @@ static int fg_read_current(struct bq_fg_chip *bq, int *curr)
 	return ret;
 }
 
-static int fg_read_fcc(struct bq_fg_chip *bq)
+static int fg_read_fcc(struct bq_fg_chip *bq, bool *failed)
 {
 	int ret;
 	u16 fcc;
@@ -1171,6 +1187,8 @@ static int fg_read_fcc(struct bq_fg_chip *bq)
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_FCC], &fcc);
 	if (ret < 0) {
+		if (failed)
+			*failed = true;
 		bq_dbg(PR_OEM, "could not read FCC, ret=%d\n", ret);
 		fcc = bq->last_fcc;
 		return fcc;
@@ -1181,7 +1199,7 @@ static int fg_read_fcc(struct bq_fg_chip *bq)
 	return fcc;
 }
 
-static int fg_read_rm(struct bq_fg_chip *bq)
+static int fg_read_rm(struct bq_fg_chip *bq, bool *failed)
 {
 	int ret;
 	u16 rm;
@@ -1194,6 +1212,8 @@ static int fg_read_rm(struct bq_fg_chip *bq)
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_RM], &rm);
 
 	if (ret < 0) {
+		if (failed)
+			*failed = true;
 		bq_dbg(PR_OEM, "could not read DC, ret=%d\n", ret);
 		rm = bq->last_rm;
 		return rm;
@@ -1395,7 +1415,7 @@ static int fg_get_soc_decimal(struct bq_fg_chip *bq)
 		return 0;
 
 	rsoc = fg_read_rsoc(bq);
-	raw_soc = fg_get_raw_soc(bq);
+	raw_soc = fg_get_raw_soc(bq, NULL);
 
 	if (bq->batt_soc > rsoc)
 		return 0;
@@ -1509,6 +1529,7 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 					union power_supply_propval *val)
 {
 	struct bq_fg_chip *bq = power_supply_get_drvdata(psy);
+	struct fg_soc_sample sample = {};
 	int ret, status;
 	u16 flags;
 	int vbat_mv;
@@ -1559,7 +1580,7 @@ static int fg_get_property(struct power_supply *psy, enum power_supply_property 
 			val->intval = 15;
 			break;
 		}
-		val->intval = fg_read_system_soc(bq);
+		val->intval = fg_read_system_soc(bq, &sample);
 
 		if (bq->force_soc_enable) {
 			vbat_mv = fg_read_volt(bq);
@@ -2022,7 +2043,7 @@ static ssize_t fg_attr_show_rm(struct device *dev,
 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
 	int rm, len;
 
-	rm = fg_read_rm(bq);
+	rm = fg_read_rm(bq, NULL);
 	len = snprintf(buf, 1024, "%d\n", rm);
 
 	return len;
@@ -2035,7 +2056,7 @@ static ssize_t fg_attr_show_fcc(struct device *dev,
 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
 	int fcc, len;
 
-	fcc = fg_read_fcc(bq);
+	fcc = fg_read_fcc(bq, NULL);
 	len = snprintf(buf, 1024, "%d\n", fcc);
 
 	return len;
@@ -2432,16 +2453,31 @@ static void fg_update_status(struct bq_fg_chip *bq)
 	static int last_st[FG_MAX_INDEX];
 	static int last_soc[FG_MAX_INDEX];
 	static int last_temp[FG_MAX_INDEX];
+	struct fg_soc_sample sample = {};
+
 	mutex_lock(&bq->data_lock);
 
-	bq->batt_soc = fg_read_system_soc(bq);
+	bq->batt_soc = fg_read_system_soc(bq, &sample);
 	bq->batt_volt = fg_read_volt(bq);
-	fg_read_current(bq, &bq->batt_curr);
-	bq->batt_temp = fg_read_temperature(bq);
+	if (sample.curr_failed)
+		fg_read_current(bq, &bq->batt_curr);
+	else
+		bq->batt_curr = sample.curr;
+	/* Keep the second attempt and temperature fault counter on errors. */
+	if (sample.temp_failed)
+		bq->batt_temp = fg_read_temperature(bq, NULL);
+	else
+		bq->batt_temp = sample.temp;
 	bq->batt_st = fg_get_batt_status(bq);
-	bq->batt_rm = fg_read_rm(bq);
-	bq->batt_fcc = fg_read_fcc(bq);
-	bq->raw_soc = fg_get_raw_soc(bq);
+	if (sample.capacity_failed) {
+		bq->batt_rm = fg_read_rm(bq, NULL);
+		bq->batt_fcc = fg_read_fcc(bq, NULL);
+		bq->raw_soc = fg_get_raw_soc(bq, NULL);
+	} else {
+		bq->batt_rm = sample.rm;
+		bq->batt_fcc = sample.fcc;
+		bq->raw_soc = sample.raw_soc;
+	}
 	fg_get_lifetime_data(bq);
 	bq->soh = fg_read_soh(bq);
 	bq->charging_current = fg_read_charging_current(bq);
@@ -2469,13 +2505,19 @@ static void fg_update_status(struct bq_fg_chip *bq)
 	last_st[bq->fg_index] = bq->batt_st;
 }
 
-static int fg_get_raw_soc(struct bq_fg_chip *bq)
+static int fg_get_raw_soc(struct bq_fg_chip *bq, struct fg_soc_sample *sample)
 {
+	bool failed = false;
 	int rm, fcc, last_raw_soc;
 
 	if (!READ_ONCE(bq->skip_reads)) {
-		rm = fg_read_rm(bq);
-		fcc = fg_read_fcc(bq);
+		rm = fg_read_rm(bq, &failed);
+		fcc = fg_read_fcc(bq, &failed);
+		if (sample) {
+			sample->rm = rm;
+			sample->fcc = fcc;
+			sample->capacity_failed = failed || !fcc;
+		}
 		if (fcc > 0)
 			return rm * 10000 / fcc;
 	}
