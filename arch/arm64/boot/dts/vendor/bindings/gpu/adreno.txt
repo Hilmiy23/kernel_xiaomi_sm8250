@@ -223,6 +223,12 @@ Optional Properties:
 				samples the GPU powerstats if the cmdbatch expiry takes longer than
 				the threshold set by KGSL_GOVERNOR_CALL_INTERVAL. Enable only if
 				target has NAP state enabled.
+- qcom,high-refresh-sample-us:
+				Optional first power stats sample delay in microseconds.
+				At 120 Hz or higher, sample once after the first queued
+				batch if the GPU is still active. The value must be
+				positive and below KGSL_GOVERNOR_CALL_INTERVAL.
+
  nvmem-cells:
 				A phandle to the configuration data such as gpu speed bin, gpu gaming mode
 				provided by a nvmem device. If unspecified default values shall be used.

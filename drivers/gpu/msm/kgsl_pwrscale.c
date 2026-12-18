@@ -3,6 +3,7 @@
  * Copyright (c) 2010-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <drm/drm_refresh_rate.h>
 #include <linux/devfreq_cooling.h>
 #include <linux/slab.h>
 
@@ -33,12 +34,20 @@ static struct kgsl_popp popp_param[POPP_MAX] = {
  * @timer - midframe sampling timer
  * @timer_check_ws - Updates powerstats on midframe expiry
  * @device - pointer to kgsl_device
+ * @deadline - Current expiry, or zero if cancelled or handled
+ * @first_sample_us - Optional first-sample delay for 120 Hz and above
+ * @early - Whether this expiry may bypass the ordinary sampling interval
+ * @periodic - Whether to rearm the timer after ordinary updates
  */
-static struct kgsl_midframe_info {
+struct kgsl_midframe_info {
 	struct hrtimer timer;
 	struct work_struct timer_check_ws;
 	struct kgsl_device *device;
-} *kgsl_midframe = NULL;
+	ktime_t deadline;
+	u32 first_sample_us;
+	bool early;
+	bool periodic;
+};
 
 static void do_devfreq_suspend(struct work_struct *work);
 static void do_devfreq_resume(struct work_struct *work);
@@ -158,6 +167,14 @@ void kgsl_pwrscale_update_stats(struct kgsl_device *device)
 }
 EXPORT_SYMBOL(kgsl_pwrscale_update_stats);
 
+static void kgsl_pwrscale_midframe_arm(struct kgsl_midframe_info *midframe,
+				      ktime_t deadline, bool early)
+{
+	midframe->deadline = deadline;
+	midframe->early = early;
+	hrtimer_start(&midframe->timer, deadline, HRTIMER_MODE_ABS);
+}
+
 /**
  * kgsl_pwrscale_update() - update device busy statistics
  * @device: The device
@@ -167,52 +184,62 @@ EXPORT_SYMBOL(kgsl_pwrscale_update_stats);
  */
 void kgsl_pwrscale_update(struct kgsl_device *device)
 {
+	struct kgsl_pwrscale *psc = &device->pwrscale;
+	struct kgsl_midframe_info *midframe = psc->midframe;
 	ktime_t t;
 
 	if (WARN_ON(!mutex_is_locked(&device->mutex)))
 		return;
 
-	if (!device->pwrscale.enabled)
+	if (!psc->enabled)
 		return;
 
 	t = ktime_get();
-	if (ktime_compare(t, device->pwrscale.next_governor_call) < 0)
+	if (ktime_before(t, psc->next_governor_call))
 		return;
 
-	device->pwrscale.next_governor_call = ktime_add_us(t,
-			KGSL_GOVERNOR_CALL_INTERVAL);
+	psc->next_governor_call = ktime_add_us(t, KGSL_GOVERNOR_CALL_INTERVAL);
 
 	/* to call srcu_notifier_call_chain() from a kernel thread */
 	if (device->state != KGSL_STATE_SLUMBER)
-		queue_work(device->pwrscale.devfreq_wq,
-			&device->pwrscale.devfreq_notify_ws);
+		queue_work(psc->devfreq_wq, &psc->devfreq_notify_ws);
 
-	kgsl_pwrscale_midframe_timer_restart(device);
+	if (midframe && midframe->periodic && !midframe->early)
+		kgsl_pwrscale_midframe_arm(midframe, psc->next_governor_call,
+					  false);
 }
 EXPORT_SYMBOL(kgsl_pwrscale_update);
 
 void kgsl_pwrscale_midframe_timer_restart(struct kgsl_device *device)
 {
-	if (kgsl_midframe) {
-		WARN_ON(!mutex_is_locked(&device->mutex));
+	struct kgsl_midframe_info *midframe = device->pwrscale.midframe;
+	bool early;
+	u32 delay;
 
-		/* If the timer is already running, stop it */
-		if (hrtimer_active(&kgsl_midframe->timer))
-			hrtimer_cancel(
-				&kgsl_midframe->timer);
+	lockdep_assert_held(&device->mutex);
+	if (!midframe || !device->pwrscale.enabled)
+		return;
 
-		hrtimer_start(&kgsl_midframe->timer,
-				ns_to_ktime(KGSL_GOVERNOR_CALL_INTERVAL
-					* NSEC_PER_USEC), HRTIMER_MODE_REL);
-	}
+	early = midframe->first_sample_us &&
+		dsi_panel_get_refresh_rate() >= 120;
+	if (!early && !midframe->periodic)
+		return;
+
+	delay = early ? midframe->first_sample_us : KGSL_GOVERNOR_CALL_INTERVAL;
+	kgsl_pwrscale_midframe_arm(midframe, ktime_add_us(ktime_get(), delay),
+				  early);
 }
 EXPORT_SYMBOL(kgsl_pwrscale_midframe_timer_restart);
 
 void kgsl_pwrscale_midframe_timer_cancel(struct kgsl_device *device)
 {
-	if (kgsl_midframe) {
-		WARN_ON(!mutex_is_locked(&device->mutex));
-		hrtimer_cancel(&kgsl_midframe->timer);
+	struct kgsl_midframe_info *midframe = device->pwrscale.midframe;
+
+	lockdep_assert_held(&device->mutex);
+	if (midframe) {
+		midframe->deadline = 0;
+		midframe->early = false;
+		hrtimer_cancel(&midframe->timer);
 	}
 }
 EXPORT_SYMBOL(kgsl_pwrscale_midframe_timer_cancel);
@@ -222,10 +249,22 @@ static void kgsl_pwrscale_midframe_timer_check(struct work_struct *work)
 	struct kgsl_midframe_info *midframe = container_of(work,
 			struct kgsl_midframe_info, timer_check_ws);
 	struct kgsl_device *device = midframe->device;
+	struct kgsl_pwrscale *psc = &device->pwrscale;
+	ktime_t now;
 
 	mutex_lock(&device->mutex);
+	now = ktime_get();
+	if (!midframe->deadline || ktime_before(now, midframe->deadline))
+		goto out;
+
+	midframe->deadline = 0;
+	if (midframe->early && dsi_panel_get_refresh_rate() >= 120)
+		psc->next_governor_call = now;
+	midframe->early = false;
 	if (device->state == KGSL_STATE_ACTIVE)
 		kgsl_pwrscale_update(device);
+
+out:
 	mutex_unlock(&device->mutex);
 }
 
@@ -260,6 +299,7 @@ void kgsl_pwrscale_disable(struct kgsl_device *device, bool turbo)
 		queue_work(device->pwrscale.devfreq_wq,
 			&device->pwrscale.devfreq_suspend_ws);
 	device->pwrscale.enabled = false;
+	kgsl_pwrscale_midframe_timer_cancel(device);
 	psc->bus_status.total_time = 0;
 	psc->bus_sample.epoch++;
 	if (turbo)
@@ -946,6 +986,8 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	struct devfreq_dev_profile *profile;
 	struct devfreq_dev_profile *bus_profile;
 	struct devfreq_msm_adreno_tz_data *data;
+	bool periodic_midframe;
+	u32 first_sample_us = 0;
 	int i, out = 0;
 	int ret;
 
@@ -1035,13 +1077,22 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 		goto err_notifier;
 	}
 
-	if (of_property_read_bool(dev->of_node, "qcom,enable-midframe-timer")) {
+	periodic_midframe = of_property_read_bool(dev->of_node,
+						 "qcom,enable-midframe-timer");
+	of_property_read_u32(dev->of_node, "qcom,high-refresh-sample-us",
+			     &first_sample_us);
+	if (first_sample_us >= KGSL_GOVERNOR_CALL_INTERVAL)
+		first_sample_us = 0;
+
+	if (periodic_midframe || first_sample_us) {
 		midframe = kzalloc(sizeof(*midframe), GFP_KERNEL);
 		if (midframe) {
 			hrtimer_init(&midframe->timer, CLOCK_MONOTONIC,
-				     HRTIMER_MODE_REL);
+				     HRTIMER_MODE_ABS);
 			midframe->timer.function = kgsl_pwrscale_midframe_timer;
 			midframe->device = device;
+			midframe->first_sample_us = first_sample_us;
+			midframe->periodic = periodic_midframe;
 			INIT_WORK(&midframe->timer_check_ws,
 				  kgsl_pwrscale_midframe_timer_check);
 		} else {
@@ -1109,7 +1160,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	}
 
 	mutex_lock(&device->mutex);
-	kgsl_midframe = midframe;
+	pwrscale->midframe = midframe;
 	pwrscale->time = ktime_get();
 	pwrscale->next_governor_call = ktime_add_us(pwrscale->time,
 						KGSL_GOVERNOR_CALL_INTERVAL);
@@ -1160,8 +1211,8 @@ void kgsl_pwrscale_close(struct kgsl_device *device)
 	pwrscale->enabled = false;
 	WRITE_ONCE(pwrscale->devfreqptr, NULL);
 	kgsl_pwrscale_midframe_timer_cancel(device);
-	midframe = kgsl_midframe;
-	kgsl_midframe = NULL;
+	midframe = pwrscale->midframe;
+	pwrscale->midframe = NULL;
 	mutex_unlock(&device->mutex);
 
 	sysfs_remove_link(&device->dev->kobj, "devfreq");

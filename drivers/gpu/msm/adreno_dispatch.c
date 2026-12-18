@@ -584,11 +584,8 @@ static int sendcmd(struct adreno_device *adreno_dev,
 				reinit_completion(&dispatcher->idle_gate);
 
 			/*
-			 * We update power stats generally at the expire of
-			 * cmdbatch. In cases where the cmdbatch takes a long
-			 * time to finish, it will delay power stats update,
-			 * in effect it will delay DCVS decision. Start a
-			 * timer to update power state on expire of this timer.
+			 * Let opted-in devices sample a long batch before it
+			 * retires and triggers the ordinary power update.
 			 */
 			kgsl_pwrscale_midframe_timer_restart(device);
 
@@ -2468,6 +2465,7 @@ static void _dispatcher_power_down(struct adreno_device *adreno_dev)
 		kgsl_active_count_put(device);
 		clear_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv);
 	}
+	kgsl_pwrscale_midframe_timer_cancel(device);
 
 	mutex_unlock(&device->mutex);
 }
