@@ -1026,16 +1026,10 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 	}
 
 	/*
-	 * a5xx uses 64 bit memory address. pm4 commands that involve read/write
-	 * from memory take 4 bytes more than a4xx because of 64 bit addressing.
-	 * This function is shared between gpucores, so reserve the max size
-	 * required and adjust the number of commands before calling addcmds.
-	 * Each submission needs 7 dwords max for wrappers and other red tape.
+	 * Reserve seven dwords for the fixed wrappers. Each IB can emit one
+	 * NOP header, the IB header, two address dwords, and the size.
 	 */
-	dwords = 7;
-
-	/* Each IB takes up 30 dwords in worst case */
-	dwords += (numibs * 30);
+	dwords = 7 + numibs * 5;
 
 	if (drawobj->flags & KGSL_DRAWOBJ_PROFILING &&
 		!adreno_is_a3xx(adreno_dev) &&
