@@ -191,7 +191,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df, unsigned long *freq)
 
 	*freq = stats->current_frequency;
 
-	level = devfreq_get_freq_level(df, *freq);
+	level = devfreq_get_freq_level(df, b.gpu_freq);
 	if (!stats->total_time || level < 0 || b.bus_level >= priv->bus.num)
 		return 0;
 
@@ -211,7 +211,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df, unsigned long *freq)
 	norm_ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
 	norm_ab = min_t(u64, norm_ab, U32_MAX);
 	bus_profile->flag = generate_hint(priv, level, b.bus_level,
-					  *freq == b.gpu_minfreq, norm_ab);
+					  b.gpu_freq == b.gpu_minfreq, norm_ab);
 
 	/* Calculate the AB vote based on bus width if defined */
 	if (priv->bus.width) {
@@ -225,8 +225,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df, unsigned long *freq)
 		bus_profile->percent_ab = div_u64(100 * norm_ab, norm_ab_max);
 	}
 
-	bus_profile->bus_vote = b.bus_vote;
-	bus_profile->epoch = b.epoch;
+	bus_profile->sample = b;
 	bus_profile->vote_pending = true;
 
 	reset_sample(priv);

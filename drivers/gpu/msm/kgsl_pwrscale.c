@@ -645,6 +645,15 @@ out:
 }
 EXPORT_SYMBOL(kgsl_devfreq_target);
 
+static bool kgsl_busmon_active(struct kgsl_device *device)
+{
+	return device->pwrscale.enabled && device->pwrctrl.bus_control &&
+		device->pwrctrl.bus_vote_valid &&
+		device->state == KGSL_STATE_ACTIVE &&
+		!test_bit(GMU_DCVS_REPLAY, &device->gmu_core.flags) &&
+		!test_bit(GMU_FAULT, &device->gmu_core.flags);
+}
+
 /*
  * kgsl_devfreq_get_dev_status - devfreq_dev_profile.get_dev_status callback
  * @dev: see devfreq.h
@@ -692,16 +701,19 @@ int kgsl_devfreq_get_dev_status(struct device *dev,
 	stat->private_data = &device->active_context_count;
 
 	bus_status->total_time = 0;
-	if (pwrctrl->bus_control && pwrscale->enabled &&
-	    pwrctrl->bus_vote_valid &&
-	    device->state == KGSL_STATE_ACTIVE) {
+	if (kgsl_busmon_active(device)) {
 		struct xstats *sample = &pwrscale->bus_sample;
 		unsigned int min_level = kgsl_pwrctrl_adjust_pwrlevel(device,
 						pwrctrl->num_pwrlevels - 2);
 
+		if (sample->reset_counter != device->reset_counter) {
+			sample->epoch++;
+			sample->reset_counter = device->reset_counter;
+		}
+
 		bus_status->total_time = stat->total_time;
 		bus_status->busy_time = stat->busy_time;
-		bus_status->current_frequency = stat->current_frequency;
+		sample->gpu_freq = stat->current_frequency;
 		sample->ram_time = pwrscale->accum_stats.ram_time;
 		sample->ram_wait = pwrscale->accum_stats.ram_wait;
 		sample->bus_vote = pwrctrl->bus_vote;
@@ -814,14 +826,17 @@ int kgsl_busmon_get_dev_status(struct device *dev,
 	stat->total_time = 0;
 	stat->busy_time = 0;
 	stat->current_frequency = kgsl_pwrctrl_active_freq(pwr);
-	if (psc->enabled && pwr->bus_control && pwr->bus_vote_valid &&
-	    device->state == KGSL_STATE_ACTIVE &&
-	    stat->current_frequency == psc->bus_status.current_frequency &&
-	    pwr->bus_vote == psc->bus_sample.bus_vote) {
+	/* The GPU governor may have changed the OPP since this sample. */
+	if (kgsl_busmon_active(device) && psc->bus_status.total_time &&
+	    psc->bus_sample.reset_counter == device->reset_counter) {
 		stat->total_time = psc->bus_status.total_time;
 		stat->busy_time = psc->bus_status.busy_time;
-		if (stat->private_data)
-			*(struct xstats *)stat->private_data = psc->bus_sample;
+		if (stat->private_data) {
+			struct xstats *sample = stat->private_data;
+
+			*sample = psc->bus_sample;
+			sample->current_bus_vote = pwr->bus_vote;
+		}
 	}
 	psc->bus_status.total_time = 0;
 	mutex_unlock(&device->mutex);
@@ -857,11 +872,12 @@ int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 	struct msm_busmon_extended_profile *profile;
 	struct kgsl_pwrctrl *pwr;
 	struct kgsl_pwrlevel *level;
+	const struct xstats *sample;
 	unsigned long ab_mbytes, old_ab;
 	unsigned int old_percent;
 	bool vote_pending;
 	unsigned int vote;
-	int old_mod;
+	int hint, requested, old_mod;
 
 	if (device == NULL)
 		return -ENODEV;
@@ -870,22 +886,32 @@ int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 
 	pwr = &device->pwrctrl;
 	profile = &device->pwrscale.bus_profile;
+	sample = &profile->sample;
 
 	mutex_lock(&device->mutex);
 	level = &pwr->pwrlevels[pwr->active_pwrlevel];
 	vote_pending = profile->vote_pending;
 	profile->vote_pending = false;
 
-	/* Drop recommendations from a different power or bandwidth state. */
-	if (!vote_pending || !device->pwrscale.enabled || !pwr->bus_control ||
-	    !pwr->bus_vote_valid ||
-	    device->state != KGSL_STATE_ACTIVE || level->gpu_freq != *freq ||
-	    pwr->bus_vote != profile->bus_vote ||
-	    device->pwrscale.bus_sample.epoch != profile->epoch)
+	/* Reject changes after the bus governor computed its recommendation. */
+	if (!vote_pending || !kgsl_busmon_active(device) ||
+	    level->gpu_freq != *freq ||
+	    pwr->bus_vote != sample->current_bus_vote ||
+	    device->pwrscale.bus_sample.epoch != sample->epoch ||
+	    device->reset_counter != sample->reset_counter)
 		goto out;
 
-	vote = kgsl_pwrctrl_clamp_buslevel(level,
-				(int)pwr->bus_vote + _read_hint(profile->flag));
+	hint = _read_hint(profile->flag);
+	requested = (int)sample->bus_vote + hint;
+	/* Only carry upward peak demand across a clock or bus vote change. */
+	if (level->gpu_freq != sample->gpu_freq ||
+	    pwr->bus_vote != sample->bus_vote) {
+		if (hint > 0)
+			requested = max_t(int, requested, pwr->bus_vote);
+		else
+			requested = pwr->bus_vote;
+	}
+	vote = kgsl_pwrctrl_clamp_buslevel(level, requested);
 	old_mod = pwr->bus_mod;
 	old_ab = pwr->bus_ab_mbytes;
 	old_percent = pwr->bus_percent_ab;
