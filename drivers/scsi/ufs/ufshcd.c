@@ -4247,12 +4247,13 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	if (unlikely(err))
 		goto out_put_tag;
 
-	hba->dev_cmd.complete = &wait;
-
 	ufshcd_add_query_upiu_trace(hba, tag, "query_send");
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	hba->dev_cmd.complete = &wait;
 	ufshcd_vops_setup_xfer_req(hba, tag, (lrbp->cmd ? true : false));
 	err = ufshcd_send_command(hba, tag);
+	if (err)
+		hba->dev_cmd.complete = NULL;
 	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 	if (err) {
 		dev_err(hba->dev, "%s: failed sending command, %d\n",
@@ -6727,7 +6728,7 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 	}
 
 	/* clear corresponding bits of completed commands */
-	hba->outstanding_reqs ^= completed_reqs;
+	hba->outstanding_reqs &= ~completed_reqs;
 
 	ufshcd_clk_scaling_update_busy(hba);
 }
@@ -6823,7 +6824,7 @@ static irqreturn_t ufshcd_transfer_req_compl(struct ufs_hba *hba)
 		ufshcd_reset_intr_aggr(hba);
 
 	tr_doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
-	completed_reqs = tr_doorbell ^ hba->outstanding_reqs;
+	completed_reqs = hba->outstanding_reqs & ~tr_doorbell;
 
 	if (completed_reqs) {
 		__ufshcd_transfer_req_compl(hba, completed_reqs);
