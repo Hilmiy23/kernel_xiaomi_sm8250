@@ -10430,7 +10430,8 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 out:
 	scsi_device_put(sdp);
 	WRITE_ONCE(hba->host->eh_noresume, 0);
-	return ret;
+	/* PM callbacks must not return a packed SCSI result. */
+	return ret > 0 ? -EIO : ret;
 }
 
 static int ufshcd_link_state_transition(struct ufs_hba *hba,
