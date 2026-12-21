@@ -883,7 +883,7 @@ static void init_watchdog_data(struct msm_watchdog_data *wdog_dd)
 			return;
 		}
 	} else {
-		unsigned long irqflags = IRQF_TRIGGER_RISING;
+		unsigned long irqflags = IRQF_TRIGGER_RISING | IRQF_NOBALANCING;
 
 		/* The counter keeps running until hardware enters sleep. */
 		if (wdog_dd->wakeup_irq_enable)
