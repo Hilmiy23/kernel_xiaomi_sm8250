@@ -707,3 +707,12 @@ static int __init msm_restart_init(void)
 	return platform_driver_register(&msm_restart_driver);
 }
 pure_initcall(msm_restart_init);
+
+static int __init msm_restart_warm_reset_init(void)
+{
+	/* Keep PMIC reset in warm mode so watchdog bites preserve ramoops. */
+	if (force_warm_reboot)
+		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
+	return 0;
+}
+late_initcall(msm_restart_warm_reset_init);
