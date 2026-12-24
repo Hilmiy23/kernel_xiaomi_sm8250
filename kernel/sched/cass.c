@@ -136,7 +136,8 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
 static __always_inline unsigned long cass_relative_util(struct cass_cpu_cand *c)
 {
 	if (!c->util_scaled) {
-		c->util = c->util * SCHED_CAPACITY_SCALE / c->cap_no_therm;
+		if (c->util)
+			c->util = c->util * SCHED_CAPACITY_SCALE / c->cap_no_therm;
 		c->util_scaled = true;
 	}
 
@@ -172,13 +173,11 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 
 	/* Both candidates have the same overload status here. */
 	if (a->overloaded) {
-		unsigned long ua = a->eff_util, ub = b->eff_util;
+		u64 ua = a->eff_util, ub = b->eff_util;
 
-		/* Scaling by at least one preserves order. */
-		if (a->cap_max != b->cap_max ||
-		    a->cap_max > SCHED_CAPACITY_SCALE) {
-			ua = ua * SCHED_CAPACITY_SCALE / a->cap_max;
-			ub = ub * SCHED_CAPACITY_SCALE / b->cap_max;
+		if (a->cap_max != b->cap_max) {
+			ua *= b->cap_max;
+			ub *= a->cap_max;
 		}
 		if (cass_cmp(ub, ua))
 			goto done;
