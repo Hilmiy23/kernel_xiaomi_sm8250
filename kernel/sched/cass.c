@@ -313,8 +313,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 * from the runnable count.
 		 */
 		curr->cpu = cpu;
-		if (sync && cpu == this_cpu) {
-			unsigned int delayed = rt ? 0 : cfs_h_nr_delayed(rq);
+		if (!rt && sync && cpu == this_cpu) {
+			unsigned int delayed = cfs_h_nr_delayed(rq);
 
 			sync_idle = rq->nr_running - delayed == 1;
 		}
@@ -339,7 +339,6 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 					READ_ONCE(rq_curr->nr_cpus_allowed) < 2;
 				curr->softirq_busy =
 					task_may_not_preempt(rq_curr, cpu);
-				sync_idle = sync_idle && !realtime;
 			}
 		}
 
