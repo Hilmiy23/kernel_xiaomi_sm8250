@@ -423,33 +423,38 @@ int adreno_iommu_set_pt_ctx(struct adreno_ringbuffer *rb,
 	struct adreno_device *adreno_dev = ADRENO_RB_DEVICE(rb);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pagetable *cur_pt = device->mmu.defaultpagetable;
-	unsigned int *cmds = NULL, count = 0;
+	unsigned int link[15], *cmds = link;
+	unsigned int count = 0, flags = 0;
+	bool pt_switch = false;
 	int result = 0;
 
-	cmds = kmalloc(PAGE_SIZE, GFP_KERNEL);
-	if (cmds == NULL)
-		return -ENOMEM;
-
-	/* Switch the page table if a MMU is attached */
+	/* Check if a pagetable switch is needed when an MMU is attached */
 	if (kgsl_mmu_get_mmutype(device) != KGSL_MMU_TYPE_NONE) {
 		if (rb->drawctxt_active)
 			cur_pt = rb->drawctxt_active->base.proc_priv->pagetable;
 
-		/* Add commands for pagetable switch */
-		if (new_pt != cur_pt)
-			count += adreno_iommu_set_pt_generate_cmds(rb,
-					cmds, new_pt);
+		pt_switch = (new_pt != cur_pt);
+	}
+
+	if (pt_switch) {
+		cmds = kmalloc(PAGE_SIZE, GFP_KERNEL);
+		if (cmds == NULL)
+			return -ENOMEM;
+
+		count += adreno_iommu_set_pt_generate_cmds(rb, cmds, new_pt);
+		flags = KGSL_CMD_FLAGS_PMODE;
 	}
 
 	/* Add commands to set the current context in memstore */
 	count += __add_curr_ctxt_cmds(rb, cmds + count, drawctxt);
 
-	WARN(count > (PAGE_SIZE / sizeof(unsigned int)),
+	WARN(count > (pt_switch ? (PAGE_SIZE / sizeof(unsigned int)) :
+				  ARRAY_SIZE(link)),
 			"Temp command buffer overflow\n");
 
-	result = adreno_ringbuffer_issue_internal_cmds(rb, KGSL_CMD_FLAGS_PMODE,
-			cmds, count);
+	result = adreno_ringbuffer_issue_internal_cmds(rb, flags, cmds, count);
 
-	kfree(cmds);
+	if (pt_switch)
+		kfree(cmds);
 	return result;
 }
