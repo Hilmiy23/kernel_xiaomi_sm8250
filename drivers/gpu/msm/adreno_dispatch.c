@@ -2583,7 +2583,8 @@ static void adreno_dispatcher_fault_timer(struct timer_list *t)
 
 	/* Leave if the user decided to turn off fast hang detection */
 	if (test_bit(ADRENO_DISPATCHER_CLOSED, &dispatcher->priv) ||
-	    !adreno_soft_fault_detect(adreno_dev))
+	    !adreno_soft_fault_detect(adreno_dev) ||
+	    !READ_ONCE(dispatcher->inflight))
 		return;
 
 	if (adreno_gpu_fault(adreno_dev)) {
