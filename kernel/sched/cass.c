@@ -377,6 +377,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 
 		/* RT and DL load is accounted for separately. */
 		curr->nr_running = READ_ONCE(rq->cfs.h_nr_runnable);
+		if (sync && cpu == this_cpu && !rt_task(current) &&
+		    curr->nr_running)
+			curr->nr_running--;
 
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
