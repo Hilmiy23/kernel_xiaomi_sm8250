@@ -362,7 +362,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		    (curr->rt_blocked || !best->rt_blocked))
 			continue;
 
-		if (has_idle || sync_idle || choose_idle_cpu(cpu, p)) {
+		if (sync_idle) {
+			/* Current CPU is active and about to sleep; no idle exit latency. */
+			curr->exit_lat = 1;
+		} else if (has_idle || choose_idle_cpu(cpu, p)) {
 			/* Nonzero exit latency indicates this CPU is idle */
 			curr->exit_lat = 1;
 
