@@ -14,12 +14,34 @@ struct lz4hc_ctx {
 
 static void lz4hc_release_params(struct zcomp_params *params)
 {
+	vfree(params->drv_data);
+	params->drv_data = NULL;
 }
 
 static int lz4hc_setup_params(struct zcomp_params *params)
 {
+	LZ4_streamHC_t *dict_stream;
+	int ret;
+
 	if (params->level == ZCOMP_PARAM_NO_LEVEL)
 		params->level = LZ4HC_DEFAULT_CLEVEL;
+
+	if (!params->dict || !params->dict_sz)
+		return 0;
+
+	/* The copied stream must retain the workspace flag for levels 10-12. */
+	dict_stream = vzalloc(LZ4HC_MEM_COMPRESS);
+	if (!dict_stream)
+		return -ENOMEM;
+
+	LZ4_initStreamHC(dict_stream, LZ4HC_MEM_COMPRESS);
+	LZ4_resetStreamHC_fast(dict_stream, params->level);
+	ret = LZ4_loadDictHC(dict_stream, params->dict, params->dict_sz);
+	if (ret != params->dict_sz) {
+		vfree(dict_stream);
+		return -EINVAL;
+	}
+	params->drv_data = dict_stream;
 
 	return 0;
 }
@@ -79,12 +101,7 @@ static int lz4hc_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 				      req->dst_len, params->level,
 				      zctx->mem);
 	} else {
-		/* Cstrm needs to be reset */
-		LZ4_resetStreamHC_fast(zctx->cstrm, params->level);
-		ret = LZ4_loadDictHC(zctx->cstrm, params->dict,
-				     params->dict_sz);
-		if (ret != params->dict_sz)
-			return -EINVAL;
+		memcpy(zctx->cstrm, params->drv_data, sizeof(*zctx->cstrm));
 		ret = LZ4_compress_HC_continue(zctx->cstrm, req->src, req->dst,
 					       req->src_len, req->dst_len);
 	}
