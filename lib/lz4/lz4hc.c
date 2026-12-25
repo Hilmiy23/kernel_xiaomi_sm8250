@@ -2131,6 +2131,7 @@ LZ4_streamHC_t *LZ4_initStreamHC(void *buffer, size_t size)
 	LZ4_setCompressionLevel(LZ4_streamHCPtr, LZ4HC_CLEVEL_DEFAULT);
 	return LZ4_streamHCPtr;
 }
+EXPORT_SYMBOL(LZ4_initStreamHC);
 
 /* size of an initialized state, to initialize it again : extended states are followed by their buffer */
 static size_t LZ4HC_sizeofState(const LZ4_streamHC_t *s)
@@ -2160,6 +2161,7 @@ void LZ4_resetStreamHC_fast(LZ4_streamHC_t *LZ4_streamHCPtr,
 	s->dictCtx = NULL;
 	LZ4_setCompressionLevel(LZ4_streamHCPtr, compressionLevel);
 }
+EXPORT_SYMBOL(LZ4_resetStreamHC_fast);
 
 /* the tables of @ctx can still reference its history : current block, or extDict */
 static int LZ4HC_hasPositions(const LZ4HC_CCtx_internal *ctx)
@@ -2235,6 +2237,7 @@ int LZ4_loadDictHC(LZ4_streamHC_t *LZ4_streamHCPtr, const char *dictionary,
 	}
 	return dictSize;
 }
+EXPORT_SYMBOL(LZ4_loadDictHC);
 
 void LZ4_attach_HC_dictionary(LZ4_streamHC_t *working_stream,
 			      const LZ4_streamHC_t *dictionary_stream)
@@ -2384,6 +2387,7 @@ int LZ4_compress_HC_continue(LZ4_streamHC_t *LZ4_streamHCPtr, const char *src,
 						       dst, &srcSize,
 						       dstCapacity, notLimited);
 }
+EXPORT_SYMBOL(LZ4_compress_HC_continue);
 
 int LZ4_compress_HC_continue_destSize(LZ4_streamHC_t *LZ4_streamHCPtr,
 				      const char *src, char *dst,

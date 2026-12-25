@@ -2568,6 +2568,7 @@ int LZ4_compress_fast_continue(LZ4_stream_t *LZ4_stream, const char *source,
 						    inputSize, maxOutputSize,
 						    acceleration);
 }
+EXPORT_SYMBOL(LZ4_compress_fast_continue);
 
 /* Hidden debug function, to force-test external dictionary mode */
 int LZ4_compress_forceExtDict(LZ4_stream_t *LZ4_dict, const char *source,
@@ -3440,6 +3441,7 @@ int LZ4_decompress_safe(const char *source, char *dest, int compressedSize,
 				      noDict, (BYTE *)dest, NULL, 0,
 				      complete_input, NULL);
 }
+EXPORT_SYMBOL(LZ4_decompress_safe);
 
 LZ4_FORCE_O2
 int LZ4_decompress_safe_partial(const char *src, char *dst, int compressedSize,
@@ -3450,6 +3452,7 @@ int LZ4_decompress_safe_partial(const char *src, char *dst, int compressedSize,
 				      partial_decode, noDict, (BYTE *)dst, NULL,
 				      0, complete_input, NULL);
 }
+EXPORT_SYMBOL(LZ4_decompress_safe_partial);
 
 /*===== Instantiate a few more decoding cases, used more than once. =====*/
 
@@ -3773,6 +3776,7 @@ LZ4_FORCE_O2 ssize_t LZ4_arm64_decompress_safe_partial(const void *source,
 					(BYTE *)dest, NULL, 0, complete_input,
 					NULL);
 }
+EXPORT_SYMBOL(LZ4_arm64_decompress_safe_partial);
 
 LZ4_FORCE_O2 ssize_t LZ4_arm64_decompress_safe(const void *source, void *dest,
 					       size_t inputSize,
@@ -3803,6 +3807,7 @@ LZ4_FORCE_O2 ssize_t LZ4_arm64_decompress_safe(const void *source, void *dest,
 					(BYTE *)dest, NULL, 0, complete_input,
 					NULL);
 }
+EXPORT_SYMBOL(LZ4_arm64_decompress_safe);
 
 /*
 Advanced decoding functions :
@@ -3837,6 +3842,7 @@ int LZ4_decompress_safe_usingDict(const char *source, char *dest,
 						maxOutputSize, dictStart,
 						(size_t)dictSize);
 }
+EXPORT_SYMBOL(LZ4_decompress_safe_usingDict);
 
 int LZ4_decompress_safe_partial_usingDict(const char *source, char *dest,
 					  int compressedSize,
