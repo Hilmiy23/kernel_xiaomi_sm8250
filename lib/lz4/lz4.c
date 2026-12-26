@@ -867,6 +867,8 @@ int LZ4_compressBound(int isize)
 {
 	return LZ4_COMPRESSBOUND(isize);
 }
+EXPORT_SYMBOL(LZ4_compressBound);
+
 int LZ4_sizeofState(void)
 {
 	return sizeof(LZ4_stream_t);
