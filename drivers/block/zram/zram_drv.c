@@ -34,6 +34,7 @@
 #include <linux/cpuhotplug.h>
 #include <linux/ktime.h>
 #include <linux/percpu.h>
+#include <linux/sizes.h>
 
 #include "zram_drv.h"
 
@@ -1277,23 +1278,39 @@ static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 static int comp_params_store(struct zram *zram, u32 prio, s32 level,
 			     const char *dict_path)
 {
+	struct zcomp_params *params = &zram->params[prio];
+	const char *alg = zram->comp_algs[prio];
+	void *dict = NULL;
 	loff_t sz = 0;
-	int ret = 0;
+	int ret;
 
 	comp_params_reset(zram, prio);
 
 	if (dict_path) {
-		ret = kernel_read_file_from_path(dict_path,
-						 &zram->params[prio].dict,
-						 &sz,
-						 INT_MAX,
-						 READING_POLICY);
+		ret = kernel_read_file_from_path(dict_path, &dict, &sz,
+						 INT_MAX, READING_POLICY);
 		if (ret)
 			return ret;
 	}
 
-	zram->params[prio].dict_sz = sz;
-	zram->params[prio].level = level;
+	/* Both LZ4 backends can reference only the last 64 KiB. */
+	if (sz > SZ_64K && alg &&
+	    (!strcmp(alg, "lz4") || !strcmp(alg, "lz4hc"))) {
+		void *tail = vmalloc(SZ_64K);
+
+		if (!tail) {
+			vfree(dict);
+			return -ENOMEM;
+		}
+		memcpy(tail, dict + (sz - SZ_64K), SZ_64K);
+		vfree(dict);
+		dict = tail;
+		sz = SZ_64K;
+	}
+
+	params->dict = dict;
+	params->dict_sz = sz;
+	params->level = level;
 	return 0;
 }
 
