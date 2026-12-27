@@ -249,7 +249,9 @@ config DEVFREQ_MEMLAT_STATS
 	  late (including idle deferral), and kicks already pending.
 	  Each mem_latency/zero_miss_stats reports the number of nonzero
 	  frequency core observations with no misses and how many passed
-	  the vote thresholds. Read twice and subtract for interval totals.
+	  the vote thresholds. On a QoS latency device, aop_stats reports
+	  mailbox calls, total elapsed microseconds, calls taking at least
+	  1 ms and errors. Read twice and subtract for interval totals.
 
 config DEVFREQ_GOV_STATICMAP
 	tristate "Device driver for static voting of DDR freq based on a clock rate change"

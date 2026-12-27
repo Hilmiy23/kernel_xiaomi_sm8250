@@ -6,6 +6,7 @@
 #define pr_fmt(fmt) "devfreq-qcom-qoslat: " fmt
 
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -26,7 +27,36 @@ struct qoslat_data {
 	struct devfreq_dev_profile	profile;
 	unsigned int			qos_level;
 	bool				retry;
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	u64				calls;
+	u64				elapsed_us;
+	u64				slow;
+	u64				errors;
+#endif
 };
+
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+static ssize_t aop_stats_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct qoslat_data *d = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&d->df->lock);
+	ret = scnprintf(buf, PAGE_SIZE,
+			"calls=%llu us=%llu ge_1ms=%llu errors=%llu\n",
+			d->calls, d->elapsed_us, d->slow, d->errors);
+	mutex_unlock(&d->df->lock);
+	return ret;
+}
+
+static struct device_attribute dev_attr_aop_stats =
+	__ATTR_RO_MODE(aop_stats, 0400);
+static struct attribute *aop_stats_attrs[] = {
+	&dev_attr_aop_stats.attr, NULL,
+};
+ATTRIBUTE_GROUPS(aop_stats);
+#endif
 
 #define QOS_LEVEL_OFF	1
 #define QOS_LEVEL_ON	2
@@ -39,12 +69,28 @@ static int update_qos_level(struct device *dev, struct qoslat_data *d,
 	char mbox_msg[MAX_MSG_LEN + 1] = {0};
 	const char *qos_msg = level == QOS_LEVEL_ON ? "on" : "off";
 	int ret;
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	ktime_t start;
+	s64 us;
+#endif
 
 	snprintf(mbox_msg, MAX_MSG_LEN, "{class: ddr, perfmode: %s}", qos_msg);
 	pkt.size = MAX_MSG_LEN;
 	pkt.data = mbox_msg;
 
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	start = ktime_get();
+#endif
 	ret = mbox_send_message(d->mbox, &pkt);
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	us = ktime_us_delta(ktime_get(), start);
+	d->calls++;
+	d->elapsed_us += us;
+	if (us >= USEC_PER_MSEC)
+		d->slow++;
+	if (ret < 0)
+		d->errors++;
+#endif
 	if (ret < 0) {
 		dev_err_ratelimited(dev, "DDR perfmode %s failed: %d\n",
 				    qos_msg, ret);
@@ -135,6 +181,10 @@ static int devfreq_qcom_qoslat_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	if (devm_device_add_groups(dev, aop_stats_groups))
+		dev_warn(dev, "Could not expose AOP counters\n");
+#endif
 	return 0;
 }
 
