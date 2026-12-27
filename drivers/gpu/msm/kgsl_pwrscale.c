@@ -1105,8 +1105,12 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 
 	periodic_midframe = of_property_read_bool(dev->of_node,
 						 "qcom,enable-midframe-timer");
-	of_property_read_u32(dev->of_node, "qcom,high-refresh-sample-us",
-			     &first_sample_us);
+	ret = of_property_read_u32(dev->of_node, "qcom,high-refresh-sample-us",
+				   &first_sample_us);
+	/* Default only for missing Munch DT data. Zero opts out. */
+	if (IS_ENABLED(CONFIG_BOARD_MUNCH) && ret == -EINVAL)
+		first_sample_us = 5000;
+
 	if (first_sample_us >= KGSL_GOVERNOR_CALL_INTERVAL)
 		first_sample_us = 0;
 
