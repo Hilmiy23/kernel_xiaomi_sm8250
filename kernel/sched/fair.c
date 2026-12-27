@@ -6602,14 +6602,19 @@ static inline void hrtick_update(struct rq *rq)
 #endif
 
 #ifdef CONFIG_SMP
-bool cpu_overutilized(int cpu)
+static inline bool cpu_overutilized_with_util(int cpu, unsigned long util)
 {
 	unsigned long rq_util_max;
 
 	rq_util_max = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
 
 	/* Return true only if the utilization doesn't fit CPU's capacity */
-	return !util_fits_cpu(cpu_util(cpu), 0, rq_util_max, cpu);
+	return !util_fits_cpu(util, 0, rq_util_max, cpu);
+}
+
+bool cpu_overutilized(int cpu)
+{
+	return cpu_overutilized_with_util(cpu, cpu_util(cpu));
 }
 
 #ifdef CONFIG_SCHED_WALT
@@ -10797,12 +10802,13 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 	for_each_cpu_and(i, sched_group_span(group), env->cpus) {
 		struct rq *rq = cpu_rq(i);
 		unsigned long load = cpu_load(rq);
+		unsigned long util = cpu_util(i);
 		unsigned int nr_running = READ_ONCE(rq->nr_running);
 		unsigned int h_nr_runnable = READ_ONCE(rq->cfs.h_nr_runnable);
 		unsigned int nr_delayed = READ_ONCE(rq->cfs.h_nr_queued);
 
-                sgs->group_load += load;
-		sgs->group_util += cpu_util(i);
+		sgs->group_load += load;
+		sgs->group_util += util;
 		sgs->group_runnable += cpu_runnable(rq);
 		sgs->sum_h_nr_running += h_nr_runnable;
 
@@ -10811,7 +10817,7 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 		lsub_positive(&nr_running, nr_delayed);
 		sgs->sum_nr_running += nr_running;
 
-		if (cpu_overutilized(i)) {
+		if (cpu_overutilized_with_util(i, util)) {
 			*sg_status |= SG_OVERUTILIZED;
 			sgs->group_overutilized = 1;
 		}
