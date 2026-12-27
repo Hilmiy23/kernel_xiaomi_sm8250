@@ -4666,11 +4666,13 @@ update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		 */
 		detach_entity_load_avg(cfs_rq, se);
 		update_tg_load_avg(cfs_rq, 0);
-	} else if (decayed) {
-		if (flags & UPDATE_TG)
+	} else {
+		if (decayed && (flags & UPDATE_TG))
 			update_tg_load_avg(cfs_rq, 0);
+
+		/* Attach and detach already notify schedutil themselves. */
+		cfs_rq_util_change(cfs_rq, 0);
 	}
-	cfs_rq_util_change(cfs_rq, 0);
 
 	if (flags & UPDATE_UTIL_EST)
 		util_est_update(se);
