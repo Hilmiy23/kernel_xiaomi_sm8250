@@ -114,10 +114,9 @@ static unsigned long core_to_dev_freq(struct memlat_node *node,
 	if (!map)
 		goto out;
 
-	while (map->core_mhz && map->core_mhz < coref)
+	/* CPU keys are inclusive upper bounds. Saturate at the last row. */
+	while (map->core_mhz < coref && map[1].core_mhz)
 		map++;
-	if (!map->core_mhz)
-		map--;
 	freq = map->target_freq;
 
 out:
@@ -484,11 +483,8 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 	if (!of_node)
 		of_node = dev->of_node;
 
-	if (!of_find_property(of_node, prop_name, &len))
-		return NULL;
-	len /= sizeof(data);
-
-	if (len % NUM_COLS || len == 0)
+	len = of_property_count_u32_elems(of_node, prop_name);
+	if (len <= 0 || len % NUM_COLS)
 		return NULL;
 	nf = len / NUM_COLS;
 
@@ -503,6 +499,13 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 		if (ret)
 			return NULL;
 		tbl[i].core_mhz = data / 1000;
+		/* Zero terminates the map. Check the keys in lookup units. */
+		if (!tbl[i].core_mhz ||
+		    (i && tbl[i].core_mhz <= tbl[i - 1].core_mhz)) {
+			dev_err(dev, "Invalid %s CPU frequency at row %d\n",
+				prop_name, i);
+			return NULL;
+		}
 
 		ret = of_property_read_u32_index(of_node, prop_name, j + 1,
 				&data);
