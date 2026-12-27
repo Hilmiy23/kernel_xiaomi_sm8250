@@ -32,13 +32,12 @@ struct cass_cpu_cand {
 	bool rt_blocked;
 	bool rt_pinned;
 	bool softirq_busy;
-	bool util_scaled;
 	unsigned int exit_lat;
 	unsigned int nr_running;
 	unsigned long cap;
 	unsigned long cap_max;
 	unsigned long cap_uclamp;
-	unsigned long cap_no_therm;
+	unsigned long util_cap;
 	unsigned long cap_orig;
 	unsigned long eff_util;
 	unsigned long util;
@@ -98,9 +97,9 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	 * CFS and RT tasks when CASS selects a CPU for them.
 	 */
 	c->cap = cass_scale_capacity(c->cap_max, used, irq);
-	c->cap_no_therm = c->cap;
+	c->util_cap = c->cap;
 	if (c->cap_orig != c->cap_max)
-		c->cap_no_therm = cass_scale_capacity(c->cap_orig, used, irq);
+		c->util_cap = cass_scale_capacity(c->cap_orig, used, irq);
 
 	/* Preserve IRQ and deadline bandwidth under an explicit clamp. */
 	c->eff_util = c->util + used + irq;
@@ -110,7 +109,6 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 	/* No task can use a CPU whose entire capacity is spent in IRQs. */
 	c->overloaded = irq >= c->cap_max || c->eff_util > c->cap_max;
 	c->util = max(c->util, uc_min);
-	c->util_scaled = false;
 }
 
 /*
@@ -133,15 +131,12 @@ bool cass_prime_cpu(const struct cass_cpu_cand *c)
  * not push a disproportionate share of its load onto the other CPUs.
  * Keep the integer quotient for ties and reuse it if this candidate wins.
  */
-static __always_inline unsigned long cass_relative_util(struct cass_cpu_cand *c)
+static __always_inline void cass_scale_util(struct cass_cpu_cand *c)
 {
-	if (!c->util_scaled) {
-		if (c->util)
-			c->util = c->util * SCHED_CAPACITY_SCALE / c->cap_no_therm;
-		c->util_scaled = true;
+	if (c->util && c->util_cap != SCHED_CAPACITY_SCALE) {
+		c->util = c->util * SCHED_CAPACITY_SCALE / c->util_cap;
+		c->util_cap = SCHED_CAPACITY_SCALE;
 	}
-
-	return c->util;
 }
 
 /* Returns true if @a is a better CPU than @b */
@@ -199,8 +194,16 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 	if (a->fits && cass_cmp(cass_prime_cpu(b), cass_prime_cpu(a)))
 		goto done;
 
-	/* Prefer the CPU with lower relative utilization */
-	if (cass_cmp(cass_relative_util(b), cass_relative_util(a)))
+	/*
+	 * For equal divisors up to SCHED_CAPACITY_SCALE each unit of
+	 * utilization advances the quotient by at least one. Cached
+	 * quotients are already expressed in SCHED_CAPACITY_SCALE units.
+	 */
+	if (a->util_cap != b->util_cap || a->util_cap > SCHED_CAPACITY_SCALE) {
+		cass_scale_util(a);
+		cass_scale_util(b);
+	}
+	if (cass_cmp(b->util, a->util))
 		goto done;
 
 	/* PELT may not distinguish CPUs during a burst of wakeups. */
