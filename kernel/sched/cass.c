@@ -32,6 +32,7 @@ struct cass_cpu_cand {
 	bool rt_blocked;
 	bool rt_pinned;
 	bool softirq_busy;
+	bool idle;
 	unsigned int exit_lat;
 	unsigned int nr_running;
 	unsigned long cap;
@@ -139,6 +140,20 @@ static __always_inline void cass_scale_util(struct cass_cpu_cand *c)
 	}
 }
 
+/* Zero means unsampled. A sync-idle candidate starts at the minimum. */
+static __always_inline unsigned int cass_exit_latency(struct cass_cpu_cand *c)
+{
+	if (!c->exit_lat) {
+		struct cpuidle_state *state = idle_get_state(cpu_rq(c->cpu));
+
+		c->exit_lat = 1;
+		if (state)
+			c->exit_lat += state->exit_latency;
+	}
+
+	return c->exit_lat;
+}
+
 /* Returns true if @a is a better CPU than @b */
 static __always_inline
 bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
@@ -210,8 +225,8 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 	if (cass_cmp(b->nr_running, a->nr_running))
 		goto done;
 
-	/* Prefer the CPU that is idle (only relevant for uclamped tasks) */
-	if (cass_cmp(!!a->exit_lat, !!b->exit_lat))
+	/* Prefer an idle CPU before comparing idle states. */
+	if (cass_cmp(a->idle, b->idle))
 		goto done;
 
 	/* Prefer the current CPU for sync wakes */
@@ -219,7 +234,7 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 		goto done;
 
 	/* Prefer the CPU with lower idle exit latency */
-	if (cass_cmp(b->exit_lat, a->exit_lat))
+	if (a->idle && cass_cmp(cass_exit_latency(b), cass_exit_latency(a)))
 		goto done;
 
 	/* Prefer the CPU with higher capacity */
@@ -299,12 +314,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	 * an RCU read lock, an RCU read lock isn't needed because we're not
 	 * preemptible and RCU-sched is unified with normal RCU. Therefore,
 	 * non-preemptible contexts are implicitly RCU-safe.
-
 	 */
 	for_each_cpu_and(cpu, cpus, cpu_active_mask) {
 		/* Use the free candidate slot for @curr */
 		struct cass_cpu_cand *curr = &cands[cidx];
-		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
 		unsigned long eff_min = uc_min, eff_max = uc_max;
 		bool sync_idle = false;
@@ -363,21 +376,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		    (curr->rt_blocked || !best->rt_blocked))
 			continue;
 
-		if (sync_idle) {
-			/* Current CPU is active and about to sleep; no idle exit latency. */
-			curr->exit_lat = 1;
-		} else if (has_idle || choose_idle_cpu(cpu, p)) {
-			/* Nonzero exit latency indicates this CPU is idle */
-			curr->exit_lat = 1;
-
-			/* Add on the actual idle exit latency, if any */
-			idle_state = idle_get_state(rq);
-			if (idle_state)
-				curr->exit_lat += idle_state->exit_latency;
-		} else {
-			/* Zero exit latency indicates this CPU isn't idle */
-			curr->exit_lat = 0;
-		}
+		curr->idle = sync_idle || has_idle || choose_idle_cpu(cpu, p);
+		curr->exit_lat = sync_idle ? 1 : 0;
 
 		/* RT and DL load is accounted for separately. */
 		curr->nr_running = READ_ONCE(rq->cfs.h_nr_runnable);
@@ -408,7 +408,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		 * Only discard busy candidates once an idle CPU fits @p and
 		 * can handle the projected load.
 		 */
-		if (curr->exit_lat && !has_idle && curr->fits &&
+		if (curr->idle && !has_idle && curr->fits &&
 		    !curr->rt_blocked && !curr->rt_pinned &&
 		    !curr->softirq_busy && !curr->overloaded &&
 		    ((latency_sensitive && uc_min <= curr->cap_uclamp) ||
