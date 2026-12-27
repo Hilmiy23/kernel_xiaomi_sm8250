@@ -81,7 +81,7 @@ struct msm_adreno_extended_profile {
 
 struct msm_busmon_extended_profile {
 	u32 flag;
-	u32 sampling_ms;
+	u32 sampling_us;
 	unsigned long percent_ab;
 	unsigned long ab_mbytes;
 	struct xstats sample;

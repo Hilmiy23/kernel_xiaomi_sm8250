@@ -13,7 +13,7 @@
 #include "devfreq_trace.h"
 #include "governor.h"
 
-#define LONG_FLOOR              50000
+#define DEFAULT_SAMPLING_US     50000
 #define HIST                    5
 #define TARGET                  80
 #define CAP                     75
@@ -71,7 +71,7 @@ static ssize_t sampling_interval_show(struct device *dev,
 					profile);
 
 	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 READ_ONCE(bus_profile->sampling_ms));
+			 READ_ONCE(bus_profile->sampling_us));
 }
 
 static ssize_t sampling_interval_store(struct device *dev,
@@ -90,7 +90,7 @@ static ssize_t sampling_interval_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	WRITE_ONCE(bus_profile->sampling_ms, value);
+	WRITE_ONCE(bus_profile->sampling_us, value);
 
 	return count;
 }
@@ -205,7 +205,7 @@ static int devfreq_gpubw_get_target(struct devfreq *df, unsigned long *freq)
 	priv->bus.ram_time += b.ram_time;
 	priv->bus.ram_wait += b.ram_wait;
 
-	if (priv->bus.total_time < READ_ONCE(bus_profile->sampling_ms))
+	if (priv->bus.total_time < READ_ONCE(bus_profile->sampling_us))
 		return 0;
 
 	norm_ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
@@ -277,7 +277,7 @@ static int gpubw_start(struct devfreq *devfreq)
 	bus_profile->vote_pending = false;
 	bus_profile->percent_ab = 0;
 	bus_profile->ab_mbytes = 0;
-	bus_profile->sampling_ms = LONG_FLOOR;
+	bus_profile->sampling_us = DEFAULT_SAMPLING_US;
 	devfreq->data = priv;
 
 	for (i = 0; gpubw_attr_list[i] != NULL; i++)
