@@ -1015,6 +1015,17 @@ config SCHED_DEBUG
 	  that can help debug the scheduler. The runtime overhead of this
 	  option is minimal.
 
+config SCHED_DECISION_STATS
+	bool "CASS, schedutil and frequency invariance counters"
+	depends on SCHED_CASS && SCHED_FIE && CPU_FREQ_GOV_SCHEDUTIL && PROC_FS
+	help
+	  Expose cumulative per-CPU counters in /proc/sched_decisions for
+	  short diagnostic runs. CASS counts pairwise comparisons on the
+	  selecting CPU. Schedutil counts callbacks on the target CPU and
+	  those sharing the previous timestamp, including legitimate ones.
+	  FIE counts local rq updates and those without an active PMU scale.
+	  Read twice and subtract. Counters are sampled independently.
+
 config SCHED_INFO
 	bool
 	default n

@@ -25,6 +25,8 @@
  * satisfy the overall load at any given moment.
  */
 
+#include "decision_stats.h"
+
 struct cass_cpu_cand {
 	int cpu;
 	bool fits;
@@ -169,17 +171,23 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 	long res;
 
 	/* Prefer a CPU that can dispatch the RT wakee immediately. */
-	if (cass_cmp(b->rt_blocked, a->rt_blocked))
+	if (cass_cmp(b->rt_blocked, a->rt_blocked)) {
+		sched_count_local(cass_rt_blocked);
 		goto done;
+	}
 
 	/* Honor uclamp even when neither CPU can reach the minimum. */
 	if ((a->cap_uclamp < uc_min || b->cap_uclamp < uc_min) &&
-	    cass_cmp(a->cap_uclamp, b->cap_uclamp))
+	    cass_cmp(a->cap_uclamp, b->cap_uclamp)) {
+		sched_count_local(cass_clamp);
 		goto done;
+	}
 
 	/* Prefer the CPU that's not overloaded */
-	if (cass_cmp(b->overloaded, a->overloaded))
+	if (cass_cmp(b->overloaded, a->overloaded)) {
+		sched_count_local(cass_overload);
 		goto done;
+	}
 
 	/* Both candidates have the same overload status here. */
 	if (a->overloaded) {
@@ -189,25 +197,35 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 			ua *= b->cap_max;
 			ub *= a->cap_max;
 		}
-		if (cass_cmp(ub, ua))
+		if (cass_cmp(ub, ua)) {
+			sched_count_local(cass_pressure);
 			goto done;
+		}
 	}
 
 	/* Avoid displacing a pinned RT task when capacity permits. */
-	if (cass_cmp(b->rt_pinned, a->rt_pinned))
+	if (cass_cmp(b->rt_pinned, a->rt_pinned)) {
+		sched_count_local(cass_pinned);
 		goto done;
+	}
 
 	/* Avoid CPUs occupied by long softirqs. */
-	if (cass_cmp(b->softirq_busy, a->softirq_busy))
+	if (cass_cmp(b->softirq_busy, a->softirq_busy)) {
+		sched_count_local(cass_softirq);
 		goto done;
+	}
 
 	/* Prefer the CPU that fits the task */
-	if (cass_cmp(a->fits, b->fits))
+	if (cass_cmp(a->fits, b->fits)) {
+		sched_count_local(cass_fit);
 		goto done;
+	}
 
 	/* Avoid the prime CPU only when both CPUs fit the task. */
-	if (a->fits && cass_cmp(cass_prime_cpu(b), cass_prime_cpu(a)))
+	if (a->fits && cass_cmp(cass_prime_cpu(b), cass_prime_cpu(a))) {
+		sched_count_local(cass_prime);
 		goto done;
+	}
 
 	/*
 	 * For equal divisors up to SCHED_CAPACITY_SCALE each unit of
@@ -218,32 +236,47 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 		cass_scale_util(a);
 		cass_scale_util(b);
 	}
-	if (cass_cmp(b->util, a->util))
+	if (cass_cmp(b->util, a->util)) {
+		sched_count_local(cass_util);
 		goto done;
+	}
 
 	/* PELT may not distinguish CPUs during a burst of wakeups. */
-	if (cass_cmp(b->nr_running, a->nr_running))
+	if (cass_cmp(b->nr_running, a->nr_running)) {
+		sched_count_local(cass_runnable);
 		goto done;
+	}
 
 	/* Prefer an idle CPU before comparing idle states. */
-	if (cass_cmp(a->idle, b->idle))
+	if (cass_cmp(a->idle, b->idle)) {
+		sched_count_local(cass_idle);
 		goto done;
+	}
 
 	/* Prefer the current CPU for sync wakes */
-	if (sync && (cass_eq(a->cpu, this_cpu) || !cass_cmp(b->cpu, this_cpu)))
+	if (sync && (cass_eq(a->cpu, this_cpu) ||
+		     !cass_cmp(b->cpu, this_cpu))) {
+		sched_count_local(cass_sync);
 		goto done;
+	}
 
 	/* Prefer the CPU with lower idle exit latency */
-	if (a->idle && cass_cmp(cass_exit_latency(b), cass_exit_latency(a)))
+	if (a->idle && cass_cmp(cass_exit_latency(b), cass_exit_latency(a))) {
+		sched_count_local(cass_latency);
 		goto done;
+	}
 
 	/* Prefer the CPU with higher capacity */
-	if (cass_cmp(a->cap, b->cap))
+	if (cass_cmp(a->cap, b->cap)) {
+		sched_count_local(cass_capacity);
 		goto done;
+	}
 
 	/* Prefer the previous CPU */
-	if (cass_eq(a->cpu, prev_cpu) || !cass_cmp(b->cpu, prev_cpu))
+	if (cass_eq(a->cpu, prev_cpu) || !cass_cmp(b->cpu, prev_cpu)) {
+		sched_count_local(cass_previous);
 		goto done;
+	}
 
 	/*
 	 * Prefer the CPU that shares a cache with the previous CPU.
@@ -254,15 +287,18 @@ bool cass_cpu_better(struct cass_cpu_cand *a, struct cass_cpu_cand *b,
 	 */
 	if (prev_llc_id >= 0 &&
 	    cass_cmp(per_cpu(sd_llc_id, a->cpu) == prev_llc_id,
-		     per_cpu(sd_llc_id, b->cpu) == prev_llc_id))
+		     per_cpu(sd_llc_id, b->cpu) == prev_llc_id)) {
+		sched_count_local(cass_cache);
 		goto done;
+	}
 
-	/* @a isn't a better CPU than @b. @res must be <=0 to indicate such. */
+	sched_count_local(cass_tie);
 	res = 0;
 done:
-	/* @a is a better CPU than @b if @res is positive */
 	return res > 0;
 }
+#undef cass_cmp
+#undef cass_eq
 
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			 bool rt, const struct cpumask *cpus)

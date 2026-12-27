@@ -11,6 +11,7 @@
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
+#include "decision_stats.h"
 
 #define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
 
@@ -358,6 +359,13 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 			       unsigned int flags)
 {
 	bool set_iowait_boost = flags & SCHED_CPUFREQ_IOWAIT;
+
+#ifdef CONFIG_SCHED_DECISION_STATS
+	/* The target rq lock serializes writers, including remote updates. */
+	per_cpu(sched_decisions, sg_cpu->cpu).sugov_calls++;
+	if (time && time == sg_cpu->last_update)
+		per_cpu(sched_decisions, sg_cpu->cpu).sugov_same_time++;
+#endif
 
 	/* Reset boost if the CPU appears to have been idle enough */
 	if (sg_cpu->iowait_boost &&

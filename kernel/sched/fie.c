@@ -16,6 +16,7 @@
 #include <asm/arch_timer.h>
 #include <asm/perf_event.h>
 #include "sched.h"
+#include "decision_stats.h"
 
 /* At 19.2 MHz, two timer ticks contribute less than 0.6% sample error. */
 #define CPU_MIN_SAMPLE_NS	(20 * NSEC_PER_USEC)
@@ -173,6 +174,11 @@ void fie_update_rq_clock(struct rq *rq)
 	/* Remote rq updates consume the last scale published by their CPU. */
 	local_irq_save(flags);
 	fie_sample(cpu, &per_cpu(cpu_pmu_evs, cpu), false);
+#ifdef CONFIG_SCHED_DECISION_STATS
+	sched_count_local(fie_updates);
+	if (!per_cpu(cpu_pmu_evs, cpu).counter_active)
+		sched_count_local(fie_fallback);
+#endif
 	local_irq_restore(flags);
 }
 
