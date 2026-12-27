@@ -55,7 +55,7 @@ static ssize_t show_##name(struct device *dev,				\
 {									\
 	struct devfreq *df = to_devfreq(dev);				\
 	struct memlat_node *hw = df->data;				\
-	return scnprintf(buf, PAGE_SIZE, "%u\n", hw->name);		\
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(hw->name));	\
 }
 
 #define store_attr(name, _min, _max) \
@@ -72,7 +72,7 @@ static ssize_t store_##name(struct device *dev,				\
 		return ret;						\
 	val = max(val, _min);						\
 	val = min(val, _max);						\
-	hw->name = val;							\
+	WRITE_ONCE(hw->name, val);					\
 	return count;							\
 }
 
@@ -302,6 +302,7 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	struct memlat_hwmon *hw = node->hw;
 	unsigned long max_freq = 0;
 	unsigned long ratio;
+	unsigned int ratio_ceil, stall_floor, wb_pct_thres, wb_filter_ratio;
 
 	/*
 	 * Keep the suspended vote at zero. gov_resume() exposes the saved
@@ -311,6 +312,12 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 		*freq = node->resume_freq;
 		return 0;
 	}
+
+	/* Apply each sysfs threshold consistently across this scan. */
+	ratio_ceil = READ_ONCE(node->ratio_ceil);
+	stall_floor = READ_ONCE(node->stall_floor);
+	wb_pct_thres = READ_ONCE(node->wb_pct_thres);
+	wb_filter_ratio = READ_ONCE(node->wb_filter_ratio);
 
 	for (i = 0; i < hw->num_cores; i++) {
 		if (!hw->core_stats[i].freq)
@@ -330,11 +337,11 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 					hw->core_stats[i].wb_pct,
 					min_t(unsigned long, ratio, UINT_MAX));
 
-		if (((ratio <= node->ratio_ceil
-		      && hw->core_stats[i].stall_pct >= node->stall_floor) ||
-		      (hw->core_stats[i].wb_pct >= node->wb_pct_thres
-		      && ratio <= node->wb_filter_ratio))
-		      && (hw->core_stats[i].freq > max_freq)) {
+		if (((ratio <= ratio_ceil &&
+		      hw->core_stats[i].stall_pct >= stall_floor) ||
+		     (hw->core_stats[i].wb_pct >= wb_pct_thres &&
+		      ratio <= wb_filter_ratio)) &&
+		    hw->core_stats[i].freq > max_freq) {
 			lat_dev = i;
 			max_freq = hw->core_stats[i].freq;
 		}
