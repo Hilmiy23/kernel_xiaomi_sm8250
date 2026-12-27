@@ -167,7 +167,45 @@ struct memlat_cpu_grp {
 	struct mutex		mons_lock;
 	struct mutex		state_lock;
 	struct mutex		init_mons_lock;
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	u64			samples;
+	u64			sample_us;
+	u64			kicks;
+	u64			late_kicks;
+	u64			coalesced;
+#endif
 };
+
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+static ssize_t memlat_stats_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct memlat_cpu_grp *grp = dev_get_drvdata(dev);
+	unsigned long flags;
+	u64 samples, us, kicks, late, coalesced;
+
+	mutex_lock(&grp->mons_lock);
+	samples = grp->samples;
+	us = grp->sample_us;
+	spin_lock_irqsave(&grp->timer_lock, flags);
+	kicks = grp->kicks;
+	late = grp->late_kicks;
+	coalesced = grp->coalesced;
+	spin_unlock_irqrestore(&grp->timer_lock, flags);
+	mutex_unlock(&grp->mons_lock);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "samples=%llu us=%llu kicks=%llu late=%llu coalesced=%llu\n",
+			 samples, us, kicks, late, coalesced);
+}
+
+static struct device_attribute dev_attr_memlat_stats =
+	__ATTR_RO_MODE(memlat_stats, 0400);
+static struct attribute *memlat_stats_attrs[] = {
+	&dev_attr_memlat_stats.attr, NULL,
+};
+ATTRIBUTE_GROUPS(memlat_stats);
+#endif
 
 struct memlat_mon_spec {
 	enum mon_type type;
@@ -410,9 +448,18 @@ static void memlat_timer(struct timer_list *timer)
 
 	period = msecs_to_jiffies(cpu_grp->update_ms);
 	if (time_after_eq(jiffies, cpu_grp->next_sample)) {
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+		cpu_grp->kicks++;
+		if (time_after_eq(jiffies, cpu_grp->next_sample + period))
+			cpu_grp->late_kicks++;
+#endif
 		cpu_grp->next_sample = jiffies + period;
 		if (!atomic_xchg(&cpu_grp->kick, 1))
 			wake_up(&cpu_grp->waitq);
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+		else
+			cpu_grp->coalesced++;
+#endif
 	}
 	mod_timer(timer, jiffies + period);
 
@@ -499,6 +546,10 @@ static int memlat_thread(void *data)
 		if (cpu_grp->num_active_mons &&
 		    cpu_grp->update_ms != UINT_MAX) {
 			update_counts(cpu_grp);
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+			cpu_grp->samples++;
+			cpu_grp->sample_us += cpu_grp->last_ts_delta_us;
+#endif
 			memlat_update_freqs(cpu_grp);
 		}
 
@@ -882,7 +933,10 @@ static int memlat_cpu_grp_probe(struct platform_device *pdev)
 		return ret;
 
 	dev_set_drvdata(dev, cpu_grp);
-
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	if (devm_device_add_groups(dev, memlat_stats_groups))
+		dev_warn(dev, "Could not expose memlat counters\n");
+#endif
 	return 0;
 }
 

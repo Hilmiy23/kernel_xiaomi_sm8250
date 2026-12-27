@@ -239,6 +239,18 @@ config ARM_QCOM_DEVFREQ_QOSLAT
 	  driver votes on this interface to request a particular
 	  memory latency QoS level.
 
+config DEVFREQ_MEMLAT_STATS
+	bool "Memory latency sampling and vote counters"
+	depends on ARM64 && DEVFREQ_GOV_MEMLAT && SYSFS
+	help
+	  Add root-readable cumulative counters for diagnostic runs.
+	  On the CPU group device, memlat_stats reports periodic samples,
+	  total sampled microseconds, timer kicks, kicks at least one period
+	  late (including idle deferral), and kicks already pending.
+	  Each mem_latency/zero_miss_stats reports the number of nonzero
+	  frequency core observations with no misses and how many passed
+	  the vote thresholds. Read twice and subtract for interval totals.
+
 config DEVFREQ_GOV_STATICMAP
 	tristate "Device driver for static voting of DDR freq based on a clock rate change"
 	depends on ARCH_QCOM

@@ -40,7 +40,27 @@ struct memlat_node {
 	struct attribute_group *attr_grp;
 	unsigned long resume_freq;
 	unsigned long suspend_freq;
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	u64 zero_misses;
+	u64 zero_qualified;
+#endif
 };
+
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+static ssize_t zero_miss_stats_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct memlat_node *node = df->data;
+
+	return scnprintf(buf, PAGE_SIZE, "observations=%llu qualified=%llu\n",
+			 READ_ONCE(node->zero_misses),
+			 READ_ONCE(node->zero_qualified));
+}
+
+static struct device_attribute dev_attr_zero_miss_stats =
+	__ATTR_RO_MODE(zero_miss_stats, 0400);
+#endif
 
 static LIST_HEAD(memlat_list);
 static DEFINE_MUTEX(list_lock);
@@ -320,6 +340,8 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	wb_filter_ratio = READ_ONCE(node->wb_filter_ratio);
 
 	for (i = 0; i < hw->num_cores; i++) {
+		bool qualifies;
+
 		if (!hw->core_stats[i].freq)
 			continue;
 
@@ -337,11 +359,19 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 					hw->core_stats[i].wb_pct,
 					min_t(unsigned long, ratio, UINT_MAX));
 
-		if (((ratio <= ratio_ceil &&
-		      hw->core_stats[i].stall_pct >= stall_floor) ||
-		     (hw->core_stats[i].wb_pct >= wb_pct_thres &&
-		      ratio <= wb_filter_ratio)) &&
-		    hw->core_stats[i].freq > max_freq) {
+		qualifies = (ratio <= ratio_ceil &&
+			     hw->core_stats[i].stall_pct >= stall_floor) ||
+			    (hw->core_stats[i].wb_pct >= wb_pct_thres &&
+			     ratio <= wb_filter_ratio);
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+		if (!hw->core_stats[i].mem_count) {
+			WRITE_ONCE(node->zero_misses, node->zero_misses + 1);
+			if (qualifies)
+				WRITE_ONCE(node->zero_qualified,
+					   node->zero_qualified + 1);
+		}
+#endif
+		if (qualifies && hw->core_stats[i].freq > max_freq) {
 			lat_dev = i;
 			max_freq = hw->core_stats[i].freq;
 		}
@@ -375,6 +405,9 @@ static struct attribute *memlat_dev_attr[] = {
 	&dev_attr_stall_floor.attr,
 	&dev_attr_wb_pct_thres.attr,
 	&dev_attr_wb_filter_ratio.attr,
+#ifdef CONFIG_DEVFREQ_MEMLAT_STATS
+	&dev_attr_zero_miss_stats.attr,
+#endif
 	&dev_attr_freq_map.attr,
 	NULL,
 };
