@@ -162,12 +162,23 @@ fi
 cleanup_kernelsu() {
     local setup="$KERNEL_ROOT/KernelSU/kernel/setup.sh"
     local compat_patch="$KERNEL_ROOT/scripts/patches/sukisu-throne-apk-sign.patch"
-    if [[ -d "$KERNEL_ROOT/KernelSU/.git" ]]; then
-        if [[ -n "$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain)" ]]; then
+    local repo_root status
+    if [[ -e "$KERNEL_ROOT/KernelSU" || -L "$KERNEL_ROOT/KernelSU" ]]; then
+        repo_root="$(git -C "$KERNEL_ROOT/KernelSU" rev-parse --show-toplevel 2>/dev/null)" ||
+            die 'Cannot inspect KernelSU; refusing cleanup.'
+        [[ "$repo_root" = "$(cd "$KERNEL_ROOT/KernelSU" && pwd -P)" ]] ||
+            die 'KernelSU is not a separate repository; refusing cleanup.'
+        status="$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain --untracked-files=all)" ||
+            die 'Cannot read KernelSU status; refusing cleanup.'
+        if [[ -n "$status" ]]; then
             git -C "$KERNEL_ROOT/KernelSU" apply --reverse --check "$compat_patch" 2>/dev/null ||
                 die 'KernelSU has local changes; save them before rebuilding.'
             git -C "$KERNEL_ROOT/KernelSU" apply --reverse "$compat_patch"
-            if [[ -n "$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain)" ]]; then
+            if ! status="$(git -C "$KERNEL_ROOT/KernelSU" status --porcelain --untracked-files=all)"; then
+                git -C "$KERNEL_ROOT/KernelSU" apply "$compat_patch"
+                die 'Cannot read KernelSU status; refusing cleanup.'
+            fi
+            if [[ -n "$status" ]]; then
                 git -C "$KERNEL_ROOT/KernelSU" apply "$compat_patch"
                 die 'KernelSU has local changes; save them before rebuilding.'
             fi
