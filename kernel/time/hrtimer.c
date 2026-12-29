@@ -77,6 +77,16 @@ static DEFINE_PER_CPU(call_single_data_t, hrtimer_retrigger) = {
 	.info = NULL,
 };
 
+static void hrtimer_retrigger_remote(struct hrtimer_cpu_base *cpu_base)
+{
+	call_single_data_t *csd = &per_cpu(hrtimer_retrigger, cpu_base->cpu);
+
+	lockdep_assert_held(&cpu_base->lock);
+	/* A pending callback will sample the timers after taking this lock. */
+	if (!(READ_ONCE(csd->flags) & CSD_FLAG_LOCK))
+		smp_call_function_single_async(cpu_base->cpu, csd);
+}
+
 static inline bool hrtimer_base_is_online(struct hrtimer_cpu_base *base)
 {
 	return !IS_ENABLED(CONFIG_HOTPLUG_CPU) || likely(base->online);
@@ -1152,14 +1162,12 @@ static int __hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 
 	first = enqueue_hrtimer(timer, new_base, mode);
 	if (!force_local) {
-		int cpu = new_base->cpu_base->cpu;
-
 		if (hrtimer_base_is_online(local))
 			return first;
 
 		/* The outgoing CPU cannot reprogram a remote clock event. */
 		if (first)
-			smp_call_function_single_async(cpu, &per_cpu(hrtimer_retrigger, cpu));
+			hrtimer_retrigger_remote(new_base->cpu_base);
 		return 0;
 	}
 
@@ -1938,7 +1946,7 @@ int hrtimers_cpu_dying(unsigned int dying_cpu)
 
 	/* The target cannot handle the IPI until it leaves stop_machine(). */
 	old_base->online = 0;
-	smp_call_function_single_async(ncpu, &per_cpu(hrtimer_retrigger, ncpu));
+	hrtimer_retrigger_remote(new_base);
 
 	raw_spin_unlock(&new_base->lock);
 	raw_spin_unlock(&old_base->lock);
