@@ -693,8 +693,14 @@ KBUILD_LDFLAGS  += -O3 --plugin-opt=O3
 KBUILD_LDFLAGS  += -mllvm -regalloc-enable-advisor=release
 KBUILD_CFLAGS   += -mllvm -enable-ml-inliner=release
 KBUILD_LDFLAGS  += -mllvm -enable-ml-inliner=release
-KBUILD_CFLAGS   += -mllvm -ml-inliner-model-selector=arm64-mixed
-KBUILD_LDFLAGS  += -mllvm -ml-inliner-model-selector=arm64-mixed
+# Parsing the option alone does not check the embedded model's inputs.
+mlgo-model-selector := $(call try-run, \
+	printf '%s\n' 'int mlgo_probe(int x) { return x + 1; }' | \
+	$(CC) $(KBUILD_CPPFLAGS) $(KBUILD_CFLAGS) \
+	-mllvm -ml-inliner-model-selector=arm64-mixed -x c -c -o "$$TMP" -, \
+	-mllvm -ml-inliner-model-selector=arm64-mixed)
+KBUILD_CFLAGS   += $(mlgo-model-selector)
+KBUILD_LDFLAGS  += $(mlgo-model-selector)
 else
 ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3
 KBUILD_CFLAGS   += -O3
