@@ -491,7 +491,7 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 					unsigned long completed_reqs);
 static void ufshcd_async_scan(void *data, async_cookie_t cookie);
 static int ufshcd_reset_and_restore(struct ufs_hba *hba);
-static void ufshcd_recover_dev_cmd(struct ufs_hba *hba);
+static void ufshcd_recover_dev_cmd(struct ufs_hba *hba, u64 cmd_seq);
 static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd);
 static int ufshcd_clear_tm_cmd(struct ufs_hba *hba, int tag);
 static void ufshcd_hba_exit(struct ufs_hba *hba);
@@ -4252,6 +4252,7 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	ufshcd_add_query_upiu_trace(hba, tag, "query_send");
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->dev_cmd.complete = &wait;
+	hba->dev_cmd.seq++;
 	ufshcd_vops_setup_xfer_req(hba, tag, (lrbp->cmd ? true : false));
 	err = ufshcd_send_command(hba, tag);
 	if (err)
@@ -4350,6 +4351,7 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 	struct ufs_query_res *response = NULL;
 	int err, index = 0, selector = 0;
 	int timeout = QUERY_REQ_TIMEOUT;
+	u64 cmd_seq;
 
 	BUG_ON(!hba);
 
@@ -4396,9 +4398,10 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 				MASK_QUERY_UPIU_FLAG_LOC) & 0x1;
 
 out_unlock:
+	cmd_seq = hba->dev_cmd.seq;
 	mutex_unlock(&hba->dev_cmd.lock);
 	if (err == -ETIMEDOUT || err == -EBUSY)
-		ufshcd_recover_dev_cmd(hba);
+		ufshcd_recover_dev_cmd(hba, cmd_seq);
 	ufshcd_release_all(hba);
 	return err;
 }
@@ -4420,6 +4423,7 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 	struct ufs_query_req *request = NULL;
 	struct ufs_query_res *response = NULL;
 	int err;
+	u64 cmd_seq;
 
 	BUG_ON(!hba);
 
@@ -4462,9 +4466,10 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 	*attr_val = be32_to_cpu(response->upiu_res.value);
 
 out_unlock:
+	cmd_seq = hba->dev_cmd.seq;
 	mutex_unlock(&hba->dev_cmd.lock);
 	if (err == -ETIMEDOUT || err == -EBUSY)
-		ufshcd_recover_dev_cmd(hba);
+		ufshcd_recover_dev_cmd(hba, cmd_seq);
 out:
 	ufshcd_release_all(hba);
 	return err;
@@ -4514,6 +4519,7 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 	struct ufs_query_req *request = NULL;
 	struct ufs_query_res *response = NULL;
 	int err;
+	u64 cmd_seq;
 
 	BUG_ON(!hba);
 
@@ -4566,9 +4572,10 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 
 out_unlock:
 	hba->dev_cmd.query.descriptor = NULL;
+	cmd_seq = hba->dev_cmd.seq;
 	mutex_unlock(&hba->dev_cmd.lock);
 	if (err == -ETIMEDOUT || err == -EBUSY)
-		ufshcd_recover_dev_cmd(hba);
+		ufshcd_recover_dev_cmd(hba, cmd_seq);
 out:
 	ufshcd_release_all(hba);
 	return err;
@@ -5500,13 +5507,14 @@ static void ufshcd_wait_for_recovery_locked(struct ufs_hba *hba,
 }
 
 /* Query locks must be dropped: reset initialization issues queries itself. */
-static void ufshcd_recover_dev_cmd(struct ufs_hba *hba)
+static void ufshcd_recover_dev_cmd(struct ufs_hba *hba, u64 cmd_seq)
 {
 	unsigned long flags;
 
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	/* An active reset owns its failed queries and its bounded retry loop. */
-	if (ufshcd_eh_in_progress(hba) ||
+	if (hba->dev_cmd.seq != cmd_seq ||
+	    ufshcd_eh_in_progress(hba) ||
 	    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
 	    !(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
 			BIT(hba->reserved_slot)))
@@ -6257,6 +6265,7 @@ static int ufshcd_verify_dev_init(struct ufs_hba *hba)
 {
 	int err = 0;
 	int retries;
+	u64 cmd_seq;
 
 	ufshcd_hold_all(hba);
 	mutex_lock(&hba->dev_cmd.lock);
@@ -6269,9 +6278,10 @@ static int ufshcd_verify_dev_init(struct ufs_hba *hba)
 
 		dev_dbg(hba->dev, "%s: error %d retrying\n", __func__, err);
 	}
+	cmd_seq = hba->dev_cmd.seq;
 	mutex_unlock(&hba->dev_cmd.lock);
 	if (err == -ETIMEDOUT || err == -EBUSY)
-		ufshcd_recover_dev_cmd(hba);
+		ufshcd_recover_dev_cmd(hba, cmd_seq);
 	ufshcd_release_all(hba);
 
 	if (err)
