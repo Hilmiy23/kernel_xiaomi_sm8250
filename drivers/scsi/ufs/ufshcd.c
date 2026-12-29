@@ -8464,9 +8464,16 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	/* Establish the link again and restore the device */
 	err = ufshcd_probe_hba(hba);
 
-	if (!err && (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL)) {
-		err = -EIO;
-		goto out;
+	if (!err) {
+		/* Optional probe queries must not leave an ownerless command. */
+		mutex_lock(&hba->dev_cmd.lock);
+		spin_lock_irqsave(hba->host->host_lock, flags);
+		if (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+		    (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
+			BIT(hba->reserved_slot)))
+			err = -EIO;
+		spin_unlock_irqrestore(hba->host->host_lock, flags);
+		mutex_unlock(&hba->dev_cmd.lock);
 	}
 
 
