@@ -978,8 +978,11 @@ set_term:
 			!enable, PD_UNVERIFED_CURRENT);
 	}
 
-	if (chg->support_ffc)
+	if (chg->support_ffc) {
+		mutex_lock(&chg->fv_policy_lock);
 		rc = vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, !enable, chg->non_fcc_batt_profile_fv_uv);
+		mutex_unlock(&chg->fv_policy_lock);
+	}
 
 	pr_info("fastcharge mode:%d termi:%d\n", enable, termi);
 
@@ -11396,18 +11399,20 @@ out:
 		}
 	}
 
-	fv_uv = get_effective_result(chg->fv_votable);
 	fcc_ua = get_effective_result(chg->fcc_votable);
+
+	mutex_lock(&chg->fv_policy_lock);
+	fv_uv = get_effective_result(chg->fv_votable);
+	if (chg->chg_enable_k11a && batt_temp < chg->chg_cool_threshold &&
+	    ti_battery_voltage > (fv_uv / 1000) && fv_uv == 4450000) {
+		fv_uv -= 10000;
+		vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, true, fv_uv);
+		pr_err("temp:%d, ti_battery_voltage > NON_FFC_VFLOAT_VOTER, reduce uv:%d.\n", batt_temp, fv_uv);
+	}
+	mutex_unlock(&chg->fv_policy_lock);
 
 	if (chg->chg_enable_k11a) {
 		pr_info("fv_uv:%d, fcc_ua:%d, index_vfloat:%d.\n", fv_uv, fcc_ua, chg->index_vfloat);
-		if (batt_temp < chg->chg_cool_threshold
-				&& ti_battery_voltage > (fv_uv / 1000)
-				&& (fv_uv == 4450000)) {
-			fv_uv -= 10000;
-			vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, true, fv_uv);
-			pr_err("temp:%d, ti_battery_voltage > NON_FFC_VFLOAT_VOTER, reduce uv:%d.\n", batt_temp, fv_uv);
-		}
 
 		if (chg->index_vfloat > 0) {
 			if ((fv_uv == chg->six_pin_step_cfg[chg->index_vfloat].vfloat_step_uv)
@@ -12665,6 +12670,7 @@ int smblib_init(struct smb_charger *chg)
 	mutex_init(&chg->dcin_aicl_lock);
 	mutex_init(&chg->dpdm_lock);
 	mutex_init(&chg->input_suspend_lock);
+	mutex_init(&chg->fv_policy_lock);
 	spin_lock_init(&chg->typec_pr_lock);
 	INIT_WORK(&chg->batt_update_work, batt_update_work);
 	INIT_WORK(&chg->bms_update_work, bms_update_work);

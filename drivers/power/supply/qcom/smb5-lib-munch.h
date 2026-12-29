@@ -598,6 +598,8 @@ struct smb_charger {
 	struct mutex		typec_lock;
 	/* Serializes bypass transitions and charge-pump input votes. */
 	struct mutex		input_suspend_lock;
+	/* Serializes profile offsets and the non-FFC policy vote. */
+	struct mutex		fv_policy_lock;
 
 	/* power supplies */
 	struct power_supply		*batt_psy;
