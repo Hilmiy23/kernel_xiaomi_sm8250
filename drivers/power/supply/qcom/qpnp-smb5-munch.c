@@ -3321,22 +3321,29 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 			chg->batt_profile_fv_uv = fv_uv;
 			rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
 					chg->batt_profile_fv_uv);
+			rc = smblib_finish_fv_update(chg, rc);
 		}
 		mutex_unlock(&chg->fv_policy_lock);
 		break;
 	}
-	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
+	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO: {
+		int vote_rc;
+
 		mutex_lock(&chg->fv_policy_lock);
 		if (val->intval == -EINVAL) {
-			vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
+			rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
 					chg->batt_profile_fv_uv);
-			vote(chg->fv_votable, QNOVO_VOTER, false, 0);
+			vote_rc = vote(chg->fv_votable, QNOVO_VOTER, false, 0);
 		} else {
-			vote(chg->fv_votable, QNOVO_VOTER, true, val->intval);
-			vote(chg->fv_votable, BATT_PROFILE_VOTER, false, 0);
+			rc = vote(chg->fv_votable, QNOVO_VOTER, true, val->intval);
+			vote_rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, false, 0);
 		}
+		if (!rc)
+			rc = vote_rc;
+		rc = smblib_finish_fv_update(chg, rc);
 		mutex_unlock(&chg->fv_policy_lock);
 		break;
+	}
 	case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
 		chg->step_chg_enabled = !!val->intval;
 		break;
@@ -3449,6 +3456,7 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 			if (!rc)
 				rc = vote_rc;
 		}
+		rc = smblib_finish_fv_update(chg, rc);
 smart_batt_unlock:
 		mutex_unlock(&chg->fv_policy_lock);
 		break;

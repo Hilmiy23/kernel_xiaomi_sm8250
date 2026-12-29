@@ -582,6 +582,7 @@ struct smb_charger {
     int			mtbf_current;
     int			enable_bypass;
 	int			diff_fv_val;
+	bool			fv_vote_failed;
 	u32			sdam_base;
 	bool			pd_not_supported;
 	bool			batt_verified;
@@ -1287,6 +1288,7 @@ int smblib_dp_dm_bq(struct smb_charger *chg, int val);
 int smblib_get_prop_battery_charging_enabled(struct smb_charger *chg,
 				union power_supply_propval *val);
 int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable);
+int smblib_finish_fv_update(struct smb_charger *chg, int rc);
 int smblib_get_fastcharge_mode(struct smb_charger *chg);
 int smblib_set_fastcharge_iterm(struct smb_charger *chg, int iterm);
 struct usbpd *smb_get_usbpd(void);

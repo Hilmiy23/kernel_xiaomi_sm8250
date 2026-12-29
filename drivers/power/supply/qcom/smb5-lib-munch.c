@@ -897,6 +897,22 @@ int smb5_config_iterm(struct smb_charger *chg, int hi_thresh, int low_thresh)
 	return 0;
 }
 
+int smblib_finish_fv_update(struct smb_charger *chg, int rc)
+{
+	lockdep_assert_held(&chg->fv_policy_lock);
+	if (rc) {
+		chg->fv_vote_failed = true;
+		return rc;
+	}
+
+	/* vote() caches an election even when its programming callback fails. */
+	if (chg->fv_vote_failed) {
+		rc = rerun_election(chg->fv_votable);
+		chg->fv_vote_failed = rc != 0;
+	}
+	return rc;
+}
+
 int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 {
 	union power_supply_propval pval = {0,};
@@ -981,12 +997,13 @@ set_term:
 	if (chg->support_ffc) {
 		mutex_lock(&chg->fv_policy_lock);
 		rc = vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, !enable, chg->non_fcc_batt_profile_fv_uv);
+		rc = smblib_finish_fv_update(chg, rc);
 		mutex_unlock(&chg->fv_policy_lock);
 	}
 
 	pr_info("fastcharge mode:%d termi:%d\n", enable, termi);
 
-	return 0;
+	return rc;
 }
 
 int smblib_set_dc_suspend(struct smb_charger *chg, bool suspend)
@@ -11406,7 +11423,10 @@ out:
 	if (chg->chg_enable_k11a && batt_temp < chg->chg_cool_threshold &&
 	    ti_battery_voltage > (fv_uv / 1000) && fv_uv == 4450000) {
 		fv_uv -= 10000;
-		vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, true, fv_uv);
+		rc = vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, true, fv_uv);
+		rc = smblib_finish_fv_update(chg, rc);
+		if (rc)
+			smblib_err(chg, "Couldn't update non-FFC voltage rc=%d\n", rc);
 		pr_err("temp:%d, ti_battery_voltage > NON_FFC_VFLOAT_VOTER, reduce uv:%d.\n", batt_temp, fv_uv);
 	}
 	mutex_unlock(&chg->fv_policy_lock);
