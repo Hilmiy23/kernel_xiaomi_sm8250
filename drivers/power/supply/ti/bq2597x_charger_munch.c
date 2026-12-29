@@ -2528,7 +2528,7 @@ static int bq2597x_charger_probe(struct i2c_client *client,
 		if (ret < 0) {
 			bq_err("request irq for irq=%d failed, ret =%d\n",
 							client->irq, ret);
-			goto err_1;
+			return ret;
 		}
 		/* no need to enable this irq as a wakeup source */
 		/* enable_irq_wake(client->irq); */
@@ -2551,7 +2551,8 @@ static int bq2597x_charger_probe(struct i2c_client *client,
 	return 0;
 
 err_1:
-	power_supply_unregister(bq->fc2_psy);
+	debugfs_remove_recursive(bq->debug_root);
+	device_init_wakeup(bq->dev, 0);
 	return ret;
 }
 
@@ -2612,18 +2613,12 @@ static int bq2597x_charger_remove(struct i2c_client *client)
 {
 	struct bq2597x *bq = i2c_get_clientdata(client);
 
-	bq2597x_enable_adc(bq, false);
-
-	power_supply_unregister(bq->fc2_psy);
-
-	mutex_destroy(&bq->charging_disable_lock);
-	mutex_destroy(&bq->data_lock);
-	mutex_destroy(&bq->i2c_rw_lock);
-	mutex_destroy(&bq->irq_complete);
-
-	debugfs_remove_recursive(bq->debug_root);
-
 	sysfs_remove_group(&bq->dev->kobj, &bq2597x_attr_group);
+	debugfs_remove_recursive(bq->debug_root);
+	if (client->irq)
+		disable_irq(client->irq);
+	bq2597x_enable_adc(bq, false);
+	device_init_wakeup(bq->dev, 0);
 
 	return 0;
 }
