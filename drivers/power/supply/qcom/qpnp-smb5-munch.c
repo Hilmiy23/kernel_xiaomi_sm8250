@@ -3310,10 +3310,18 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
 		vote(chg->pl_disable_votable, USER_VOTER, (bool)val->intval, 0);
 		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		chg->batt_profile_fv_uv = val->intval;
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX: {
+		s64 fv_uv = (s64)val->intval - (s64)chg->diff_fv_val * 1000;
+
+		if (fv_uv <= 0 || fv_uv > INT_MAX) {
+			rc = -EINVAL;
+			break;
+		}
+		chg->batt_profile_fv_uv = fv_uv;
+		rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
+				chg->batt_profile_fv_uv);
 		break;
+	}
 	case POWER_SUPPLY_PROP_VOLTAGE_QNOVO:
 		if (val->intval == -EINVAL) {
 			vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
@@ -3403,15 +3411,23 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_NIGHT_CHARGING:
 		chg->night_chg_flag = val->intval;
 		break;
-	case POWER_SUPPLY_PROP_SMART_BATT:
+	case POWER_SUPPLY_PROP_SMART_BATT: {
+		s64 delta_uv = ((s64)chg->diff_fv_val - val->intval) * 1000;
+		s64 fv_uv = chg->batt_profile_fv_uv + delta_uv;
+		s64 non_ffc_fv_uv = chg->non_fcc_batt_profile_fv_uv + delta_uv;
+
+		if (val->intval < 0 || fv_uv <= 0 || fv_uv > INT_MAX ||
+		    non_ffc_fv_uv <= 0 || non_ffc_fv_uv > INT_MAX) {
+			rc = -EINVAL;
+			break;
+		}
 		chg->diff_fv_val = val->intval;
-		chg->non_fcc_batt_profile_fv_uv -= (chg->diff_fv_val * 1000);
-		chg->batt_profile_fv_uv -= (chg->diff_fv_val * 1000);
-		pr_err("smart_batt has been set with: %d,chg->non_fcc_batt_profile_fv_uv:%d,chg->batt_profile_fv_uv:%d\n",
-					chg->diff_fv_val,chg->non_fcc_batt_profile_fv_uv,chg->batt_profile_fv_uv);
-		vote(chg->fv_votable,BATT_PROFILE_VOTER, chg->batt_profile_fv_uv > 0,
+		chg->batt_profile_fv_uv = fv_uv;
+		chg->non_fcc_batt_profile_fv_uv = non_ffc_fv_uv;
+		rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
 				chg->batt_profile_fv_uv);
 		break;
+	}
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		if (val->intval > 0)
 			rc = vote_override(chg->fcc_votable, TEST_VOTER, true,
