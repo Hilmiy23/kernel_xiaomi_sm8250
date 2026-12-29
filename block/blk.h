@@ -328,12 +328,12 @@ static inline void req_set_nomerge(struct request_queue *q, struct request *req)
  */
 static inline void blk_rq_set_deadline(struct request *rq, unsigned long time)
 {
-	rq->__deadline = time & ~0x1UL;
+	WRITE_ONCE(rq->__deadline, time & ~0x1UL);
 }
 
 static inline unsigned long blk_rq_deadline(struct request *rq)
 {
-	return rq->__deadline & ~0x1UL;
+	return READ_ONCE(rq->__deadline) & ~0x1UL;
 }
 
 /*

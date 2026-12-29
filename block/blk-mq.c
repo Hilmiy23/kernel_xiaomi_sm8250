@@ -337,7 +337,7 @@ static struct request *blk_mq_rq_ctx_init(struct blk_mq_alloc_data *data,
 	rq->special = NULL;
 	/* tag was already set */
 	rq->extra_len = 0;
-	rq->__deadline = 0;
+	blk_rq_set_deadline(rq, 0);
 
 	INIT_LIST_HEAD(&rq->timeout_list);
 	rq->timeout = 0;
@@ -670,7 +670,11 @@ void blk_mq_start_request(struct request *rq)
 	WARN_ON_ONCE(blk_mq_rq_state(rq) != MQ_RQ_IDLE);
 
 	blk_add_timer(rq);
-	WRITE_ONCE(rq->state, MQ_RQ_IN_FLIGHT);
+	/*
+	 * Publish the deadline before the timeout scan can see this request
+	 * in flight. Pairs with smp_load_acquire() in blk_mq_req_expired().
+	 */
+	smp_store_release(&rq->state, MQ_RQ_IN_FLIGHT);
 
 	if (q->dma_drain_size && blk_rq_bytes(rq)) {
 		/*
@@ -819,7 +823,8 @@ static bool blk_mq_req_expired(struct request *rq, unsigned long *next)
 {
 	unsigned long deadline;
 
-	if (blk_mq_rq_state(rq) != MQ_RQ_IN_FLIGHT)
+	/* Pairs with smp_store_release() in blk_mq_start_request(). */
+	if (smp_load_acquire(&rq->state) != MQ_RQ_IN_FLIGHT)
 		return false;
 	if (rq->rq_flags & RQF_TIMED_OUT)
 		return false;
