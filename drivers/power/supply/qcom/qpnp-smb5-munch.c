@@ -3412,12 +3412,17 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		chg->night_chg_flag = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_SMART_BATT: {
+		int non_ffc_vote = get_client_vote(chg->fv_votable,
+				NON_FFC_VFLOAT_VOTER);
 		s64 delta_uv = ((s64)chg->diff_fv_val - val->intval) * 1000;
 		s64 fv_uv = chg->batt_profile_fv_uv + delta_uv;
 		s64 non_ffc_fv_uv = chg->non_fcc_batt_profile_fv_uv + delta_uv;
+		s64 non_ffc_vote_uv = non_ffc_vote + delta_uv;
 
 		if (val->intval < 0 || fv_uv <= 0 || fv_uv > INT_MAX ||
-		    non_ffc_fv_uv <= 0 || non_ffc_fv_uv > INT_MAX) {
+		    non_ffc_fv_uv <= 0 || non_ffc_fv_uv > INT_MAX ||
+		    (non_ffc_vote >= 0 &&
+		     (non_ffc_vote_uv <= 0 || non_ffc_vote_uv > INT_MAX))) {
 			rc = -EINVAL;
 			break;
 		}
@@ -3426,6 +3431,15 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 		chg->non_fcc_batt_profile_fv_uv = non_ffc_fv_uv;
 		rc = vote(chg->fv_votable, BATT_PROFILE_VOTER, true,
 				chg->batt_profile_fv_uv);
+		if (non_ffc_vote >= 0) {
+			int vote_rc;
+
+			/* Keep the active non-FFC policy's offset from its profile. */
+			vote_rc = vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER,
+					true, non_ffc_vote_uv);
+			if (!rc)
+				rc = vote_rc;
+		}
 		break;
 	}
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
