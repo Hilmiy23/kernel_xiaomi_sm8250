@@ -1700,7 +1700,7 @@ static int ln8000_parse_dt(struct ln8000_info *info)
 	ln_info("info->client->irq=%d\n", info->client->irq);
 
 	if (!info->client->irq) {
-		pdata->irq_gpio = gpiod_get(dev, "irqb", GPIOD_IN);
+		pdata->irq_gpio = devm_gpiod_get(dev, "irqb", GPIOD_IN);
 		if (LN8000_USE_GPIO(pdata)) {
 			ln_info("[gpio] found valid GPIO/IRQ descriptor\n");
 		} else {
@@ -1794,6 +1794,20 @@ static int ln8000_psy_register(struct ln8000_info *info)
 }
 
 
+static void ln8000_cancel_work(void *data)
+{
+	struct ln8000_info *info = data;
+
+	cancel_delayed_work_sync(&info->vac_ov_work);
+}
+
+static void ln8000_disable_irq_wake(void *data)
+{
+	struct ln8000_info *info = data;
+
+	disable_irq_wake(info->client->irq);
+}
+
 static int ln8000_probe(struct i2c_client *client, const struct i2c_device_id *id)
 {
 	struct ln8000_info *info;
@@ -1813,15 +1827,12 @@ static int ln8000_probe(struct i2c_client *client, const struct i2c_device_id *i
 		return -ENOMEM;
 	}
 	info->dev_role = ln8000_get_dev_role(client);
-	if (IS_ERR_VALUE((unsigned long)info->dev_role)) {
-		kfree(info);
+	if (IS_ERR_VALUE((unsigned long)info->dev_role))
 		return -EINVAL;
-	}
 
 	info->pdata = devm_kzalloc(&client->dev, sizeof(struct ln8000_platform_data), GFP_KERNEL);
 	if (info->pdata == NULL) {
 		ln_err("fail to alloc devm for ln8000_platform_data\n");
-		kfree(info);
 		return -ENOMEM;
 	}
 	info->dev = &client->dev;
@@ -1829,33 +1840,37 @@ static int ln8000_probe(struct i2c_client *client, const struct i2c_device_id *i
 	ret = ln8000_parse_dt(info);
 	if (IS_ERR_VALUE((unsigned long)ret)) {
 		ln_err("fail to parsed dt\n");
-		goto err_devmem;
+		return ret;
 	}
 
 	info->regmap = devm_regmap_init_i2c(client, &ln8000_regmap_config);
 	if (IS_ERR(info->regmap)) {
 		ln_err("fail to initialize regmap\n");
 		ret = PTR_ERR(info->regmap);
-		goto err_devmem;
+		return ret;
 	}
 
 	mutex_init(&info->data_lock);
 	mutex_init(&info->i2c_lock);
 	mutex_init(&info->irq_lock);
+	INIT_DELAYED_WORK(&info->vac_ov_work, vac_ov_control_work);
 	i2c_set_clientdata(client, info);
 
 	ln8000_soft_reset(info);
 	ln8000_init_device(info);
 
 	ret = ln8000_psy_register(info);
-	if (ret) {
-		goto err_cleanup;
-	}
+	if (ret)
+		return ret;
+
+	/* Registered before the IRQ so devres stops its producer first. */
+	ret = devm_add_action_or_reset(info->dev, ln8000_cancel_work, info);
+	if (ret)
+		return ret;
 
 	ret = ln8000_irq_init(info);
-	if (ret < 0) {
-		goto err_psy;
-	}
+	if (ret < 0)
+		return ret;
 
 	if (client->irq) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
@@ -1865,10 +1880,15 @@ static int ln8000_probe(struct i2c_client *client, const struct i2c_device_id *i
 		if (ret < 0) {
 			ln_err("request irq for irq=%d failed, ret =%d\n",
 					client->irq, ret);
-			goto err_wakeup;
+			return ret;
 		}
-		enable_irq_wake(client->irq);
-		INIT_DELAYED_WORK(&info->vac_ov_work, vac_ov_control_work);
+		ret = enable_irq_wake(client->irq);
+		if (!ret) {
+			ret = devm_add_action_or_reset(info->dev,
+					ln8000_disable_irq_wake, info);
+			if (ret)
+				return ret;
+		}
 	} else {
 		ln_info("don't support isr(irq=%d)\n", info->client->irq);
 	}
@@ -1878,12 +1898,13 @@ static int ln8000_probe(struct i2c_client *client, const struct i2c_device_id *i
 
 	ret = ln8000_create_debugfs_entries(info);
 	if (IS_ERR_VALUE((unsigned long)ret)) {
-		goto err_wakeup;
+		goto err_debugfs;
 	}
 
 	ret = sysfs_create_group(&info->dev->kobj, &bq2597x_attr_group);
 	if (ret) {
 		ln_err("failed to register sysfs. err: %d\n", ret);
+		goto err_debugfs;
 	}
 
 	determine_initial_status(info);
@@ -1891,24 +1912,9 @@ static int ln8000_probe(struct i2c_client *client, const struct i2c_device_id *i
 
 	return 0;
 
-err_wakeup:
-	if (client->irq) {
-		//free_irq(client->irq, info);
-		if (info->pdata->irq_gpio) {
-			gpiod_put(info->pdata->irq_gpio);
-		}
-	}
-err_psy:
-	power_supply_unregister(info->psy_chg);
-
-err_cleanup:
-	i2c_set_clientdata(client, NULL);
-	mutex_destroy(&info->data_lock);
-	mutex_destroy(&info->i2c_lock);
-	mutex_destroy(&info->irq_lock);
-err_devmem:
-	kfree(info->pdata);
-	kfree(info);
+err_debugfs:
+	debugfs_remove_recursive(info->debug_root);
+	device_init_wakeup(info->dev, 0);
 
 	return ret;
 }
@@ -1917,28 +1923,13 @@ static int ln8000_remove(struct i2c_client *client)
 {
 	struct ln8000_info *info = i2c_get_clientdata(client);
 
-	ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
-
-	debugfs_remove_recursive(info->debug_root);
-
-	if (client->irq) {
-		//free_irq(client->irq, info);
-		if (info->pdata->irq_gpio) {
-			gpiod_put(info->pdata->irq_gpio);
-		}
-	}
-
-	power_supply_unregister(info->psy_chg);
-	i2c_set_clientdata(info->client, NULL);
-
-	mutex_destroy(&info->data_lock);
-	mutex_destroy(&info->i2c_lock);
-	mutex_destroy(&info->irq_lock);
-
-	kfree(info->pdata);
-	kfree(info);
-
 	sysfs_remove_group(&info->dev->kobj, &bq2597x_attr_group);
+	debugfs_remove_recursive(info->debug_root);
+	if (client->irq)
+		disable_irq(client->irq);
+	ln8000_cancel_work(info);
+	ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
+	device_init_wakeup(info->dev, 0);
 
 	return 0;
 }
