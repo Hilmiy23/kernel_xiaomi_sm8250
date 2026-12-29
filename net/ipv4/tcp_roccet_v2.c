@@ -792,8 +792,8 @@ static void roccet_v2_rtt_probe_refill(struct roccetv2tcp *ca, u32 now)
 		ca->probe_min_rtt_until = 0;
 		ca->refill_until = 0;
 		ca->rtt_probe_timers_set = 0;
-		roccet_v2_set_next_min_rtt_probe_ts(ca);
 		roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+		roccet_v2_set_next_min_rtt_probe_ts(ca);
 	}
 }
 
