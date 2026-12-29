@@ -3413,10 +3413,11 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 				chg->batt_profile_fv_uv);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		if(val->intval > 0)
-			rc = vote_override(chg->fcc_votable,TEST_VOTER,true,val->intval);
-		else if(val->intval == 0)
-			rc = vote(chg->fcc_votable,TEST_VOTER,false,0);
+		if (val->intval > 0)
+			rc = vote_override(chg->fcc_votable, TEST_VOTER, true,
+					   val->intval);
+		else if (val->intval == 0)
+			rc = vote_override(chg->fcc_votable, TEST_VOTER, false, 0);
 		break;
 	case POWER_SUPPLY_PROP_CP_TO_SW_STATUS:
 		chg->cp_to_sw_status = val->intval;
