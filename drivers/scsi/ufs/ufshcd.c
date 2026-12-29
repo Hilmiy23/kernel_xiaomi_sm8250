@@ -491,6 +491,7 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 					unsigned long completed_reqs);
 static void ufshcd_async_scan(void *data, async_cookie_t cookie);
 static int ufshcd_reset_and_restore(struct ufs_hba *hba);
+static void ufshcd_recover_dev_cmd(struct ufs_hba *hba);
 static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd);
 static int ufshcd_clear_tm_cmd(struct ufs_hba *hba, int tag);
 static void ufshcd_hba_exit(struct ufs_hba *hba);
@@ -4396,6 +4397,8 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 
 out_unlock:
 	mutex_unlock(&hba->dev_cmd.lock);
+	if (err == -ETIMEDOUT || err == -EBUSY)
+		ufshcd_recover_dev_cmd(hba);
 	ufshcd_release_all(hba);
 	return err;
 }
@@ -4460,6 +4463,8 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 
 out_unlock:
 	mutex_unlock(&hba->dev_cmd.lock);
+	if (err == -ETIMEDOUT || err == -EBUSY)
+		ufshcd_recover_dev_cmd(hba);
 out:
 	ufshcd_release_all(hba);
 	return err;
@@ -4562,6 +4567,8 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 out_unlock:
 	hba->dev_cmd.query.descriptor = NULL;
 	mutex_unlock(&hba->dev_cmd.lock);
+	if (err == -ETIMEDOUT || err == -EBUSY)
+		ufshcd_recover_dev_cmd(hba);
 out:
 	ufshcd_release_all(hba);
 	return err;
@@ -5492,6 +5499,29 @@ static void ufshcd_wait_for_recovery_locked(struct ufs_hba *hba,
 	}
 }
 
+/* Query locks must be dropped: reset initialization issues queries itself. */
+static void ufshcd_recover_dev_cmd(struct ufs_hba *hba)
+{
+	unsigned long flags;
+
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
+	/* An active reset owns its failed queries and its bounded retry loop. */
+	if (ufshcd_eh_in_progress(hba) ||
+	    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+	    !(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
+			BIT(hba->reserved_slot)))
+		goto out;
+
+	hba->force_host_reset = true;
+	hba->ufshcd_state = UFSHCD_STATE_EH_SCHEDULED;
+	ufshcd_set_eh_in_progress(hba);
+	queue_work(hba->recovery_wq, &hba->eh_work);
+	/* PM/shutdown callers must not disable clocks ahead of this reset. */
+	ufshcd_wait_for_recovery_locked(hba, &flags);
+out:
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
+}
+
 static int ufshcd_link_recovery(struct ufs_hba *hba)
 {
 	int ret = 0;
@@ -6240,6 +6270,8 @@ static int ufshcd_verify_dev_init(struct ufs_hba *hba)
 		dev_dbg(hba->dev, "%s: error %d retrying\n", __func__, err);
 	}
 	mutex_unlock(&hba->dev_cmd.lock);
+	if (err == -ETIMEDOUT || err == -EBUSY)
+		ufshcd_recover_dev_cmd(hba);
 	ufshcd_release_all(hba);
 
 	if (err)
