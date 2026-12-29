@@ -18,6 +18,7 @@
 #include <linux/rpmsg.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/kthread.h>
 #include <linux/mailbox_client.h>
@@ -2014,8 +2015,16 @@ static int qcom_glink_create_chrdev(struct qcom_glink *glink)
 	if (!rpdev)
 		return -ENOMEM;
 
+	rpdev->driver_override = kstrdup("rpmsg_chrdev", GFP_KERNEL);
+	if (!rpdev->driver_override) {
+		kfree(rpdev);
+		return -ENOMEM;
+	}
+	strscpy(rpdev->id.name, "rpmsg_chrdev", sizeof(rpdev->id.name));
+
 	channel = qcom_glink_alloc_channel(glink, "rpmsg_chrdev");
 	if (IS_ERR(channel)) {
+		kfree(rpdev->driver_override);
 		kfree(rpdev);
 		return PTR_ERR(channel);
 	}
@@ -2026,7 +2035,7 @@ static int qcom_glink_create_chrdev(struct qcom_glink *glink)
 	rpdev->dev.parent = glink->dev;
 	rpdev->dev.release = qcom_glink_device_release;
 
-	return rpmsg_chrdev_register_device(rpdev);
+	return rpmsg_register_device(rpdev);
 }
 
 static void qcom_glink_set_affinity(struct qcom_glink *glink, u32 *arr,
