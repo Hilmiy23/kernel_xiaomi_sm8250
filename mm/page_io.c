@@ -324,11 +324,15 @@ int __swap_writepage(struct page *page, struct writeback_control *wbc,
 		return ret;
 	}
 
-	ret = bdev_write_page(sis->bdev, map_swap_page(page, &sis->bdev),
-			      page, wbc);
-	if (!ret) {
-		count_swpout_vm_event(page);
-		return 0;
+	if (sis->bdev->bd_disk->fops->rw_page) {
+		struct block_device *bdev;
+		sector_t sector = map_swap_page(page, &bdev);
+
+		ret = bdev_write_page(bdev, sector, page, wbc);
+		if (!ret) {
+			count_swpout_vm_event(page);
+			return 0;
+		}
 	}
 
 	ret = 0;
@@ -385,8 +389,12 @@ int swap_readpage(struct page *page, bool synchronous)
 		goto out;
 	}
 
-        if (sis->flags & SWP_SYNCHRONOUS_IO) {
-		ret = bdev_read_page(sis->bdev, map_swap_page(page, &sis->bdev), page);
+	if ((sis->flags & SWP_SYNCHRONOUS_IO) &&
+	    sis->bdev->bd_disk->fops->rw_page) {
+		struct block_device *bdev;
+		sector_t sector = map_swap_page(page, &bdev);
+
+		ret = bdev_read_page(bdev, sector, page);
 		if (!ret) {
 			if (trylock_page(page)) {
 				swap_slot_free_notify(page);
