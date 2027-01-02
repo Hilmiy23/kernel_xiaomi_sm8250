@@ -36,6 +36,9 @@ static int sched_decisions_show(struct seq_file *m, void *v)
 		show_count(sugov_same_time);
 		show_count(fie_updates);
 		show_count(fie_fallback);
+		show_count(sugov_iowait_apply);
+		show_count(sugov_iowait_decay);
+		show_count(sugov_iowait_reuse);
 #undef show_count
 		seq_putc(m, '\n');
 	}

@@ -27,11 +27,17 @@ struct sched_decisions {
 	u64 sugov_same_time;
 	u64 fie_updates;
 	u64 fie_fallback;
+	u64 sugov_iowait_apply;
+	u64 sugov_iowait_decay;
+	u64 sugov_iowait_reuse;
 };
 
 DECLARE_PER_CPU(struct sched_decisions, sched_decisions);
 #define sched_count_local(field) this_cpu_inc(sched_decisions.field)
+/* Caller serializes updates to this field on the target CPU. */
+#define sched_count_cpu(cpu, field) (per_cpu(sched_decisions, cpu).field++)
 #else
 #define sched_count_local(field) do { } while (0)
+#define sched_count_cpu(cpu, field) do { } while (0)
 #endif
 #endif

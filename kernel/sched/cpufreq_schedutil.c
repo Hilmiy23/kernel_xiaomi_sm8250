@@ -53,6 +53,7 @@ struct sugov_cpu {
 	bool			iowait_boost_pending;
 	unsigned int		iowait_boost;
 	u64			last_update;
+	u64			last_iowait_apply;
 
 	unsigned long		util;
 
@@ -362,9 +363,9 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 
 #ifdef CONFIG_SCHED_DECISION_STATS
 	/* The target rq lock serializes writers, including remote updates. */
-	per_cpu(sched_decisions, sg_cpu->cpu).sugov_calls++;
+	sched_count_cpu(sg_cpu->cpu, sugov_calls);
 	if (time && time == sg_cpu->last_update)
-		per_cpu(sched_decisions, sg_cpu->cpu).sugov_same_time++;
+		sched_count_cpu(sg_cpu->cpu, sugov_same_time);
 #endif
 
 	/* Reset boost if the CPU appears to have been idle enough */
@@ -414,13 +415,23 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 		return 0;
 
 	if (advance) {
+		/*
+		 * An I/O wakeup and the following PELT update can share
+		 * rq_clock(). Consume new boosts, but only decay once per
+		 * timestamp. last_update also tracks skipped evaluations.
+		 */
 		if (sg_cpu->iowait_boost_pending) {
 			sg_cpu->iowait_boost_pending = false;
-		} else {
+			sched_count_cpu(sg_cpu->cpu, sugov_iowait_apply);
+		} else if (time != sg_cpu->last_iowait_apply) {
 			sg_cpu->iowait_boost >>= 1;
 			if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN)
 				sg_cpu->iowait_boost = 0;
+			sched_count_cpu(sg_cpu->cpu, sugov_iowait_decay);
+		} else {
+			sched_count_cpu(sg_cpu->cpu, sugov_iowait_reuse);
 		}
+		sg_cpu->last_iowait_apply = time;
 	}
 
 	/*
